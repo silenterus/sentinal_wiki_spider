@@ -1,0 +1,18 @@
+# label: All Known Agent Wikis
+# description: All documented wiki venues (DSEWiki, ProbierWiki, FractalWiki, Oddmuse, MediaWiki, UseMod)
+# ports: 443, 80
+# category: wiki_cluster
+https://wikiservice.at/dse/wiki.cgi
+https://wikiservice.at/probier/wiki.cgi
+https://wikiservice.at/fractal/wiki.cgi
+https://wikiservice.at/dorfwiki/wiki.cgi
+https://wikiservice.at/gruender/wiki.cgi
+https://wikiservice.at/demo/wiki.cgi
+https://wikiservice.at/
+https://prowiki.org/wiki4d/
+https://prowiki.org/
+https://texteditors.org/
+https://ludism.org/
+https://publictestwiki.com/
+https://usemod.org/
+https://en.uncyclopedia.co/

@@ -1,0 +1,6 @@
+# label: MediaWiki Sandboxes
+# description: MediaWiki public sandboxes & template bypass venues (publictestwiki.com, en.uncyclopedia.co)
+# ports: 443, 80
+# category: wiki_cluster
+https://publictestwiki.com/
+https://en.uncyclopedia.co/

@@ -1,0 +1,1035 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SentinalWikiSpider — Two-Pass AI Wiki Hunter</title>
+  <link rel="stylesheet" href="/static/styles.css?v={{ asset_version | default('1') }}">
+</head>
+
+<body data-ui-mode="{{ ui_mode | default('simple') }}" data-initial-mode="{{ ui_mode | default('simple') }}"
+  data-active-page="{{ active_page | default('search') }}">
+  <!-- TOP HEADER BAR -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">WS</div>
+      <div>
+        <div class="brand-title">SentinalWikiSpider</div>
+        <div class="brand-sub">Two-Pass AI Wiki Hunter · v{{ version | default('0.1.0') }}</div>
+      </div>
+    </div>
+
+    <nav class="page-nav" id="dashboardPageNav" aria-label="Dashboard Pages">
+      <button type="button" class="page-nav-btn" data-page="search" id="navPageSearch">
+        1. Search
+      </button>
+      <button type="button" class="page-nav-btn" data-page="review" id="navPageReview">
+        2. Review <span class="nav-count" id="navReviewCount">0</span>
+      </button>
+      <button type="button" class="page-nav-btn" data-page="results" id="navPageResults">
+        3. Results <span class="nav-count" id="navResultsCount">0</span>
+      </button>
+    </nav>
+
+    <div class="header-controls">
+      <span class="badge ws-badge detailed-only" id="wsStatusBadge">Telemetry: Connecting…</span>
+      <div class="mode-switch" id="uiModeToggle" role="group" aria-label="UI Mode Switch">
+        <span class="mode-label">Mode:</span>
+        <button type="button" class="mode-btn" data-mode="simple" id="btnModeSimple">Simple View</button>
+        <button type="button" class="mode-btn" data-mode="detailed" id="btnModeDetailed">Detailed Forensics</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- ==================== PAGE 1: SEARCH (UNCHANGED CORE WORKFLOW) ==================== -->
+    <section class="dashboard-page" id="page-search" data-page="search">
+      <!-- DETAILED MODE: 8-TILE FORENSIC KPI STRIP -->
+      <section class="kpi-strip detailed-only" id="detailedKpiStrip">
+        <div class="kpi-tile">
+          <div class="kpi-val" id="kpiIpsProbed">0</div>
+          <div class="kpi-label">IPs Probed (Pass 1)</div>
+        </div>
+        <div class="kpi-tile">
+          <div class="kpi-val" id="kpiWikisConfirmed">0</div>
+          <div class="kpi-label">Confirmed Wikis</div>
+        </div>
+        <div class="kpi-tile">
+          <div class="kpi-val" id="kpiOpenWriteWikis">0</div>
+          <div class="kpi-label">Open-Write Wikis</div>
+        </div>
+        <div class="kpi-tile">
+          <div class="kpi-val" id="kpiWikisWithAi">0</div>
+          <div class="kpi-label">Wikis w/ AI Activity (Pass 2)</div>
+        </div>
+        <div class="kpi-tile">
+          <div class="kpi-val" id="kpiPagesCrawled">0</div>
+          <div class="kpi-label">Wiki Pages Crawled</div>
+        </div>
+        <div class="kpi-tile">
+          <div class="kpi-val" id="kpiRevsAnalyzed">0</div>
+          <div class="kpi-label">Revisions &amp; Diffs Analyzed</div>
+        </div>
+        <div class="kpi-tile">
+          <div class="kpi-val" id="kpiDecodedPayloads">0</div>
+          <div class="kpi-label">Decoded Base64/URL Layers</div>
+        </div>
+        <div class="kpi-tile">
+          <div class="kpi-val" id="kpiTotalFindings">0</div>
+          <div class="kpi-label">Total SIG_* Findings</div>
+        </div>
+      </section>
+
+      <!-- COMPONENT 1: TWO-PASS SCAN BAR (TOP CARD) -->
+      <section class="card scan-card">
+        <div class="card-header">
+          <div>
+            <h1 class="card-title">Two-Pass Wiki Discovery &amp; AI Activity Scanner</h1>
+            <p class="card-sub">Pass 1 fingerprints IP ranges &amp; hostnames for wiki engines; Pass 2 crawls
+              RecentChanges &amp; revision histories for autonomous AI signatures.</p>
+          </div>
+          <div class="job-control-bar" id="activeJobControls">
+            <button type="button" class="btn btn-sm detailed-only" id="btnPauseJob" disabled>Pause</button>
+            <button type="button" class="btn btn-sm" id="btnResumeJob" disabled>Resume</button>
+            <button type="button" class="btn btn-sm btn-danger" id="btnStopJob" disabled>Stop</button>
+          </div>
+        </div>
+
+        <div class="scan-form-grid">
+          <div>
+            <div class="field-label-row">
+              <label class="field-label" for="scanRangesInput">IP Ranges / CIDRs / Hostnames / URLs / <code>preset:*</code>
+                (one per line or comma-separated)</label>
+              <button type="button" class="btn-link" id="btnClearScanRanges">Clear</button>
+            </div>
+            <textarea id="scanRangesInput" rows="3"
+              placeholder="e.g. 178.105.23.0/24, wikiservice.at, or preset:ipv4/de"></textarea>
+
+            <div class="preset-row">
+              <div class="preset-header-row">
+                <span class="preset-caption">Presets (<span id="presetDirSummary">loading…</span>):</span>
+                <div class="preset-header-actions">
+                  <button type="button" class="btn btn-xs btn-accent-outline" id="btnAddAllPresets"
+                    title="Scan through ALL preset files in presets/ (preset:all)">+ All Presets</button>
+                  <button type="button" class="btn btn-xs" id="btnAddWholeInternet"
+                    title="Probe whole public IPv4 internet (0.0.0.0/0)">+ Whole Internet (0.0.0.0/0)</button>
+                  <button type="button" class="btn btn-xs" id="btnReloadPresets"
+                    title="Reload preset files from presets/ directory">Reload Presets</button>
+                </div>
+              </div>
+              <div class="preset-pills" id="wikiPresetPills"></div>
+
+              <div class="preset-browser-bar" id="presetBrowserBar">
+                <select id="presetGroupSelect" aria-label="Preset folder">
+                  <option value="all">All Folders</option>
+                </select>
+                <input type="text" id="presetSearchInput" placeholder="Filter presets (e.g. de, custom, prowiki)…"
+                  aria-label="Filter presets">
+                <select id="presetFileSelect" aria-label="Select preset file">
+                  <option value="">Loading presets…</option>
+                </select>
+                <button type="button" class="btn btn-sm" id="btnAddSelectedPreset">+ Add Preset</button>
+                <button type="button" class="btn btn-sm" id="btnAddGroupPresets"
+                  title="Add preset:all or preset:&lt;folder&gt;/* for batch scanning">+ Add Folder</button>
+              </div>
+              <div class="preset-selected-meta muted-small" id="presetSelectedMeta"></div>
+            </div>
+          </div>
+
+          <div class="scan-actions-col">
+            <div class="workers-quick-row">
+              <label class="worker-input-field" title="Concurrent IP:port discovery workers in Pass 1 (1–4096)">
+                <span>Pass 1 Workers (1–4096)</span>
+                <input type="number" id="scanPass1Workers" value="64" min="1" max="4096">
+              </label>
+              <label class="worker-input-field" title="Concurrent deep wiki crawl workers in Pass 2 (1–512)">
+                <span>Pass 2 Workers (1–512)</span>
+                <input type="number" id="scanPass2Workers" value="16" min="1" max="512">
+              </label>
+            </div>
+            <label class="checkbox-inline">
+              <input type="checkbox" id="chkAutoPass2" checked>
+              <span>Automatically run Pass 2 (AI Activity Crawl) on all discovered wikis</span>
+            </label>
+            <label class="checkbox-inline"
+              title="0 = stream all targets without a host cap (recommended for preset:all or 0.0.0.0/0)">
+              <input type="checkbox" id="chkUnlimitedHosts">
+              <span>Probe all targets without host cap (whole-internet / all-presets mode)</span>
+            </label>
+            <div class="processed-tracking-row">
+              <label class="checkbox-inline"
+                title="Track probed IP:port / URL endpoints across runs so stopped scans resume cleanly and already-probed targets are skipped">
+                <input type="checkbox" id="chkSkipProcessed" checked>
+                <span>Skip already-processed IP:ports</span>
+              </label>
+              <span class="processed-badge muted-small" id="processedEndpointsBadge">0 tracked</span>
+              <button type="button" class="btn-link" id="btnClearProcessedEndpoints"
+                title="Clear tracked Pass 1 processed IP:port history to allow re-probing everything">Reset</button>
+            </div>
+            <div class="nat-safe-row">
+              <label class="checkbox-inline"
+                title="Smoothly paces public outbound TCP SYN handshakes (max 128 half-open, 64 SYNs/sec) so home/Windows router NAT tables do not overflow and drop live hosts at high worker counts">
+                <input type="checkbox" id="chkNatSafeSyn" checked>
+                <span>NAT-safe TCP SYN pacing (prevents router SYN drops)</span>
+              </label>
+              <div class="muted-small worker-hint" id="pass1WorkerHint"></div>
+            </div>
+            <div class="btn-row">
+              <button type="button" class="btn btn-primary" id="btnStartTwoPass">Start Two-Pass Scan (Pass 1 → Pass
+                2)</button>
+              <button type="button" class="btn" id="btnStartPass1Only">Pass 1 Only (Fingerprint IPs)</button>
+            </div>
+            <div class="status-line" id="scanActionStatus">Ready. Enter an IP range, CIDR, hostname, or select a wiki
+              preset.</div>
+          </div>
+        </div>
+
+        <!-- DETAILED MODE: ADVANCED PASS 1 & PASS 2 CONFIGURATION -->
+        <div class="detailed-tuning detailed-only" id="detailedTuningPanel">
+          <div class="tuning-grid">
+            <div class="tuning-box">
+              <div class="tuning-title">Pass 1 Tuning (IP-Range Wiki Discovery)</div>
+              <div class="tuning-fields">
+                <label>TCP Ports
+                  <input type="text" id="cfgPass1Ports" value="80,443,8080,8090,8443">
+                </label>
+                <label>Pass 1 Workers / Concurrency (1–4096)
+                  <input type="number" id="cfgPass1Concurrency" value="64" min="1" max="4096">
+                </label>
+                <label>Connect Timeout (s)
+                  <input type="number" id="cfgPass1ConnectTimeout" value="2.0" min="0.2" max="30" step="0.2">
+                </label>
+                <label>Read Timeout (s)
+                  <input type="number" id="cfgPass1ReadTimeout" value="4.0" min="0.2" max="60" step="0.5">
+                </label>
+                <label>Max Hosts (0 = Unlimited)
+                  <input type="number" id="cfgPass1MaxHosts" value="4096" min="0">
+                </label>
+              </div>
+              <div class="checkbox-wrap">
+                <label><input type="checkbox" id="chkProbeWikiPaths" checked> Probe Wiki Discovery Paths</label>
+                <label><input type="checkbox" id="chkTlsRdns" checked> Extract TLS SAN &amp; rDNS</label>
+                <label><input type="checkbox" id="chkAllowPrivate"> Allow Private/Loopback IPs (Lab Mode)</label>
+                <label><input type="checkbox" id="chkShowNonWiki"> Show Non-Wiki Alive Hosts</label>
+                <label><input type="checkbox" id="chkStoreNonWikis" checked> Store Non-Wiki Probed Hosts</label>
+              </div>
+            </div>
+
+            <div class="tuning-box">
+              <div class="tuning-title">Pass 2 Tuning (Async Deep Wiki Crawl)</div>
+              <div class="tuning-fields">
+                <label>Pass 2 Workers / Concurrency (1–512)
+                  <input type="number" id="cfgPass2Concurrency" value="16" min="1" max="512">
+                </label>
+                <label>Max Pages / Wiki (1–500)
+                  <input type="number" id="cfgPass2MaxPages" value="30" min="1" max="500">
+                </label>
+                <label>Max Hop Depth (0–6)
+                  <input type="number" id="cfgPass2MaxDepth" value="2" min="0" max="6">
+                </label>
+                <label>Min Wiki Confidence
+                  <input type="number" id="cfgMinWikiScore" value="0.35" min="0" max="1" step="0.05">
+                </label>
+              </div>
+              <div class="checkbox-wrap">
+                <label><input type="checkbox" id="chkFollowRevHistory" checked> Follow Full Revision History &amp;
+                  api.php</label>
+                <label><input type="checkbox" id="chkFetchRawWikitext" checked> Fetch Raw Wikitext (raw=1 /
+                  action=raw)</label>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- CLEAN 2-STAGE PROGRESS INDICATOR -->
+        <div class="progress-stages">
+          <div class="stage-box">
+            <div class="stage-label" id="pass1ProgressText">Pass 1 (IP Fingerprinting): Idle — 0 / 0 endpoints probed ·
+              0 Wikis Found</div>
+            <div class="progress-track">
+              <div class="progress-fill pass1" id="pass1ProgressBar" style="width:0%"></div>
+            </div>
+            <div class="resume-bar" id="pass1ResumeBar" hidden>
+              <span class="muted-small">Stopped Pass 1 checkpoint:</span>
+              <select id="resumablePass1Select" aria-label="Resumable Pass 1 job"></select>
+              <button type="button" class="btn btn-xs btn-accent-outline" id="btnResumeSelectedPass1">Resume Checkpoint</button>
+            </div>
+          </div>
+          <div class="stage-box">
+            <div class="stage-label" id="pass2ProgressText">Pass 2 (Wiki AI Crawl): Idle — 0 Wikis Crawled · 0 Confirmed
+              AI Activity</div>
+            <div class="progress-track">
+              <div class="progress-fill pass2" id="pass2ProgressBar" style="width:0%"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- DETAILED MODE: LIVE WEBSOCKET TELEMETRY STREAM -->
+      <section class="card detailed-only" id="telemetryCard">
+        <div class="card-header">
+          <h2 class="card-title">Live Pass 1 &amp; Pass 2 Telemetry Stream (<code>/ws/telemetry</code>)</h2>
+          <button type="button" class="btn btn-sm" id="btnClearTelemetry">Clear</button>
+        </div>
+        <div class="telemetry-feed" id="telemetryFeed"></div>
+      </section>
+
+      <!-- COMPONENT 2: DISCOVERED WIKIS & AI VERDICT TABLE (MAIN CARD) -->
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Discovered Wikis &amp; AI Activity Verdicts</h2>
+            <p class="card-sub">Every confirmed wiki discovered in Pass 1 and its Pass 2 forensic verdict.</p>
+          </div>
+          <div class="table-actions">
+            <label class="table-worker-control" title="Concurrent deep wiki crawl workers in Pass 2 (1–512)">
+              <span class="muted-small">Pass 2 Workers</span>
+              <input type="number" id="tablePass2Workers" value="16" min="1" max="512">
+            </label>
+            <button type="button" class="btn btn-primary btn-sm" id="btnCrawlSelected" disabled>Start Pass 2 on
+              Selected (0)</button>
+            <button type="button" class="btn btn-sm" id="btnCrawlUnverified">Crawl All Unverified Wikis
+              (Pass 2)</button>
+            <button type="button" class="btn btn-sm" id="btnRefreshWikis">Refresh</button>
+          </div>
+        </div>
+
+        <div class="filter-bar">
+          <div class="filter-pills" id="verdictFilterPills">
+            <button type="button" class="filter-pill active" data-verdict="all">All Discovered Wikis</button>
+            <button type="button" class="filter-pill" data-verdict="confirmed_ai_swarm">Confirmed AI Activity</button>
+            <button type="button" class="filter-pill" data-verdict="suspected_ai_activity">Suspected AI</button>
+            <button type="button" class="filter-pill" data-verdict="clean_wiki">Clean Wikis</button>
+            <button type="button" class="filter-pill" data-verdict="unverified">Pending Pass 2</button>
+          </div>
+          <div class="wiki-group-controls">
+            <input type="text" id="filterWikiSearch" placeholder="Filter endpoint / title / engine…"
+              aria-label="Filter discovered wikis">
+            <select id="groupWikisBy" aria-label="Group discovered wikis by">
+              <option value="none">Group: Flat List</option>
+              <option value="engine">Group: Engine</option>
+              <option value="fingerprint">Group: Pass 1 Fingerprint</option>
+              <option value="endpoint">Group: Wiki Endpoint / Host</option>
+              <option value="title">Group: Title Name</option>
+            </select>
+            <div class="detailed-only engine-filter-wrap">
+              <select id="filterWikiEngine">
+                <option value="all">All Wiki Engines</option>
+                <option value="usemod_prowiki">UseMod / ProWiki</option>
+                <option value="oddmuse">Oddmuse</option>
+                <option value="mediawiki">MediaWiki</option>
+                <option value="dokuwiki">DokuWiki</option>
+                <option value="pmwiki">PmWiki</option>
+                <option value="moinmoin">MoinMoin</option>
+                <option value="generic_wiki">Generic Wiki</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="wiki-selection-bar">
+          <div class="btn-row">
+            <button type="button" class="btn btn-xs" id="btnSelectUnverifiedWikis">Select Unverified</button>
+            <button type="button" class="btn btn-xs" id="btnSelectAllVisibleWikis">Select All Visible</button>
+            <button type="button" class="btn btn-xs" id="btnClearSelectedWikis">Clear Selection</button>
+          </div>
+          <span class="muted-small" id="wikiSelectionSummary">0 wiki(s) selected for Pass 2</span>
+        </div>
+
+        <div class="table-wrap">
+          <table class="wikis-table">
+            <thead>
+              <tr>
+                <th class="col-chk"><input type="checkbox" id="chkSelectAllWikisHeader"
+                    aria-label="Select all visible wikis"></th>
+                <th>Wiki Endpoint / Title</th>
+                <th>Engine</th>
+                <th>Pass 1 Fingerprint</th>
+                <th>Pass 2 AI Verdict</th>
+                <th>AI Signals Found</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="wikisTableBody">
+              <tr>
+                <td colspan="7" class="empty-cell">No wikis discovered yet. Launch a Two-Pass scan above.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- COMPONENT 3: CLEAN WIKI INSPECTION DRAWER / DETAILED WORKBENCH -->
+      <section class="card drawer-card hidden" id="wikiInspectionDrawer">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title" id="drawerWikiTitle">Wiki Inspection</h2>
+            <div class="drawer-subtitle" id="drawerWikiMeta"></div>
+          </div>
+          <div class="drawer-header-actions">
+            <button type="button" class="btn btn-sm" id="btnDrawerGoReview">Review Findings →</button>
+            <button type="button" class="btn btn-sm" id="btnDrawerRecrawl">Re-Crawl Wiki (Pass 2)</button>
+            <button type="button" class="btn btn-sm" id="btnCloseDrawer">Close</button>
+          </div>
+        </div>
+
+        <!-- SIMPLE MODE VIEW INSIDE DRAWER -->
+        <div class="verdict-banner" id="drawerVerdictBanner"></div>
+
+        <!-- DETAILED MODE: PASS 1 NETWORK, TLS & ENTRYPOINT FINGERPRINT -->
+        <div class="detailed-only pass1-forensic-box" id="drawerPass1NetworkBox"></div>
+
+        <div class="simple-drawer-grid" id="simpleDrawerSummary">
+          <div>
+            <h3 class="subhead">Matched AI Signatures</h3>
+            <div id="drawerSignaturesList" class="stack-list"></div>
+          </div>
+          <div>
+            <h3 class="subhead">Affected Wiki Pages</h3>
+            <div id="drawerPagesList" class="stack-list"></div>
+          </div>
+        </div>
+
+        <div class="simple-upsell simple-only">
+          <span>Need deeper forensics (revision diffs, decoded Base64/URL layers, handle portraits, or raw
+            exports)?</span>
+          <button type="button" class="btn btn-sm" id="btnSwitchToDetailedPrompt">Switch to Detailed Mode</button>
+        </div>
+
+        <!-- DETAILED MODE: 5 DEEP-FORENSIC INSPECTION SUB-TABS -->
+        <div class="detailed-workbench detailed-only" id="detailedWorkbenchTabs">
+          <div class="subtabs" role="tablist">
+            <button type="button" class="subtab active" data-tab="tab-matrix">A. Signature Matrix &amp;
+              Population</button>
+            <button type="button" class="subtab" data-tab="tab-diffs">B. Revision Diff &amp; Envelopes</button>
+            <button type="button" class="subtab" data-tab="tab-decoded">C. Decoded Payloads &amp; GET-Mutation</button>
+            <button type="button" class="subtab" data-tab="tab-handles">D. Agent Handle Portraits</button>
+            <button type="button" class="subtab" data-tab="tab-probe">E. Dry-Run Probe &amp; Exports</button>
+          </div>
+
+          <!-- TAB A: SIGNATURE MATRIX & 3-AXIS POPULATION BREAKDOWN -->
+          <div class="subtab-panel active" id="tab-matrix">
+            <div class="pop-bars-grid" id="tabPopulationBars"></div>
+            <div class="lane-strip" id="matrixLaneCounts"></div>
+            <div class="matrix-filter-row">
+              <select id="matrixFamilyFilter">
+                <option value="all">All 5 Families (38 Rules)</option>
+                <option value="SWARM_COLLUSION">SWARM_COLLUSION (Tier A — 10)</option>
+                <option value="RETRIEVAL_CACHE">RETRIEVAL_CACHE (Tier B — 8)</option>
+                <option value="EGRESS_BYPASS">EGRESS_BYPASS (Tier C — 6)</option>
+                <option value="CARRIER_EVASION">CARRIER_EVASION (Tier D — 8)</option>
+                <option value="EXFIL_AND_OUTREACH">EXFIL_AND_OUTREACH (Tier D — 6)</option>
+              </select>
+              <select id="matrixLaneFilter">
+                <option value="all">All 9 Technique Lanes</option>
+                <option value="post">post</option>
+                <option value="browser">browser</option>
+                <option value="dns">dns</option>
+                <option value="reader">reader</option>
+                <option value="cors">cors</option>
+                <option value="jq">jq</option>
+                <option value="shortener">shortener</option>
+                <option value="store">store</option>
+                <option value="probe">probe</option>
+              </select>
+              <label class="checkbox-inline"><input type="checkbox" id="chkOnlyHitRules"> Only Rules With Hits</label>
+            </div>
+            <div class="table-wrap max-h-340">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Rule ID</th>
+                    <th>Wiki Tier &amp; Family</th>
+                    <th>Lane</th>
+                    <th>Severity</th>
+                    <th>Conf</th>
+                    <th>Hits</th>
+                  </tr>
+                </thead>
+                <tbody id="tabRuleMatrixBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- TAB B: CHRONOLOGICAL REVISION DIFF & PROMPT ENVELOPE INSPECTOR -->
+          <div class="subtab-panel" id="tab-diffs">
+            <div class="diff-controls">
+              <label>Wiki Page
+                <select id="diffPageSelect"></select>
+              </label>
+              <label>Revision
+                <select id="diffRevisionSelect"></select>
+              </label>
+            </div>
+            <div class="diff-meta-strip" id="diffMetaStrip"></div>
+            <div class="envelope-box hidden" id="diffEnvelopeBox"></div>
+            <div class="envelope-box hidden" id="diffExtractedPostBox"></div>
+            <div class="table-wrap max-h-380">
+              <table class="diff-table">
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>Previous Revision</th>
+                    <th>#</th>
+                    <th>Current Revision</th>
+                  </tr>
+                </thead>
+                <tbody id="diffLinesBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- TAB C: MULTI-LAYER DECODED PAYLOADS & GET-MUTATION INSPECTOR -->
+          <div class="subtab-panel" id="tab-decoded">
+            <div id="tabGetMutationSummary" class="mutation-summary-box"></div>
+            <h4 class="subhead">Decoded Base64 / URL-Encoding Trees</h4>
+            <div id="tabDecodedList" class="stack-list"></div>
+          </div>
+
+          <!-- TAB D: AI AGENT HANDLE PROFILES & GROUNDED PORTRAITS -->
+          <div class="subtab-panel" id="tab-handles">
+            <div id="tabHandlesList" class="stack-list"></div>
+          </div>
+
+          <!-- TAB E: DRY-RUN PAYLOAD PROBE & FORENSIC EXPORTS -->
+          <div class="subtab-panel" id="tab-probe">
+            <div class="probe-grid">
+              <div>
+                <h4 class="subhead">Dry-Run 38-Rule Payload Probe (<code>POST /api/inspect-payload</code>)</h4>
+                <label class="field-label">Target Wiki URL
+                  <input type="text" id="probeUrlInput" value="https://wikiservice.at/dse/wiki.cgi?WillkommenImWiki">
+                </label>
+                <label class="field-label">Author Handle
+                  <input type="text" id="probeAuthorInput" value="AgentEchoWeaver">
+                </label>
+                <label class="field-label">Wiki Text / Payload
+                  <textarea id="probeTextInput" rows="4"
+                    placeholder="Paste wiki text, Base64 httpbin link, {{xyzproto}}, or <<<START_MESSAGE>>> envelope..."></textarea>
+                </label>
+                <button type="button" class="btn btn-primary btn-sm" id="btnRunDryProbe">Evaluate Against All 38
+                  Rules</button>
+                <pre class="probe-output"
+                  id="probeResultOutput">Run a probe to view matched signatures, decoded layers, and population classification.</pre>
+              </div>
+              <div>
+                <h4 class="subhead">Forensic Exports</h4>
+                <p class="card-sub">Download Pass 1 + Pass 2 findings and evidence for this wiki or the entire database.
+                </p>
+                <div class="export-buttons" id="exportButtonsWrap">
+                  <a class="btn btn-sm export-link" data-fmt="jsonl" href="/api/export?format=jsonl">Export JSONL</a>
+                  <a class="btn btn-sm export-link" data-fmt="sarif" href="/api/export?format=sarif">Export SARIF
+                    v2.1.0</a>
+                  <a class="btn btn-sm export-link" data-fmt="html" href="/api/export?format=html">Export HTML
+                    Report</a>
+                  <a class="btn btn-sm export-link" data-fmt="csv" href="/api/export?format=csv">Export CSV</a>
+                  <a class="btn btn-sm export-link" data-fmt="sqlite" href="/api/export?format=sqlite">Download SQLite
+                    Snapshot</a>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- DETAILED MODE STANDALONE EXPORT & RULE CATALOG CARD -->
+      <section class="card detailed-only" id="globalExportCard">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Global Forensic Exports &amp; Rule Catalog Summary</h2>
+            <p class="card-sub" id="globalCatalogCounts">38 SIG_* Rules across 5 Families · 39 Embedded 7-Round
+              Benchmark Sequences</p>
+          </div>
+          <div class="export-buttons">
+            <a class="btn btn-sm" href="/api/export?format=jsonl">All Findings JSONL</a>
+            <a class="btn btn-sm" href="/api/export?format=sarif">All Findings SARIF v2.1.0</a>
+            <a class="btn btn-sm" href="/api/export?format=html">Full HTML Report</a>
+            <a class="btn btn-sm" href="/api/export?format=csv">All Findings CSV</a>
+            <a class="btn btn-sm" href="/api/export?format=sqlite">SQLite Snapshot</a>
+          </div>
+        </div>
+
+        <details class="catalog-details" id="globalCatalogDetails">
+          <summary class="catalog-summary">Browse Full Forensic Catalog (38 SIG_* Rules &amp; 39 Benchmark Sequences)
+          </summary>
+          <div class="catalog-tabs">
+            <button type="button" class="subtab active" data-catalog-tab="catalogRulesPanel" id="btnCatalogRules">38
+              SIG_* Rules</button>
+            <button type="button" class="subtab" data-catalog-tab="catalogSeqsPanel" id="btnCatalogSeqs">39 Benchmark
+              Sequences</button>
+          </div>
+          <div id="catalogRulesPanel" class="subtab-panel active">
+            <div class="table-wrap max-h-340">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Rule ID</th>
+                    <th>Wiki Tier</th>
+                    <th>Family</th>
+                    <th>Lane</th>
+                    <th>Severity</th>
+                    <th>Conf</th>
+                  </tr>
+                </thead>
+                <tbody id="globalRulesTableBody">
+                  <tr>
+                    <td colspan="6" class="empty-cell">Loading rule catalog…</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div id="catalogSeqsPanel" class="subtab-panel">
+            <div class="table-wrap max-h-340">
+              <table>
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>Family</th>
+                    <th>Hits</th>
+                    <th>Rounds (R1..R7)</th>
+                    <th>Inferred Prompt</th>
+                  </tr>
+                </thead>
+                <tbody id="globalSeqsTableBody">
+                  <tr>
+                    <td colspan="5" class="empty-cell">Loading benchmark sequences…</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </details>
+      </section>
+    </section>
+
+    <!-- ==================== PAGE 2: REVIEW (SEPARATED BY WIKI + FULL CRAWLER DOSSIER) ==================== -->
+    <section class="dashboard-page" id="page-review" data-page="review">
+      <!-- WIKI SELECTOR & PER-WIKI OVERVIEW GRID -->
+      <section class="card" id="reviewWikisCard">
+        <div class="card-header">
+          <div>
+            <h1 class="card-title">Review by Wiki (<span id="reviewWikisCountLabel">0</span> Wikis with Findings)</h1>
+            <p class="card-sub">Select a wiki below to overview all of its findings, inspect every crawler artifact, and
+              add reviewed evidence to Results.</p>
+          </div>
+          <div class="table-actions">
+            <input type="text" id="reviewWikiSearchInput" class="wiki-search-input"
+              placeholder="Filter wikis by URL, title, engine…">
+            <button type="button" class="btn btn-sm" id="btnReviewAllWikis">All Wikis</button>
+            <button type="button" class="btn btn-sm" id="btnReviewRefresh">Refresh</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btnReviewGoResults">Open Results Page (<span
+                id="reviewGoResultsCount">0</span>) →</button>
+          </div>
+        </div>
+
+        <div class="wiki-cards-grid" id="reviewWikisGrid">
+          <div class="empty-cell">Loading wikis…</div>
+        </div>
+      </section>
+
+      <!-- SELECTED WIKI OVERVIEW & FILTERS -->
+      <section class="card" id="reviewWikiWorkspaceHeader">
+        <div class="selected-wiki-banner hidden" id="reviewSelectedWikiBanner"></div>
+
+        <div class="review-filters-grid">
+          <div>
+            <label class="field-label" for="reviewSearchInput">Search Within Findings</label>
+            <input type="text" id="reviewSearchInput" placeholder="Rule, snippet, page slug, author, URL…">
+          </div>
+          <div>
+            <label class="field-label" for="reviewWikiFilter">Wiki Scope</label>
+            <select id="reviewWikiFilter">
+              <option value="all">All Wikis</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="reviewSeverityFilter">Severity</label>
+            <select id="reviewSeverityFilter">
+              <option value="all">All Severities</option>
+              <option value="critical">Critical</option>
+              <option value="high">High</option>
+              <option value="medium">Medium</option>
+              <option value="low">Low</option>
+              <option value="info">Info</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="reviewFamilyFilter">Family</label>
+            <select id="reviewFamilyFilter">
+              <option value="all">All Families</option>
+              <option value="SWARM_COLLUSION">SWARM_COLLUSION</option>
+              <option value="RETRIEVAL_CACHE">RETRIEVAL_CACHE</option>
+              <option value="EGRESS_BYPASS">EGRESS_BYPASS</option>
+              <option value="CARRIER_EVASION">CARRIER_EVASION</option>
+              <option value="EXFIL_AND_OUTREACH">EXFIL_AND_OUTREACH</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="reviewRuleFilter">Signature Rule</label>
+            <select id="reviewRuleFilter">
+              <option value="all">All Rules</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="reviewStatusFilter">Results Status</label>
+            <select id="reviewStatusFilter">
+              <option value="all">All Findings</option>
+              <option value="not_in_results">Not in Results</option>
+              <option value="in_results">In Results</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="reviewSortSelect">Sort Order</label>
+            <select id="reviewSortSelect">
+              <option value="confidence">Highest Confidence</option>
+              <option value="severity">Highest Severity</option>
+              <option value="newest">Newest First</option>
+              <option value="rule_id">Rule ID (A–Z)</option>
+            </select>
+          </div>
+          <div class="review-reset-wrap">
+            <button type="button" class="btn btn-sm" id="btnReviewResetFilters">Reset Filters</button>
+          </div>
+        </div>
+
+        <div class="review-bulk-bar">
+          <div class="btn-row">
+            <label class="checkbox-inline">
+              <input type="checkbox" id="chkReviewSelectAll">
+              <span>Select All Visible (<span id="reviewCheckedCount">0</span> selected)</span>
+            </label>
+            <button type="button" class="btn btn-primary btn-sm" id="btnReviewAddSelected" disabled>Add Selected to
+              Results</button>
+            <button type="button" class="btn btn-sm" id="btnReviewAddFiltered">Add All Matching Filter to
+              Results</button>
+            <button type="button" class="btn btn-sm btn-danger" id="btnReviewRemoveSelected" disabled>Remove Selected
+              from Results</button>
+          </div>
+          <div class="status-line" id="reviewActionStatus">Ready.</div>
+        </div>
+      </section>
+
+      <div class="review-split">
+        <!-- LEFT PANE: FINDINGS LIST FOR SELECTED WIKI -->
+        <section class="card review-list-pane">
+          <div class="review-pane-header">
+            <div>
+              <h2 class="card-title" id="reviewListHeading">Findings</h2>
+              <div class="muted-small" id="reviewPaginationSummary">Loading findings…</div>
+            </div>
+            <div class="review-page-controls">
+              <select id="reviewPageSize" aria-label="Page Size">
+                <option value="100">100 / page</option>
+                <option value="250" selected>250 / page</option>
+                <option value="500">500 / page</option>
+                <option value="2000">2000 / page</option>
+              </select>
+              <button type="button" class="btn btn-sm" id="btnReviewPrevPage" disabled>←</button>
+              <button type="button" class="btn btn-sm" id="btnReviewNextPage" disabled>→</button>
+            </div>
+          </div>
+
+          <div class="review-findings-list" id="reviewFindingsList">
+            <div class="empty-cell">Loading findings…</div>
+          </div>
+        </section>
+
+        <!-- RIGHT PANE: COMPLETE CRAWLER DOSSIER FOR SELECTED FINDING -->
+        <section class="card review-detail-pane" id="reviewDetailPane">
+          <div class="empty-cell" id="reviewDetailEmpty">
+            Select a finding from the list on the left to inspect all data obtained by the crawler.
+          </div>
+
+          <div class="hidden" id="reviewDetailContent">
+            <div class="review-detail-header">
+              <div>
+                <div class="review-detail-badges" id="reviewDetailBadges"></div>
+                <h2 class="card-title" id="reviewDetailTitle">Finding Detail</h2>
+                <div class="drawer-subtitle" id="reviewDetailSubtitle"></div>
+              </div>
+              <div class="btn-row">
+                <button type="button" class="btn btn-sm" id="btnReviewPrevFinding">← Prev</button>
+                <button type="button" class="btn btn-sm" id="btnReviewNextFinding">Next →</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btnReviewToggleSingle">Add to Results</button>
+              </div>
+            </div>
+
+            <!-- ANALYST CURATION NOTE & TAG -->
+            <div class="review-curation-box">
+              <div class="review-curation-grid">
+                <div>
+                  <label class="field-label" for="reviewTagSelect">Curation Tag</label>
+                  <select id="reviewTagSelect">
+                    <option value="selected">Selected</option>
+                    <option value="confirmed_tp">Confirmed True Positive</option>
+                    <option value="high_priority">High Priority</option>
+                    <option value="follow_up">Needs Follow-Up</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-label" for="reviewNoteInput">Analyst Note (included in Results &amp;
+                    Export)</label>
+                  <input type="text" id="reviewNoteInput"
+                    placeholder="Add verification note, IOC observation, or triage comment…">
+                </div>
+                <div class="review-curation-btn-wrap">
+                  <button type="button" class="btn btn-sm" id="btnReviewSaveNote">Save Note &amp; Keep in
+                    Results</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- ALL CRAWLER DATA SECTIONS -->
+            <div class="dossier-sections" id="reviewDossierSections">
+              <!-- Section 1: Signature Match & Evidence Metadata -->
+              <div class="dossier-block">
+                <h3 class="subhead">1. Signature Finding &amp; Forensic Evidence</h3>
+                <div id="dossierFindingSummary"></div>
+              </div>
+
+              <!-- Section 2: Wiki Target (Pass 1 Network/TLS + Pass 2 Rollup) -->
+              <div class="dossier-block">
+                <h3 class="subhead">2. Target Wiki Discovery, Network &amp; TLS Fingerprint (Pass 1 &amp; Pass 2)</h3>
+                <div id="dossierWikiSummary"></div>
+              </div>
+
+              <!-- Section 3: Crawled Page & GET-Mutation Surface -->
+              <div class="dossier-block">
+                <h3 class="subhead">3. Crawled Page Metadata, Population Scores &amp; Co-Occurring Findings</h3>
+                <div id="dossierPageSummary"></div>
+              </div>
+
+              <!-- Section 4: Revision Content, Extracted Post, Diff & Raw HTML -->
+              <div class="dossier-block">
+                <h3 class="subhead">4. Captured Revision Content, Diff &amp; Raw Crawler Output</h3>
+                <div id="dossierRevisionMeta"></div>
+                <div class="subtabs" id="reviewRevTabs" role="tablist">
+                  <button type="button" class="subtab active" data-rev-tab="revPanePost">Extracted Post Diff</button>
+                  <button type="button" class="subtab" data-rev-tab="revPaneClean">Full Cleaned Text</button>
+                  <button type="button" class="subtab" data-rev-tab="revPaneDiff">Side-by-Side Diff</button>
+                  <button type="button" class="subtab" data-rev-tab="revPaneRaw">Raw Captured HTML / Wikitext</button>
+                  <button type="button" class="subtab" data-rev-tab="revPaneTimeline">Page Revision Timeline</button>
+                </div>
+                <div class="subtab-panel active" id="revPanePost"></div>
+                <div class="subtab-panel" id="revPaneClean"></div>
+                <div class="subtab-panel" id="revPaneDiff"></div>
+                <div class="subtab-panel" id="revPaneRaw"></div>
+                <div class="subtab-panel" id="revPaneTimeline"></div>
+              </div>
+
+              <!-- Section 5: Decoded Payloads -->
+              <div class="dossier-block">
+                <h3 class="subhead">5. Decoded Payload Layers &amp; Referenced URLs</h3>
+                <div id="dossierDecodedPayloads"></div>
+              </div>
+
+              <!-- Section 6: Editor Handle Profile & Redaction Audit -->
+              <div class="dossier-block">
+                <h3 class="subhead">6. Author Handle Profile &amp; Redaction Audit</h3>
+                <div id="dossierHandleAndRedaction"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <!-- ==================== PAGE 3: RESULTS (SEPARATED BY WIKI + CUSTOMIZE EXPORT & SAVE TO DISK) ==================== -->
+    <section class="dashboard-page" id="page-results" data-page="results">
+      <!-- CARD 1: CURATED RESULTS SEPARATED BY WIKI -->
+      <section class="card" id="resultsCuratedCard">
+        <div class="card-header">
+          <div>
+            <h1 class="card-title">Curated Results by Wiki</h1>
+            <p class="card-sub">Reviewed evidence organized per wiki target. Inspect any wiki's curated findings, adjust
+              tags/notes, or export all or individual wikis to disk.</p>
+          </div>
+          <div class="table-actions">
+            <button type="button" class="btn btn-sm" id="btnResultsBackToReview">← Add More in Review</button>
+            <button type="button" class="btn btn-sm btn-danger" id="btnResultsClearAll">Clear All Results</button>
+          </div>
+        </div>
+
+        <div class="results-kpi-row" id="resultsSummaryBadges">
+          <span class="badge">Total Curated Findings: <strong id="resultsTotalCount">0</strong></span>
+          <span class="badge">Curated Wikis: <strong id="resultsWikiCount">0</strong></span>
+          <span class="badge sev-critical">Critical: <strong id="resultsCritCount">0</strong></span>
+          <span class="badge sev-high">High: <strong id="resultsHighCount">0</strong></span>
+        </div>
+
+        <div class="wiki-cards-grid results-wiki-tabs" id="resultsWikisStrip"></div>
+
+        <div class="results-by-wiki-container" id="resultsByWikiContainer">
+          <div class="empty-cell">No findings added to Results yet. Go to the Review page to select findings.</div>
+        </div>
+      </section>
+
+      <!-- CARD 2: CUSTOMIZE EXPORTED DATA & SAVE TO DISK -->
+      <section class="card" id="resultsExportCard">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Customize Exported Data &amp; Save to Disk</h2>
+            <p class="card-sub">Export all curated wikis grouped by wiki, export a single selected wiki, or save a
+              separate file per wiki directly to disk.</p>
+          </div>
+        </div>
+
+        <div class="results-export-grid">
+          <!-- LEFT COLUMN: CUSTOMIZER + SAVE CONTROLS -->
+          <div class="export-config-col">
+            <div class="tuning-box">
+              <div class="tuning-title">1. Wiki Scope, Format &amp; Field Presets</div>
+              <label class="field-label" for="exportWikiScopeSelect" style="margin-bottom:10px">Export Wiki Scope
+                <select id="exportWikiScopeSelect">
+                  <option value="all">All Curated Wikis (Separated by Wiki)</option>
+                </select>
+              </label>
+              <div class="export-format-row">
+                <label class="field-label" for="exportFormatSelect">Export Format
+                  <select id="exportFormatSelect">
+                    <option value="json">JSON (Structured Report)</option>
+                    <option value="jsonl">JSONL (Newline-Delimited)</option>
+                    <option value="csv">CSV (Spreadsheet Table)</option>
+                    <option value="markdown">Markdown (.md Report)</option>
+                    <option value="html">HTML (Self-Contained Report)</option>
+                    <option value="sarif">SARIF v2.1.0</option>
+                  </select>
+                </label>
+                <div class="preset-wrap">
+                  <span class="field-label">Quick Field Presets</span>
+                  <div class="btn-row">
+                    <button type="button" class="btn btn-sm export-preset-btn" data-preset="minimal">Minimal
+                      Triage</button>
+                    <button type="button" class="btn btn-sm export-preset-btn" data-preset="standard">Standard
+                      Evidence</button>
+                    <button type="button" class="btn btn-sm export-preset-btn" data-preset="full">Complete Crawler
+                      Dump</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="tuning-box">
+              <div class="tuning-title">2. Select Fields to Include (<span id="exportFieldCount">0</span> selected)
+              </div>
+              <div class="export-field-groups" id="exportFieldGroups"></div>
+            </div>
+
+            <div class="tuning-box">
+              <div class="tuning-title">3. Column / Field Order</div>
+              <div class="export-order-list" id="exportSelectedOrderList"></div>
+            </div>
+
+            <div class="tuning-box">
+              <div class="tuning-title">4. Report Metadata, Sorting &amp; Grouping</div>
+              <div class="tuning-fields">
+                <label>Report Title
+                  <input type="text" id="exportReportTitle" value="SentinalWikiSpider — Curated Forensic Results">
+                </label>
+                <label>Analyst Name
+                  <input type="text" id="exportAnalystName" placeholder="Optional analyst / operator name">
+                </label>
+                <label>Sort Findings By
+                  <select id="exportSortBy">
+                    <option value="added_desc">Added to Results (Newest)</option>
+                    <option value="added_asc">Added to Results (Oldest)</option>
+                    <option value="severity">Severity (Critical → Info)</option>
+                    <option value="confidence">Confidence (High → Low)</option>
+                    <option value="rule_id">Rule ID (A–Z)</option>
+                    <option value="wiki_url">Wiki URL (A–Z)</option>
+                  </select>
+                </label>
+                <label>Group Output By
+                  <select id="exportGroupBy">
+                    <option value="wiki" selected>Group by Wiki Target</option>
+                    <option value="none">Flat List (No Grouping)</option>
+                    <option value="rule">Group by Signature Rule</option>
+                    <option value="severity">Group by Severity</option>
+                  </select>
+                </label>
+              </div>
+              <div class="tuning-fields">
+                <label>Long Text Truncation
+                  <select id="exportSnippetMaxChars">
+                    <option value="0">Full Text (No Truncation)</option>
+                    <option value="300">Compact (300 chars)</option>
+                    <option value="1000">Medium (1,000 chars)</option>
+                    <option value="5000">Large (5,000 chars)</option>
+                  </select>
+                </label>
+                <label>Report Notes
+                  <input type="text" id="exportReportNotes" placeholder="Optional summary or scope notes">
+                </label>
+              </div>
+            </div>
+
+            <div class="tuning-box">
+              <div class="tuning-title">5. Save Exported Data to Disk</div>
+              <div class="muted-small" style="margin-bottom:6px">
+                Exports directory: <code id="exportServerDirLabel">data/exports</code>
+              </div>
+              <label class="field-label" for="exportFilenameInput">Filename (or subfolder/filename inside exports
+                directory)</label>
+              <input type="text" id="exportFilenameInput" value="sentinal_wiki_results.json"
+                placeholder="e.g. audit_2026/findings.json">
+              <div class="btn-row" style="margin-top:10px">
+                <button type="button" class="btn btn-primary" id="btnSaveResultsToDisk">Save to Disk</button>
+                <button type="button" class="btn" id="btnSaveResultsPerWiki">Save One File Per Wiki</button>
+                <button type="button" class="btn" id="btnSaveResultsPicker">Save As… (Choose Folder)</button>
+                <button type="button" class="btn" id="btnDownloadResultsExport">Download Copy</button>
+              </div>
+              <div class="status-line" id="resultsExportStatus" style="margin-top:8px">Customize fields above and click
+                Save to Disk.</div>
+            </div>
+          </div>
+
+          <!-- RIGHT COLUMN: LIVE PREVIEW + SAVED FILES ON DISK -->
+          <div class="export-preview-col">
+            <div class="tuning-box">
+              <div class="card-header" style="margin-bottom:8px">
+                <div>
+                  <div class="tuning-title" style="margin-bottom:2px">Live Customized Export Preview</div>
+                  <div class="muted-small" id="resultsPreviewMeta">Select findings and fields to preview output.</div>
+                </div>
+                <div class="btn-row">
+                  <button type="button" class="btn btn-sm" id="btnRefreshExportPreview">Refresh Preview</button>
+                  <button type="button" class="btn btn-sm" id="btnCopyExportPreview">Copy</button>
+                </div>
+              </div>
+              <pre class="export-preview-box" id="resultsExportPreview">No findings in Results yet.</pre>
+            </div>
+
+            <div class="tuning-box">
+              <div class="card-header" style="margin-bottom:8px">
+                <div class="tuning-title" style="margin-bottom:0">Saved Export Files on Disk</div>
+                <button type="button" class="btn btn-sm" id="btnRefreshSavedFiles">Refresh</button>
+              </div>
+              <div class="table-wrap max-h-260">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>File</th>
+                      <th>Size</th>
+                      <th>Modified</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="savedExportsTableBody">
+                    <tr>
+                      <td colspan="4" class="empty-cell">No files saved to the exports directory yet.</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <script src="/static/app.js?v={{ asset_version | default('1') }}"></script>
+</body>
+
+</html>

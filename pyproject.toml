@@ -1,0 +1,53 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sentinal-wiki-spider"
+version = "0.1.0"
+description = "Standalone Two-Pass IP-Range Wiki Discovery & Autonomous AI Activity Forensic Detector"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "sqlalchemy>=2.0.35",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.31.0",
+    "typer>=0.12.5",
+    "rich>=13.9.0",
+    "pydantic>=2.9.2",
+    "pydantic-settings>=2.5.2",
+    "httpx>=0.27.2",
+    "selectolax>=0.3.21",
+    "jinja2>=3.1.4",
+    "python-multipart>=0.0.12",
+]
+
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.2.0"]
+dev = ["pytest>=8.3.0", "pytest-asyncio>=0.24.0", "ruff>=0.6.9"]
+
+[project.scripts]
+sentinal-wiki-spider = "sentinal_wiki_spider.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sentinal_wiki_spider"]
+
+[dependency-groups]
+dev = ["pytest>=8.3.0", "pytest-asyncio>=0.24.0", "ruff>=0.6.9"]
+
+[tool.uv]
+managed = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 115
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]
+ignore = ["E501"]

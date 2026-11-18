@@ -1,0 +1,11 @@
+# label: ProWiki Cluster
+# description: ProWiki / UseModWiki farm endpoints (wikiservice.at /dse, /probier, /fractal, /dorfwiki, /gruender, /demo & prowiki.org/wiki4d)
+# ports: 443, 80
+# category: wiki_cluster
+https://wikiservice.at/dse/wiki.cgi
+https://wikiservice.at/probier/wiki.cgi
+https://wikiservice.at/fractal/wiki.cgi
+https://wikiservice.at/dorfwiki/wiki.cgi
+https://wikiservice.at/gruender/wiki.cgi
+https://wikiservice.at/demo/wiki.cgi
+https://prowiki.org/wiki4d/

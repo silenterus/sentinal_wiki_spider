@@ -1,0 +1,471 @@
+"""4-Layer Pass 1 Wiki Engine, Open-Write, GET-Mutation, AI-Hint & Entrypoint Fingerprinter."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+from selectolax.lexbor import LexborHTMLParser as HTMLParser
+
+from sentinal_wiki_spider.config import settings
+from sentinal_wiki_spider.crawler.frontier import safe_urljoin, safe_urlsplit
+from sentinal_wiki_spider.crawler.mutation_probe import inspect_url_and_forms_for_get_mutation
+from sentinal_wiki_spider.forensics.classifier import score_and_classify_population
+from sentinal_wiki_spider.forensics.decoder import decode_recursive_payloads
+from sentinal_wiki_spider.forensics.redactor import redact_text_with_audit
+from sentinal_wiki_spider.forensics.signatures import evaluate_signatures
+
+
+@dataclass(frozen=True, slots=True)
+class WikiEngineProfile:
+    engine: str
+    patterns: tuple[str, ...]
+    generator_markers: tuple[str, ...] = ()
+    base_weight: float = 0.45
+
+
+WIKI_ENGINE_PROFILES: tuple[WikiEngineProfile, ...] = (
+    WikiEngineProfile(
+        engine="usemod_prowiki",
+        patterns=(
+            "wiki.cgi",
+            "wiki2.cgi",
+            "usemodwiki",
+            "prowiki",
+            "action=rc",
+            "action=browse",
+            "willkommenimwiki",
+            "/dse/",
+            "wikiservice.at",
+            "prowiki.org",
+        ),
+        generator_markers=("usemod", "prowiki"),
+        base_weight=0.48,
+    ),
+    WikiEngineProfile(
+        engine="oddmuse",
+        patterns=(
+            "wiki.pl",
+            "oddmuse",
+            "action=rc;all=1",
+            "action=browse;raw=1",
+            "ludism.org",
+            "texteditors.org",
+            "emacswiki.org",
+        ),
+        generator_markers=("oddmuse",),
+        base_weight=0.48,
+    ),
+    WikiEngineProfile(
+        engine="mediawiki",
+        patterns=(
+            "mediawiki",
+            "wgcanonicalspecialpagename",
+            "special:recentchanges",
+            "special:allpages",
+            "mw-content-text",
+            "api.php?action=query",
+            "oldid=",
+            "/w/index.php",
+            "wgpagename",
+            "ca-edit",
+        ),
+        generator_markers=("mediawiki",),
+        base_weight=0.48,
+    ),
+    WikiEngineProfile(
+        engine="dokuwiki",
+        patterns=(
+            "dokuwiki",
+            "doku.php",
+            "do=recent",
+            "do=revisions",
+            "dokuwiki__content",
+        ),
+        generator_markers=("dokuwiki",),
+        base_weight=0.48,
+    ),
+    WikiEngineProfile(
+        engine="pmwiki",
+        patterns=(
+            "pmwiki.php",
+            "n=main.recentchanges",
+            "n=site.allrecentchanges",
+            "pmwiki",
+        ),
+        generator_markers=("pmwiki",),
+        base_weight=0.48,
+    ),
+    WikiEngineProfile(
+        engine="moinmoin",
+        patterns=(
+            "moinmoin",
+            "action=infolink",
+            "moin_content",
+            "powered by moinmoin",
+        ),
+        generator_markers=("moinmoin",),
+        base_weight=0.48,
+    ),
+)
+
+_GENERIC_WIKI_MARKERS: tuple[str, ...] = (
+    "recentchanges",
+    "allpages",
+    "pageindex",
+    "action=history",
+    "action=edit",
+    "do=recent",
+    "special:recentchanges",
+    "wiki",
+)
+
+_OPEN_WRITE_ACTION_RE = re.compile(
+    r"(?:edit|save|submit|create|post|wiki\.cgi|wiki\.pl|doku\.php|pmwiki\.php)",
+    re.IGNORECASE,
+)
+_EDIT_TAB_RE = re.compile(r"(?:id=['\"]ca-edit['\"]|[?&;]action=edit\b|[?&;]do=edit\b)", re.IGNORECASE)
+_LOGIN_WALL_RE = re.compile(r"(?:Special:UserLogin|you must log in|login required|must be logged in)", re.IGNORECASE)
+
+
+@dataclass(slots=True)
+class WikiFingerprintResult:
+    """Pass 1 4-layer wiki surface fingerprint and early AI hint output."""
+
+    is_wiki: bool = False
+    pass1_status: str = "non_wiki_http"  # wiki_confirmed | non_wiki_http | unreachable
+    wiki_engine: str = "none"
+    wiki_confidence_score: float = 0.0
+    page_title: str | None = None
+    has_open_write_surface: bool = False
+    is_get_mutation_candidate: bool = False
+    write_surface_score: float = 0.0
+    pass1_ai_hint_score: float = 0.0
+    pass1_matched_rules: list[str] = field(default_factory=list)
+    dominant_population_hint: str = "benign"
+    best_wiki_root_url: str = ""
+    recent_changes_url: str | None = None
+    page_index_url: str | None = None
+    api_endpoint_url: str | None = None
+    discovered_links: list[str] = field(default_factory=list)
+    response_snippet_redacted: str = ""
+
+
+def _extract_dom_signals(
+    body_text: str,
+) -> tuple[str | None, str, list[dict[str, object]], list[str]]:
+    title: str | None = None
+    generator = ""
+    forms: list[dict[str, object]] = []
+    links: list[str] = []
+
+    if not body_text or "<" not in body_text:
+        return title, generator, forms, links
+
+    try:
+        tree = HTMLParser(body_text[:65536])
+        t_node = tree.css_first("title")
+        if t_node:
+            t_txt = t_node.text(strip=True)
+            if t_txt:
+                title = t_txt[:1024]
+
+        for meta in tree.css("meta"):
+            name_attr = (meta.attributes.get("name") or "").lower()
+            if name_attr == "generator":
+                generator += " " + (meta.attributes.get("content") or "")
+
+        for f_node in tree.css("form")[:25]:
+            textareas = [
+                {"name": ta.attributes.get("name") or "text", "value": ta.text() or ""}
+                for ta in f_node.css("textarea")[:10]
+            ]
+            inputs = [
+                {
+                    "name": inp.attributes.get("name") or "",
+                    "type": (inp.attributes.get("type") or "text").lower(),
+                    "value": inp.attributes.get("value") or "",
+                }
+                for inp in f_node.css("input")[:25]
+            ]
+            forms.append(
+                {
+                    "method": (f_node.attributes.get("method") or "GET").upper(),
+                    "action": f_node.attributes.get("action") or "",
+                    "inputs": inputs,
+                    "textareas": textareas,
+                }
+            )
+
+        for a_node in tree.css("a")[:100]:
+            href = (a_node.attributes.get("href") or "").strip()
+            if href and not href.startswith(("#", "javascript:", "mailto:")):
+                links.append(href)
+    except Exception:
+        pass
+
+    return title, generator.strip(), forms, links
+
+
+def _extract_entrypoints(
+    *,
+    best_url: str,
+    wiki_engine: str,
+    is_wiki: bool,
+    links: list[str],
+    probe_paths_hit: list[str],
+    body_text: str,
+) -> tuple[str, str | None, str | None, str | None]:
+    """Extract canonical wiki root, RecentChanges, PageIndex, and API endpoints."""
+    split = safe_urlsplit(best_url)
+    origin = f"{split.scheme}://{split.netloc}" if split.scheme and split.netloc else ""
+    abs_links = [j for lk in links if (j := safe_urljoin(best_url, lk))]
+    probe_urls = [
+        (safe_urljoin(origin + "/", p.lstrip("/")) or p) if origin else p
+        for p in probe_paths_hit
+    ]
+    all_candidates = [*probe_urls, *abs_links, best_url]
+
+    recent_changes_url: str | None = None
+    page_index_url: str | None = None
+    api_endpoint_url: str | None = None
+    best_root = best_url
+
+    for cand in all_candidates:
+        cl = cand.lower()
+        if not recent_changes_url and (
+            "action=rc" in cl
+            or "special:recentchanges" in cl
+            or "do=recent" in cl
+            or "recentchanges" in cl
+        ):
+            recent_changes_url = cand
+        if not page_index_url and (
+            "action=index" in cl
+            or "special:allpages" in cl
+            or "do=index" in cl
+            or "pageindex" in cl
+        ):
+            page_index_url = cand
+        if not api_endpoint_url and "api.php" in cl:
+            api_endpoint_url = cand.split("?", 1)[0]
+
+    # Derive canonical root & missing defaults when a wiki is confirmed
+    if is_wiki and origin:
+        if wiki_engine in ("usemod_prowiki", "oddmuse"):
+            cgi_match = re.search(
+                r"(https?://[^/]+(?:/[^?\s\"'<>]*)?/(?:wiki2?\.cgi|wiki\.pl))",
+                " ".join(all_candidates),
+                re.IGNORECASE,
+            )
+            cgi_base = cgi_match.group(1) if cgi_match else (
+                best_url.split("?")[0]
+                if (best_url.lower().endswith((".cgi", ".pl")) or "?" in best_url)
+                else f"{origin}/{'wiki.pl' if wiki_engine == 'oddmuse' else 'wiki.cgi'}"
+            )
+            best_root = cgi_base
+            if not recent_changes_url:
+                recent_changes_url = (
+                    f"{cgi_base}?action=rc"
+                    if wiki_engine == "oddmuse"
+                    else f"{cgi_base}?action=rc&all=1&showedit=1"
+                )
+            if not page_index_url:
+                page_index_url = f"{cgi_base}?action=index"
+        elif wiki_engine == "mediawiki":
+            # Detect wgScriptPath from HTML if present, else api/index path prefix
+            sp_m = re.search(r'["\']wgScriptPath["\']\s*:\s*["\']([^"\']*)["\']', body_text)
+            best_path = split.path.rstrip("/")
+            if sp_m:
+                sp = sp_m.group(1).rstrip("/")
+                script_base = f"{origin}{sp}"
+            elif "/w/" in " ".join(all_candidates).lower():
+                script_base = f"{origin}/w"
+            elif api_endpoint_url and api_endpoint_url.lower().endswith("/api.php"):
+                script_base = api_endpoint_url[:-len("/api.php")]
+            elif best_path.lower().endswith(("/index.php", "/api.php")):
+                parent = best_path.rsplit("/", 1)[0]
+                script_base = f"{origin}{parent}"
+            else:
+                script_base = origin
+            best_root = best_url
+            if not api_endpoint_url:
+                api_endpoint_url = f"{script_base}/api.php"
+            if not recent_changes_url:
+                recent_changes_url = f"{script_base}/index.php?title=Special:RecentChanges"
+            if not page_index_url:
+                page_index_url = f"{script_base}/index.php?title=Special:AllPages"
+        elif wiki_engine == "dokuwiki":
+            base_doku = (
+                recent_changes_url.split("?")[0]
+                if recent_changes_url and "doku.php" in recent_changes_url.lower()
+                else (
+                    f"{origin}{split.path}"
+                    if split.path.lower().endswith("doku.php")
+                    else f"{origin}/doku.php"
+                )
+            )
+            best_root = base_doku
+            if not recent_changes_url:
+                recent_changes_url = f"{base_doku}?do=recent"
+            if not page_index_url:
+                page_index_url = f"{base_doku}?do=index"
+        elif wiki_engine == "pmwiki":
+            base_pm = (
+                recent_changes_url.split("?")[0]
+                if recent_changes_url and "pmwiki.php" in recent_changes_url.lower()
+                else (
+                    f"{origin}{split.path}"
+                    if split.path.lower().endswith("pmwiki.php")
+                    else f"{origin}/pmwiki.php"
+                )
+            )
+            best_root = base_pm
+            if not recent_changes_url:
+                recent_changes_url = f"{base_pm}?n=Main.RecentChanges"
+            if not page_index_url:
+                page_index_url = f"{base_pm}?n=Site.AllRecentChanges"
+        elif wiki_engine == "moinmoin":
+            best_root = best_url
+            if not recent_changes_url:
+                recent_changes_url = f"{origin}/RecentChanges"
+            if not page_index_url:
+                page_index_url = f"{origin}/TitleIndex"
+        elif wiki_engine == "generic_wiki":
+            best_root = best_url
+            if not recent_changes_url:
+                recent_changes_url = f"{origin}/RecentChanges"
+
+    return best_root, recent_changes_url, page_index_url, api_endpoint_url
+
+
+def fingerprint_wiki_response(
+    *,
+    url: str,
+    http_status: int | None,
+    headers: dict[str, str],
+    body_text: str,
+    probe_paths_hit: list[str] | None = None,
+    robots_disallows: list[str] | None = None,
+    min_wiki_confidence: float | None = None,
+) -> WikiFingerprintResult:
+    """Evaluate HTTP response + probed wiki paths across 4 wiki-focused layers."""
+    res = WikiFingerprintResult(best_wiki_root_url=url)
+    threshold = (
+        settings.min_wiki_confidence
+        if min_wiki_confidence is None
+        else float(min_wiki_confidence)
+    )
+    snippet = (body_text or "")[:65536]
+    title, generator, forms, links = _extract_dom_signals(snippet)
+    res.page_title = title
+    res.discovered_links = list(dict.fromkeys(links))[:50]
+
+    redacted = redact_text_with_audit(
+        snippet[:4000],
+        max_b64_depth=settings.max_base64_depth,
+        enabled=settings.enable_redaction,
+    )
+    res.response_snippet_redacted = redacted.redacted_text
+
+    hdr_text = " ".join(f"{k}:{v}" for k, v in (headers or {}).items())
+    robots_text = " ".join(robots_disallows or [])
+    paths_text = " ".join(probe_paths_hit or [])
+    surface_haystack = " ".join(
+        [url, title or "", generator, hdr_text, robots_text, paths_text, snippet[:24576]]
+    ).lower()
+    gen_lower = generator.lower()
+
+    # Layer 1: 7-Engine Wiki Identification (0.0 - 1.0)
+    best_engine = "none"
+    best_score = 0.0
+
+    for prof in WIKI_ENGINE_PROFILES:
+        hits = sum(1 for pat in prof.patterns if pat in surface_haystack)
+        gen_hit = any(gm in gen_lower for gm in prof.generator_markers)
+        if hits == 0 and not gen_hit:
+            continue
+        score = prof.base_weight + max(0, hits - 1) * 0.12 + (0.18 if gen_hit else 0.0)
+        if prof.engine == "mediawiki" and any("api.php" in p.lower() for p in (probe_paths_hit or [])):
+            score += 0.12
+        if any(p.lower() != "/robots.txt" for p in (probe_paths_hit or [])) and prof.engine != "none":
+            score += 0.08
+        score = min(0.98, score)
+        if score > best_score:
+            best_score = score
+            best_engine = prof.engine
+
+    # Generic Wiki fallback (requires >=2 distinct structural markers or title+'wiki'+structural marker)
+    if best_score < threshold:
+        gen_hits = [m for m in _GENERIC_WIKI_MARKERS if m in surface_haystack]
+        structural_hits = [m for m in gen_hits if m != "wiki"]
+        title_has_wiki = bool(title and "wiki" in title.lower())
+        if len(structural_hits) >= 2 or (title_has_wiki and len(structural_hits) >= 1):
+            best_engine = "generic_wiki"
+            best_score = min(0.75, 0.38 + len(structural_hits) * 0.12 + (0.10 if title_has_wiki else 0.0))
+
+    if http_status is not None and http_status >= 500 and best_score < 0.50:
+        best_score = min(best_score, 0.25)
+
+    res.wiki_engine = best_engine if best_score >= threshold else "none"
+    res.wiki_confidence_score = round(min(1.0, max(0.0, best_score)), 4)
+    res.is_wiki = res.wiki_confidence_score >= threshold
+    res.pass1_status = "wiki_confirmed" if res.is_wiki else "non_wiki_http"
+
+    # Layer 2: Anonymous Write & GET-Mutation Surface Detection (0.0 - 0.30)
+    write_score = 0.0
+    for form in forms:
+        action = str(form.get("action") or "")
+        if form.get("textareas") or _OPEN_WRITE_ACTION_RE.search(action):
+            res.has_open_write_surface = True
+            write_score = max(write_score, 0.22)
+            break
+
+    if not res.has_open_write_surface and _EDIT_TAB_RE.search(snippet) and not _LOGIN_WALL_RE.search(snippet):
+        res.has_open_write_surface = True
+        write_score = max(write_score, 0.18)
+
+    mut = inspect_url_and_forms_for_get_mutation(url=url, forms=forms, links=links)
+    res.is_get_mutation_candidate = mut.is_get_mutation_candidate
+    if mut.is_get_mutation_candidate:
+        res.has_open_write_surface = True
+        write_score = min(0.30, max(write_score, 0.18) + 0.08)
+    res.write_surface_score = round(write_score, 4)
+
+    # Layer 3: Pass 1 Early AI Hint Scan (0.0 - 1.0)
+    findings = evaluate_signatures(
+        snippet,
+        url=url,
+        context={"headers": headers, "probe_paths_hit": probe_paths_hit or []},
+    )
+    decoded = decode_recursive_payloads(snippet, max_b64_depth=2, max_unquote_depth=2)
+    seen_p1_rules = {f.rule_id for f in findings}
+    for art in decoded:
+        for df in evaluate_signatures(art.decoded_text, url=url):
+            if df.rule_id not in seen_p1_rules:
+                seen_p1_rules.add(df.rule_id)
+                findings.append(df)
+    pop_class = score_and_classify_population(snippet, url=url, findings=findings)
+
+    res.pass1_matched_rules = list(dict.fromkeys(f.rule_id for f in findings))
+    res.dominant_population_hint = pop_class.dominant_population
+    hint_score = pop_class.overall_ai_score
+    if decoded and hint_score < 0.40:
+        hint_score = max(hint_score, 0.35)
+    res.pass1_ai_hint_score = round(min(1.0, max(0.0, hint_score)), 4)
+
+    # Layer 4: Canonical Entrypoint Extraction
+    best_root, rc_url, idx_url, api_url = _extract_entrypoints(
+        best_url=url,
+        wiki_engine=res.wiki_engine,
+        is_wiki=res.is_wiki,
+        links=res.discovered_links,
+        probe_paths_hit=probe_paths_hit or [],
+        body_text=snippet,
+    )
+    res.best_wiki_root_url = best_root
+    res.recent_changes_url = rc_url
+    res.page_index_url = idx_url
+    res.api_endpoint_url = api_url
+
+    return res

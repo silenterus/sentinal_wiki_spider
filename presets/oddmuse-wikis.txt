@@ -1,0 +1,6 @@
+# label: Oddmuse Wikis
+# description: Oddmuse CGI wiki targets (texteditors.org, ludism.org)
+# ports: 443, 80
+# category: wiki_cluster
+https://texteditors.org/
+https://ludism.org/

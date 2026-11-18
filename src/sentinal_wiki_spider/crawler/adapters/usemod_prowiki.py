@@ -1,0 +1,218 @@
+"""UseModWiki / ProWiki CGI Adapter (wiki.cgi, action=rc, action=history, action=browse, revision=N)."""
+
+from __future__ import annotations
+
+import re
+from html import unescape
+from urllib.parse import parse_qsl
+
+from sentinal_wiki_spider.crawler.adapters.base import (
+    AdapterExtractionResult,
+    BaseWikiAdapter,
+    ExtractedRevisionRecord,
+    extract_html_timestamp_with_source,
+    infer_wiki_page_kind,
+    resolve_cgi_wiki_page_slug,
+)
+from sentinal_wiki_spider.crawler.extractor import WikiPageSnapshot
+from sentinal_wiki_spider.crawler.frontier import safe_urljoin, safe_urlsplit
+
+USEMOD_FINGERPRINT_RE = re.compile(
+    r"(?:wiki\.cgi|wiki2\.cgi|UseModWiki|ProWiki|wikiservice\.at|prowiki\.org|action=rc|action=browse)",
+    re.IGNORECASE,
+)
+REVISION_PARAM_RE = re.compile(r"[?&;]revision=(\d+)", re.IGNORECASE)
+AUTHOR_LINE_RE = re.compile(r"(?:--|\.\.\.\s*)\s*([A-Z][A-Za-z0-9_-]{2,40})\b")
+HREF_ATTR_RE = re.compile(r'href=["\']([^"\']+)["\']', re.IGNORECASE)
+HISTORY_REV_LINK_RE = re.compile(
+    r"(?:action=browse[;&])?(?:id|page)=([A-Za-z0-9_%./-]+)[;&]revision=(\d+)",
+    re.IGNORECASE,
+)
+HISTORY_REV_LINK_ALT_RE = re.compile(
+    r"revision=(\d+)[;&](?:id|page)=([A-Za-z0-9_%./-]+)",
+    re.IGNORECASE,
+)
+
+
+def maybe_promote_cgi_page_link(
+    abs_url: str,
+    page_split,
+    cgi_base: str,
+    priority_urls: list[str],
+    *,
+    include_history: bool,
+    include_raw: bool = False,
+) -> bool:
+    link_split = safe_urlsplit(abs_url)
+    cgi_path = safe_urlsplit(cgi_base).path
+    if not link_split.netloc or link_split.netloc != page_split.netloc or link_split.path not in {page_split.path, cgi_path}:
+        return False
+    link_q = dict(parse_qsl(link_split.query.replace(";", "&"), keep_blank_values=True))
+    link_action = (link_q.get("action") or link_q.get("do") or "").strip().lower()
+    if link_action in {"edit", "login", "logout", "register", "passwd", "admin"}:
+        return False
+    target_slug, target_is_listing = resolve_cgi_wiki_page_slug(abs_url, fallback="")
+    if (
+        not target_slug
+        or target_is_listing
+        or target_slug.lower() in {"rc", "index", "browse", "history", "edit"}
+        or target_slug.lower().endswith((".css", ".js", ".png", ".jpg", ".gif", ".ico"))
+    ):
+        return False
+    priority_urls.append(abs_url)
+    if include_history:
+        priority_urls.append(f"{cgi_base}?action=history&id={target_slug}")
+    if include_raw:
+        priority_urls.append(f"{cgi_base}?action=browse;raw=1;id={target_slug}")
+    return True
+
+
+def collect_cgi_wiki_followups(
+    snapshot: WikiPageSnapshot,
+    cgi_base: str,
+    is_listing_action: bool,
+    base_priority_urls: list[str],
+    *,
+    priority_keywords: tuple[str, ...],
+    include_raw: bool = False,
+) -> tuple[list[str], list[str]]:
+    split = safe_urlsplit(snapshot.final_url)
+    priority_urls = list(base_priority_urls)
+    followup_urls: list[str] = []
+
+    decoded_html = unescape(snapshot.raw_html)
+    for hm in HISTORY_REV_LINK_RE.finditer(decoded_html):
+        target_id, rev_num = hm.group(1), hm.group(2)
+        if include_raw:
+            priority_urls.append(f"{cgi_base}?action=browse;raw=1;id={target_id};revision={rev_num}")
+        priority_urls.append(f"{cgi_base}?action=browse&id={target_id}&revision={rev_num}")
+    for hm in HISTORY_REV_LINK_ALT_RE.finditer(decoded_html):
+        rev_num, target_id = hm.group(1), hm.group(2)
+        if include_raw:
+            priority_urls.append(f"{cgi_base}?action=browse;raw=1;id={target_id};revision={rev_num}")
+        priority_urls.append(f"{cgi_base}?action=browse&id={target_id}&revision={rev_num}")
+    for href_m in HREF_ATTR_RE.finditer(decoded_html):
+        href = href_m.group(1)
+        abs_href = safe_urljoin(snapshot.final_url, href)
+        if not abs_href:
+            continue
+        if "action=history" in href or "revision=" in href or "action=browse" in href or "raw=1" in href:
+            priority_urls.append(abs_href)
+        elif is_listing_action:
+            maybe_promote_cgi_page_link(
+                abs_href,
+                split,
+                cgi_base,
+                priority_urls,
+                include_history=True,
+                include_raw=include_raw,
+            )
+
+    for link in snapshot.discovered_links:
+        abs_link = safe_urljoin(snapshot.final_url, link)
+        if not abs_link:
+            continue
+        if any(k in link for k in priority_keywords):
+            priority_urls.append(abs_link)
+        else:
+            if not maybe_promote_cgi_page_link(
+                abs_link,
+                split,
+                cgi_base,
+                priority_urls,
+                include_history=is_listing_action,
+                include_raw=include_raw,
+            ):
+                followup_urls.append(abs_link)
+
+    return list(dict.fromkeys(priority_urls)), list(dict.fromkeys(followup_urls))
+
+
+class UseModProWikiAdapter(BaseWikiAdapter):
+    name = "usemod_prowiki"
+    wiki_engine = "usemod_prowiki"
+
+    def matches(self, url: str, snapshot: WikiPageSnapshot, engine_hint: str | None = None) -> bool:
+        if engine_hint == "usemod_prowiki":
+            return True
+        combined = f"{url}\n{snapshot.raw_html[:8000]}"
+        if re.search(r"(?:Oddmuse|ludism\.org|texteditors\.org|emacswiki\.org)", combined, re.I):
+            return False
+        return bool(USEMOD_FINGERPRINT_RE.search(combined))
+
+    def extract(self, snapshot: WikiPageSnapshot, engine_hint: str | None = None) -> AdapterExtractionResult:
+        split = safe_urlsplit(snapshot.final_url)
+        normalized_query = split.query.replace(";", "&")
+        q_dict = dict(parse_qsl(normalized_query, keep_blank_values=True))
+        page_slug, is_listing_action = resolve_cgi_wiki_page_slug(snapshot.final_url, fallback="HomePage")
+        page_kind = infer_wiki_page_kind(snapshot.final_url, page_slug)
+
+        rev_m = REVISION_PARAM_RE.search(snapshot.final_url)
+        seq_num = int(rev_m.group(1)) if rev_m else None
+
+        author = q_dict.get("author") or q_dict.get("username") or "(unattributed)"
+        if author == "(unattributed)":
+            # Check explicit author markup or `-- Handle` signoffs in content_text
+            m_attr = re.search(r"(?:Author|Editor|User):\s*([A-Za-z0-9_.-]{2,40})", snapshot.visible_text)
+            if m_attr:
+                author = m_attr.group(1)
+            else:
+                all_signs = AUTHOR_LINE_RE.findall(snapshot.content_text or snapshot.visible_text)
+                if all_signs:
+                    author = all_signs[-1]
+
+        rev_ts, ts_auth = extract_html_timestamp_with_source(snapshot.raw_html, snapshot.visible_text)
+
+        base_priority: list[str] = []
+        cgi_base = snapshot.final_url.split("?")[0]
+        if not cgi_base.lower().endswith((".cgi", ".pl")):
+            for lk in snapshot.discovered_links:
+                base_cand = lk.split("?", 1)[0]
+                if base_cand.lower().endswith(".cgi") and safe_urlsplit(base_cand).netloc == split.netloc:
+                    cgi_base = base_cand
+                    break
+        if "wiki" in cgi_base.lower() or cgi_base.lower().endswith(".cgi") or q_dict.get("action") or q_dict.get("id"):
+            base_priority.append(f"{cgi_base}?action=rc&all=1&showedit=1")
+            base_priority.append(f"{cgi_base}?action=index")
+            if page_slug and not is_listing_action and page_slug.lower() not in ("rc", "index", "homepage"):
+                base_priority.append(f"{cgi_base}?action=history&id={page_slug}")
+                base_priority.append(f"{cgi_base}?action=browse&id={page_slug}")
+
+        priority_urls, followup_urls = collect_cgi_wiki_followups(
+            snapshot=snapshot,
+            cgi_base=cgi_base,
+            is_listing_action=is_listing_action,
+            base_priority_urls=base_priority,
+            priority_keywords=(
+                "action=history",
+                "action=browse",
+                "revision=",
+                "action=rc",
+                "WillkommenImWiki",
+                "TestSeite",
+            ),
+            include_raw=False,
+        )
+
+        body_for_diff = snapshot.content_text or snapshot.visible_text or snapshot.combined_text
+        revisions = [
+            ExtractedRevisionRecord(
+                page_slug=page_slug,
+                body_text=body_for_diff,
+                author_handle=author,
+                sequence_num=seq_num,
+                external_rev_id=f"{page_slug}@{seq_num}" if seq_num else None,
+                revision_timestamp=rev_ts,
+                has_authoritative_timestamp=ts_auth,
+            )
+        ]
+
+        return AdapterExtractionResult(
+            adapter_name=self.name,
+            wiki_engine=self.wiki_engine,
+            page_slug=page_slug,
+            page_kind=page_kind,
+            revisions=revisions,
+            followup_urls=followup_urls,
+            priority_followup_urls=priority_urls,
+        )
