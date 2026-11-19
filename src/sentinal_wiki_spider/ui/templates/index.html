@@ -210,6 +210,9 @@
               <div class="checkbox-wrap">
                 <label><input type="checkbox" id="chkProbeWikiPaths" checked> Probe Wiki Discovery Paths</label>
                 <label><input type="checkbox" id="chkTlsRdns" checked> Extract TLS SAN &amp; rDNS</label>
+                <label><input type="checkbox" id="chkVerifyProtocolCanary" checked> Stage 2 Differential Canary Check</label>
+                <label><input type="checkbox" id="chkRejectNonWikiApps" checked> Gate G5 Reject Non-Wiki Apps</label>
+                <label><input type="checkbox" id="chkDedupHostClusters" checked> Deduplicate Host Clusters</label>
                 <label><input type="checkbox" id="chkAllowPrivate"> Allow Private/Loopback IPs (Lab Mode)</label>
                 <label><input type="checkbox" id="chkShowNonWiki"> Show Non-Wiki Alive Hosts</label>
                 <label><input type="checkbox" id="chkStoreNonWikis" checked> Store Non-Wiki Probed Hosts</label>
@@ -217,8 +220,19 @@
             </div>
 
             <div class="tuning-box">
-              <div class="tuning-title">Pass 2 Tuning (Async Deep Wiki Crawl)</div>
+              <div class="tuning-title">Pass 2 Tuning (Selenium 4 + CDP Deep Wiki Crawl)</div>
               <div class="tuning-fields">
+                <label>Pass 2 Browser Engine
+                  <select id="cfgPass2BrowserEngine">
+                    <option value="selenium" selected>Selenium 4 + CDP (Deep DOM &amp; Carrier Sandbox)</option>
+                    <option value="hybrid">Hybrid (httpx API + Selenium HTML/Sandbox)</option>
+                    <option value="playwright">Playwright (Chromium Fallback)</option>
+                    <option value="httpx">httpx Only (Fast Offline DOM)</option>
+                  </select>
+                </label>
+                <label>Selenium Pool Size (1–8)
+                  <input type="number" id="cfgPass2BrowserPoolSize" value="2" min="1" max="8">
+                </label>
                 <label>Pass 2 Workers / Concurrency (1–512)
                   <input type="number" id="cfgPass2Concurrency" value="16" min="1" max="512">
                 </label>
@@ -233,6 +247,8 @@
                 </label>
               </div>
               <div class="checkbox-wrap">
+                <label><input type="checkbox" id="chkPass2CaptureScreenshots" checked> Capture Screenshots</label>
+                <label><input type="checkbox" id="chkPass2CaptureCdp" checked> Capture CDP Runtime &amp; Network Telemetry</label>
                 <label><input type="checkbox" id="chkFollowRevHistory" checked> Follow Full Revision History &amp;
                   api.php</label>
                 <label><input type="checkbox" id="chkFetchRawWikitext" checked> Fetch Raw Wikitext (raw=1 /
@@ -302,6 +318,7 @@
             <button type="button" class="filter-pill" data-verdict="suspected_ai_activity">Suspected AI</button>
             <button type="button" class="filter-pill" data-verdict="clean_wiki">Clean Wikis</button>
             <button type="button" class="filter-pill" data-verdict="unverified">Pending Pass 2</button>
+            <button type="button" class="filter-pill" data-verdict="rejected_non_wiki">Rejected Non-Wiki</button>
           </div>
           <div class="wiki-group-controls">
             <input type="text" id="filterWikiSearch" placeholder="Filter endpoint / title / engine…"
@@ -899,6 +916,8 @@
                 <div class="preset-wrap">
                   <span class="field-label">Quick Field Presets</span>
                   <div class="btn-row">
+                    <button type="button" class="btn btn-sm export-preset-btn" data-preset="llm_zero_noise">LLM
+                      Zero-Noise</button>
                     <button type="button" class="btn btn-sm export-preset-btn" data-preset="minimal">Minimal
                       Triage</button>
                     <button type="button" class="btn btn-sm export-preset-btn" data-preset="standard">Standard
@@ -975,6 +994,8 @@
                 placeholder="e.g. audit_2026/findings.json">
               <div class="btn-row" style="margin-top:10px">
                 <button type="button" class="btn btn-primary" id="btnSaveResultsToDisk">Save to Disk</button>
+                <button type="button" class="btn btn-accent-outline" id="btnCompileEvidenceVault">Compile LLM Evidence
+                  Vault</button>
                 <button type="button" class="btn" id="btnSaveResultsPerWiki">Save One File Per Wiki</button>
                 <button type="button" class="btn" id="btnSaveResultsPicker">Save As… (Choose Folder)</button>
                 <button type="button" class="btn" id="btnDownloadResultsExport">Download Copy</button>

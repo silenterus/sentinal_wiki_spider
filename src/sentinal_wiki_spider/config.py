@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -30,6 +31,7 @@ class Settings(BaseSettings):
     data_dir: Path = Field(default_factory=lambda: _default_repo_root() / "data")
     exports_dir: Path = Field(default_factory=lambda: _default_repo_root() / "data" / "exports")
     sources_dir: Path = Field(default_factory=lambda: _default_repo_root() / "sources")
+    sigs_dir: Path = Field(default_factory=lambda: _default_repo_root() / "docs" / "sigs")
     presets_dir: Path = Field(default_factory=lambda: _default_repo_root() / "presets")
     db_url: str = Field(
         default_factory=lambda: f"sqlite:///{(_default_repo_root() / 'data' / 'sentinal_wiki_spider.db').as_posix()}"
@@ -52,7 +54,14 @@ class Settings(BaseSettings):
     probe_wiki_paths: bool = True
     resolve_tls_and_rdns: bool = True
 
-    # Pass 2: Async Deep Wiki Crawl & Verification defaults (Pure httpx + selectolax)
+    # Pass 1 Early Rejection & Stage 2 Differential Canary defaults
+    pass1_reject_non_wiki_apps: bool = True
+    pass1_verify_protocol_canary: bool = True
+    canary_simhash_threshold: int = 3
+    canary_jaccard_threshold: float = 0.90
+    deduplicate_host_clusters: bool = True
+
+    # Pass 2: Deep Wiki Crawl & Selenium 4 + CDP Verification defaults
     pass2_concurrency: int = 16
     pass2_max_pages_per_wiki: int = 30
     pass2_max_depth: int = 2
@@ -60,6 +69,28 @@ class Settings(BaseSettings):
     follow_revision_history: bool = True
     fetch_raw_wikitext: bool = True
     min_ai_confirm_score: float = 0.45
+
+    # Pass 2 Selenium 4 + CDP Deep Browser Analysis defaults
+    pass2_browser_engine: Literal["selenium", "hybrid", "playwright", "httpx"] = "selenium"
+    pass2_browser_pool_size: int = 2
+    pass2_headless: bool = True
+    pass2_browser_page_timeout_sec: float = 20.0
+    pass2_render_settle_ms: int = 350
+    pass2_carrier_sandbox_wait_ms: int = 1500
+    pass2_capture_screenshots: bool = True
+    pass2_capture_cdp_har: bool = True
+    pass2_window_width: int = 1440
+    pass2_window_height: int = 900
+    screenshots_dir: Path = Field(default_factory=lambda: _default_repo_root() / "data" / "screenshots")
+    evidence_vault_dir: Path = Field(default_factory=lambda: _default_repo_root() / "data" / "evidence_vault")
+
+    # Inline Stage 4/5/6 Verification & Scoring thresholds
+    verified_tp_threshold: float = 0.80
+    corroborated_suspicious_threshold: float = 0.50
+    needs_llm_review_threshold: float = 0.25
+    persist_rejected_findings: bool = False
+    context_slice_radius: int = 400
+    max_clean_evidence_chars: int = 2400
 
     # Forensics & Redaction defaults
     enable_redaction: bool = True

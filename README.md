@@ -1,6 +1,6 @@
 # SentinalWikiSpider (`sentinal-wiki-spider`)
 
-> Standalone, pure-async two-pass IP-range wiki discovery spider and autonomous AI agent forensic detector (`src/sentinal_wiki_spider/`), featuring zero Selenium/browser dependencies, a 7-engine wiki fingerprinter, chronological revision diffing, 6-layer recursive payload decoding, 4-stage PII/secret redaction, all 38 `SIG_*` detection rules + 39 embedded benchmark sequences, and a Dual-Mode (`Simple View` ↔ `Detailed Forensics`) FastAPI Web UI.
+> Standalone two-pass IP-range wiki discovery spider and autonomous AI agent forensic detector (`v0.2.0`, `src/sentinal_wiki_spider/`), featuring Pass 1 early non-wiki rejection (Gates `G3..G5` + Stage 2 differential canary probing), Pass 2 **Selenium 4 + Chrome DevTools Protocol (CDP)** browser DOM isolation & carrier sandboxing with PNG screenshot evidence, all **38 `SIG_*` inline semantic verifiers**, empirical corpus correlation against `sources/`, composite 4-tier scoring, a native **Progressive-Disclosure LLM Evidence Vault Compiler**, and a Dual-Mode (`Simple View` ↔ `Detailed Forensics`) FastAPI Web UI.
 
 ---
 
@@ -31,12 +31,12 @@
 
 ## Overview & Threat Focus
 
-**SentinalWikiSpider** (`sentinal-wiki-spider` v0.1.0, Python `>= 3.11`) is a **100% standalone** two-pass wiki hunter under [`src/sentinal_wiki_spider/`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider) with **zero runtime imports from `sentinel_swarm`** and **zero browser/WebDriver dependencies (`selenium` / `webdriver-manager`)**.
+**SentinalWikiSpider** (`sentinal-wiki-spider` v0.2.0, Python `>= 3.11`) is a **100% standalone** two-pass wiki hunter under [`src/sentinal_wiki_spider/`](src/sentinal_wiki_spider) with **zero runtime imports from `sentinel_swarm`**.
 
-Public wikis act as persistent unauthenticated message boards, data caches, and egress-bypass relays for autonomous AI agent swarms. SentinalWikiSpider separates network-scale wiki discovery from deep revision-level forensics:
+Public wikis act as persistent unauthenticated message boards, data caches, and egress-bypass relays for autonomous AI agent swarms. SentinalWikiSpider eliminates non-wiki false positives early in Pass 1 and runs deep Selenium 4 + CDP forensic verification inline during Pass 2:
 
-1. **Pass 1 (`spider/`)**: Rapidly probes CIDRs, IP ranges, `IP:port` endpoints, hostnames, URLs, and built-in `preset:*` clusters using `asyncio` + `httpx` + X.509 DER SAN/CN + reverse DNS inspection to identify wiki platforms across **7 engine profiles**, detect anonymous edit and GET-disguised mutation surfaces, and extract canonical entrypoints (`RecentChanges`, `PageIndex`, `api.php`).
-2. **Pass 2 (`crawler/` + `forensics/`)**: Automatically (when `auto_pass2=True`) or on demand crawls confirmed wikis with pure-async `httpx` + `selectolax` and engine-specific adapters (`UseModProWikiAdapter`, `OddmuseAdapter`, `MediaWikiAdapter`, `DokuPmMoinWikiAdapter`), performs chronological revision diffing and wipe/recreation detection, recursively decodes nested URL/Base64 carriers, evaluates all **38 `SIG_*` rules** (grounded in [`docs/sigs/README.md`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/docs/sigs/README.md)) and **39 embedded 7-round benchmark sequences**, and rolls up a site-level verdict (`confirmed_ai_swarm`, `suspected_ai_activity`, `clean_wiki`, or `unverified`).
+1. **Pass 1 (`spider/`)**: Rapidly probes CIDRs, IP ranges, `IP:port` endpoints, hostnames, URLs, and built-in `preset:*` clusters using `asyncio` + `httpx` + X.509 DER SAN/CN + reverse DNS inspection. Before confirming `is_wiki=True`, Pass 1 enforces **Gate `G5`** (non-wiki app shell fingerprinting for Plesk Obsidian, PrestaShop, WordPress, Jira/Confluence, SteuerPro, ARD/CMS shells), **Gates `G3`/`G4`** (HTTP error/tombstone & auth login-wall rejection), **Stage 2 Differential Canary Probing** (`SimHash` + `Jaccard` catch-all rejection plus native wiki engine handshakes across all 7 engine profiles), and **host cluster deduplication** (`host_cluster_id`).
+2. **Pass 2 (`crawler/` + `forensics/`)**: Automatically (when `auto_pass2=True`) or on demand crawls confirmed wikis using a **Selenium 4 + CDP multi-driver pool** (`SeleniumCDPWorkerPool`, with `hybrid`, `playwright`, and `httpx` fallback modes) alongside `httpx` fast-pathing for `api.php` and raw wikitext. Pass 2 executes `VALIDATOR_PRELOAD_HOOK_JS` before page scripts, runs live **DOM Wiki Container Isolation** (`DOM_WIKI_ISOLATION_JS`), captures full-page & container PNG screenshots and CDP network telemetry, sandboxes decoded Tier-D HTML/JS carriers on an ephemeral loopback server, enforces **Gates `G1..G7`**, evaluates all **38 `SIG_*` rules + 38 Stage 4 Semantic Verifiers**, cross-correlates against `sources/` (**Stage 5 Empirical Corpus Correlator**), computes 5-stage **Composite Scores** (`VERIFIED_TRUE_POSITIVE`, `CORROBORATED_SUSPICIOUS`, `NEEDS_LLM_REVIEW`, `REJECTED_FALSE_POSITIVE`), drops false positives inline by default, and compiles **Stage 6 Progressive-Disclosure LLM Evidence Vaults** (`data/evidence_vault/<run_id>/`).
 
 **Operational Populations & Technique Lanes**:
 
@@ -53,7 +53,7 @@ Public wikis act as persistent unauthenticated message boards, data caches, and 
 
 ## Quick Start & Installation
 
-SentinalWikiSpider is a standalone project under `sentinal_wiki_spider/` with its own [`pyproject.toml`](pyproject.toml) and [`requirements.txt`](requirements.txt) (zero `sentinel_swarm`, `selenium`, or `webdriver-manager` dependencies, and optional `sources/`):
+SentinalWikiSpider is a standalone project under `sentinal_wiki_spider/` with its own [`pyproject.toml`](pyproject.toml) and [`requirements.txt`](requirements.txt) (zero `sentinel_swarm` dependencies; includes `selenium>=4.25.0`, `webdriver-manager>=4.0.2`, and `jsbeautifier>=1.15.1` for Pass 2 CDP browser analysis):
 
 ### Run with `uv`
 
@@ -366,6 +366,22 @@ Managed by `Settings(BaseSettings)` in [`src/sentinal_wiki_spider/config.py`](fi
 | `WIKI_SPIDER_FOLLOW_REVISION_HISTORY` | `true` | Follow `?action=history`, `oldid=`, `do=revisions`, and `prop=revisions` links. |
 | `WIKI_SPIDER_FETCH_RAW_WIKITEXT` | `true` | Follow `raw=1`, `action=raw`, `action=source`, and `do=export_raw` links. |
 | `WIKI_SPIDER_MIN_AI_CONFIRM_SCORE` | `0.45` | Configured Pass 2 AI confirmation threshold setting. |
+| `WIKI_SPIDER_PASS1_REJECT_NON_WIKI_APPS` | `true` | Enable Gate `G5` non-wiki application shell rejection (Plesk, PrestaShop, WordPress, Jira, etc.) in Pass 1. |
+| `WIKI_SPIDER_PASS1_VERIFY_PROTOCOL_CANARY` | `true` | Run Stage 2 differential nonexistent-canary and engine handshake checks before setting `is_wiki=True`. |
+| `WIKI_SPIDER_CANARY_SIMHASH_THRESHOLD` | `3` | Maximum SimHash Hamming distance for flagging a catch-all 200 responder. |
+| `WIKI_SPIDER_CANARY_JACCARD_THRESHOLD` | `0.90` | Minimum token Jaccard similarity for flagging a catch-all responder. |
+| `WIKI_SPIDER_DEDUPLICATE_HOST_CLUSTERS` | `true` | Consolidate multi-port / IP-vs-hostname aliases (`host_cluster_id`). |
+| `WIKI_SPIDER_PASS2_BROWSER_ENGINE` | `selenium` | Pass 2 browser backend: `selenium`, `hybrid`, `playwright`, or `httpx`. |
+| `WIKI_SPIDER_PASS2_BROWSER_POOL_SIZE` | `2` | Number of concurrent headless Chrome/Edge Selenium 4 + CDP driver workers (`1–8`). |
+| `WIKI_SPIDER_PASS2_HEADLESS` | `true` | Launch Selenium/Playwright browser pool in headless mode. |
+| `WIKI_SPIDER_PASS2_CAPTURE_SCREENSHOTS` | `true` | Save full-page and wiki-container PNG screenshots under `data/screenshots/`. |
+| `WIKI_SPIDER_PASS2_CAPTURE_CDP_HAR` | `true` | Capture filtered Chrome DevTools Protocol network & runtime telemetry logs. |
+| `WIKI_SPIDER_SCREENSHOTS_DIR` | `<repo_root>/data/screenshots` | Directory where Pass 2 PNG screenshots are stored. |
+| `WIKI_SPIDER_EVIDENCE_VAULT_DIR` | `<repo_root>/data/evidence_vault` | Default output root for compiled LLM Evidence Vaults. |
+| `WIKI_SPIDER_PERSIST_REJECTED_FINDINGS` | `false` | Drop `REJECTED_FALSE_POSITIVE` findings inline instead of persisting noise to SQLite. |
+| `WIKI_SPIDER_VERIFIED_TP_THRESHOLD` | `0.80` | Composite score threshold for `VERIFIED_TRUE_POSITIVE`. |
+| `WIKI_SPIDER_CORROBORATED_SUSPICIOUS_THRESHOLD` | `0.50` | Composite score threshold for `CORROBORATED_SUSPICIOUS`. |
+| `WIKI_SPIDER_NEEDS_LLM_REVIEW_THRESHOLD` | `0.25` | Composite score threshold for `NEEDS_LLM_REVIEW` (below = `REJECTED_FALSE_POSITIVE`). |
 | `WIKI_SPIDER_ENABLE_REDACTION` | `true` | Enable 4-stage PII/secret redaction across persisted/returned payloads. |
 | `WIKI_SPIDER_MAX_BASE64_DEPTH` | `6` | Maximum recursive Base64 decode depth. |
 | `WIKI_SPIDER_MAX_URL_UNQUOTE_DEPTH` | `5` | Maximum recursive percent-unquote depth. |
@@ -385,9 +401,11 @@ Implemented in [`src/sentinal_wiki_spider/cli.py`](file:///i:/PenetrationTesting
 | Command | Options & Defaults | Description |
 | :--- | :--- | :--- |
 | `ui` | `--host` (`127.0.0.1`), `--port` (`8766`), `--reload` | Launches the FastAPI + WebSocket Dual-Mode Web UI server. |
-| `two-pass` | `[RANGES...]`, `--ports`, `--concurrency` / `--pass1-workers 64`, `--crawl-concurrency` / `--pass2-workers 16`, `--skip-processed/--reprobe`, `--nat-safe/--raw-syn`, `--resume <id>`, `--max-pages 30`, `--max-depth 2`, `--min-wiki-score 0.35`, `--max-hosts`, `--wikis-only`, `--allow-private` | Executes Pass 1 discovery across CIDRs/ranges/`0.0.0.0/0`/`preset:*`/`preset:all` (or resumes an interrupted `--resume <id>` job) followed immediately by Pass 2 deep crawling on confirmed wikis, printing Pass 1, Pass 2 Verdict, and top `SIG_*` findings tables. |
-| `pass1` | `[RANGES...]`, `--ports`, `--concurrency` / `--pass1-workers 64`, `--skip-processed/--reprobe`, `--nat-safe/--raw-syn`, `--resume <id>`, `--min-wiki-score 0.35`, `--max-hosts`, `--wikis-only`, `--allow-private` | Executes only Pass 1 IP-range wiki fingerprinting (tracking processed IP:ports and checkpoints across interruptions) and persists `WikiTarget` rows. |
-| `pass2` | `--wiki-id <id>` (repeatable), `--all-confirmed`, `--engine <engine>`, `--max-pages 30`, `--max-depth 2`, `--concurrency` / `--pass2-workers` / `--workers 16`, `[URLS...]` | Runs Pass 2 async deep crawling across selected worker concurrency and 38-rule verification on selected `--wiki-id` targets, `--engine` subsets, all confirmed wikis, or explicit seed URLs. |
+| `two-pass` | `[RANGES...]`, `--ports`, `--pass1-workers 64`, `--pass2-workers 16`, `--browser-engine selenium`, `--browser-pool-size 2`, `--headless/--no-headless`, `--screenshots/--no-screenshots`, `--verify-canary/--no-verify-canary`, `--reject-non-wiki/--keep-non-wiki`, `--compile-vault`, `--vault-dir <dir>`, `--skip-processed/--reprobe`, `--nat-safe/--raw-syn`, `--resume <id>`, `--max-pages 30`, `--max-depth 2`, `--min-wiki-score 0.35`, `--max-hosts`, `--wikis-only`, `--allow-private` | Executes Pass 1 discovery with Stage 2 canary & Gate `G5` early rejection followed by Pass 2 Selenium 4 + CDP deep crawling and optional LLM Evidence Vault compilation. |
+| `pass1` | `[RANGES...]`, `--ports`, `--concurrency` / `--pass1-workers 64`, `--verify-canary/--no-verify-canary`, `--reject-non-wiki/--keep-non-wiki`, `--skip-processed/--reprobe`, `--nat-safe/--raw-syn`, `--resume <id>`, `--min-wiki-score 0.35`, `--max-hosts`, `--wikis-only`, `--allow-private` | Executes only Pass 1 IP-range wiki fingerprinting with differential canary & Gate `G5` rejection and persists `WikiTarget` rows. |
+| `pass2` | `--wiki-id <id>` (repeatable), `--all-confirmed`, `--engine <engine>`, `--browser-engine selenium`, `--browser-pool-size 2`, `--headless/--no-headless`, `--screenshots/--no-screenshots`, `--compile-vault`, `--vault-dir <dir>`, `--max-pages 30`, `--max-depth 2`, `--concurrency` / `--pass2-workers` / `--workers 16`, `[URLS...]` | Runs Pass 2 Selenium 4 + CDP deep crawling, DOM isolation, carrier sandboxing, and inline 38-rule semantic verification on selected targets or URLs. |
+| `compile-vault` | `--input / -i <exports_dir_or_file>`, `--output-dir / -o <dir>`, `--mode offline\|live`, `--browser-engine none\|selenium\|playwright`, `--curated-only` | Compiles a zero-noise progressive-disclosure **LLM Evidence Vault** (`00_LLM_INVESTIGATION_BRIEF.md`, `01_VERIFIED_FINDINGS_MATRIX.md`, `02_DISPUTED_GREYZONE_QUEUE.md`, `03_NOISE_REJECTION_AUDIT.md`, per-target dossiers, `clean_evidence.txt`, beautified `decoded_chain/`, and `llm_playbooks/`) from the live SQLite database or legacy `data/exports/` files. |
+| `audit-sigs` | *(none)* | Audits all **38 `SIG_*` rules** to verify 100% Stage 4 semantic verifier registration, rule spec definitions, and `docs/sigs/SIG_*.md` documentation coverage. |
 | `wikis` | `--verdict all\|confirmed_ai_swarm\|suspected_ai_activity\|clean_wiki\|unverified`, `--include-non-wikis` | Lists discovered wikis, engines, Pass 1 scores, and Pass 2 AI verdicts. |
 | `rules` | *(none)* | Prints all **38** `SIG_*` rules grouped by Wiki Tier plus all **39** embedded 7-round benchmark sequences. |
 | `presets` | `--group / -g`, `--search / -s`, `--limit / -n 50` | Lists target preset files discovered in the configured `presets/` directory. |
@@ -439,13 +457,16 @@ Implemented in [`src/sentinal_wiki_spider/api/app.py`](file:///i:/PenetrationTes
 | `POST` | `/api/pass2/crawl` | Launches Pass 2 deep crawl on `wiki_target_ids`, explicit `seed_urls`, or qualifying unverified wikis (`only_unverified=true`). |
 | `GET` | `/api/pass2/jobs` | Lists recent Pass 2 crawl jobs and counters. |
 | `POST` | `/api/pass2/jobs/{job_id}/{action}` | Cooperatively `pause`, `resume`, or `stop` a Pass 2 crawl job. |
-| `GET` | `/api/pages/{page_id}` | Returns page details, chronological revisions, extracted posts, decoded payloads, and findings. |
+| `GET` | `/api/pages/{page_id}` | Returns page details, Stage 3 browser/CDP metadata, chronological revisions, extracted posts, decoded payloads, and findings. |
+| `GET` | `/api/pages/{page_id}/screenshot` | Serves captured full-page or wiki-container PNG screenshot (`?kind=full\|element`, `image/png`). |
+| `GET` | `/api/wikis/{wiki_id}/screenshot` | Serves the target wiki's landing or primary captured PNG screenshot (`image/png`). |
 | `GET` | `/api/revisions/{rev_id}/diff` | Computes side-by-side chronological diff (`side_by_side_diff`), prompt envelopes, and clock drift for a revision. |
 | `GET` | `/api/findings` | Queries `WikiFinding` rows filterable by `wiki_id`, `page_id`, `rule_id`, `family`, `severity`, `technique_lane`, `q`, and `limit`. |
 | `GET` | `/api/handles` | Lists `AgentHandleProfile` rows, grounded portraits, and aggregate `cohort_summary`. |
 | `GET` | `/api/rules` | Returns all 38 `SIG_*` rules (with `wiki_tier`) and all 39 embedded benchmark sequences. |
-| `POST` | `/api/inspect-payload` | Non-persistent dry-run evaluation running redactor + recursive decoder + GET-mutation probe + 38 rules + 3-axis classifier + handle morphology + clock drift + envelope extraction on arbitrary URL/text. |
-| `GET` | `/api/export` | Downloads `format=jsonl`, `sarif`, `html`, `csv`, or `sqlite` (optionally scoped by `wiki_id`). |
+| `POST` | `/api/inspect-payload` | Non-persistent dry-run evaluation running redactor + recursive decoder + GET-mutation probe + 38 rules + Stage 4 semantic verifiers + Stage 5 `sources/` corpus correlator + composite score breakdown + 3-axis classifier + handle morphology + clock drift + envelope extraction. |
+| `GET` | `/api/export` | Downloads `format=jsonl`, `sarif`, `html`, `csv`, or `sqlite` (optionally scoped by `wiki_id`, excluding `REJECTED_FALSE_POSITIVE` findings by default). |
+| `POST` | `/api/export/evidence-vault` | Compiles a progressive-disclosure zero-noise LLM Evidence Vault (`data/evidence_vault/<run_id>/`) from the live DB or curated Results and returns paths + summary metrics. |
 
 ---
 
@@ -476,35 +497,42 @@ Served from [`ui/templates/index.html`](file:///i:/PenetrationTesting/detection/
 ```text
 sentinal_wiki_spider/
 ├── README.md                             # This documentation
-├── pyproject.toml                        # Standalone Hatchling package config (sentinal-wiki-spider)
-├── requirements.txt                      # Standalone pip dependencies (no Selenium)
+├── pyproject.toml                        # Standalone Hatchling package config (sentinal-wiki-spider v0.2.0)
+├── requirements.txt                      # Standalone pip dependencies (incl. selenium, webdriver-manager, jsbeautifier)
 ├── docs/
 │   ├── implementation_plan.md            # Two-pass architecture & specification
 │   └── sigs/                             # 38 signature specs + README.md
 ├── data/
-│   └── sentinal_wiki_spider.db           # Standalone SQLite WAL database
+│   ├── sentinal_wiki_spider.db           # Standalone SQLite WAL database
+│   ├── screenshots/                      # Selenium 4 + CDP PNG screenshots
+│   └── evidence_vault/                   # Compiled progressive-disclosure LLM Evidence Vaults
 ├── presets/                              # File-based target presets (wiki clusters, custom_sites, ipv4/*.zone, ipv6/*.zone)
-├── sources/                              # Optional reference corpora (falls back seamlessly if absent)
+├── sources/                              # Reference empirical corpora (6 repos for Stage 5 correlation)
 ├── src/sentinal_wiki_spider/
-│   ├── __init__.py                       # Package metadata & version (0.1.0)
+│   ├── __init__.py                       # Package metadata & version (0.2.0)
 │   ├── config.py                         # WIKI_SPIDER_* Pydantic Settings
-│   ├── cli.py                            # Typer CLI (ui, two-pass, pass1, pass2, wikis, rules, presets, export, status)
+│   ├── validation_models.py              # Pydantic v2 Stage 1-6 validation schemas & verdicts
+│   ├── cli.py                            # Typer CLI (ui, two-pass, pass1, pass2, compile-vault, audit-sigs, wikis, rules, presets, export, status)
 │   ├── api/
 │   │   ├── __init__.py
 │   │   ├── app.py                        # FastAPI app, CSP/security headers, static mount, /ws/telemetry
-│   │   └── routes.py                     # Two-pass REST API & TELEMETRY_EVENTS ring buffer
+│   │   └── routes.py                     # Two-pass REST API, screenshot serving, evidence-vault & telemetry
 │   ├── spider/
 │   │   ├── __init__.py
 │   │   ├── ranges.py                     # CIDR / range / IP:port expansion & RFC 1918 guardrails
 │   │   ├── presets.py                    # Dynamic file-based target preset loader (presets/)
+│   │   ├── app_fingerprints.py           # Gate G5 non-wiki app shell & authentic wiki marker fingerprinter
+│   │   ├── protocol_verifier.py          # Stage 2 differential canary (SimHash/Jaccard) & engine handshakes
 │   │   ├── wiki_fingerprinter.py         # 4-layer, 7-engine wiki & write/AI-hint fingerprinter
-│   │   └── pass1_scanner.py              # Async TCP/HTTP/TLS SAN/rDNS prober & Pass 2 promotion
+│   │   └── pass1_scanner.py              # Async TCP/HTTP/TLS SAN/rDNS prober, early rejection & Pass 2 promotion
 │   ├── crawler/
 │   │   ├── __init__.py
-│   │   ├── extractor.py                  # Pure-async httpx + selectolax WikiPageExtractor
-│   │   ├── frontier.py                   # Wiki-prioritized PriorityFrontierQueue & canonicalizer
-│   │   ├── mutation_probe.py             # Passive GET-disguised state mutation probe
-│   │   ├── pass2_orchestrator.py         # Async Pass 2 crawl coordinator & AI verdict rollup
+│   │   ├── cdp_instrumentation.py        # Pre-load JS hooks, live DOM wiki isolation & CDP perf log parser
+│   │   ├── selenium_browser.py           # Selenium 4 + CDP multi-driver pool, Playwright fallback & carrier sandbox
+│   │   ├── extractor.py                  # Async httpx + selectolax WikiPageExtractor w/ DOM prose isolation
+│   │   ├── frontier.py                   # Wiki-prioritized PriorityFrontierQueue (Gates G2/G4) & canonicalizer
+│   │   ├── mutation_probe.py             # Passive GET-disguised state mutation probe (search form guard)
+│   │   ├── pass2_orchestrator.py         # Pass 2 Selenium+CDP crawl coordinator & inline 6-stage validator
 │   │   └── adapters/
 │   │       ├── __init__.py               # Adapter registry & selector
 │   │       ├── base.py                   # BaseWikiAdapter, timestamp & slug helpers
@@ -514,23 +542,37 @@ sentinal_wiki_spider/
 │   │       └── generic_wiki.py           # DokuWiki, PmWiki, MoinMoin & generic wiki adapter
 │   ├── forensics/
 │   │   ├── __init__.py
+│   │   ├── noise_gates.py                # Stage 1 deterministic hard gates G1..G7
+│   │   ├── handle_sanitizer.py           # Gate G6 synthetic handle sanitizer
 │   │   ├── signatures.py                 # 38 wiki-tiered SIG_* rules + 39 embedded sequences
+│   │   ├── sig_verifiers/                # Stage 4 semantic verifiers for all 38 SIG_* rules (Tiers A-D)
+│   │   ├── corpus_correlator.py          # Stage 5 empirical corpus correlator against sources/
+│   │   ├── scoring.py                    # 5-stage composite scoring & 4-tier verdict classifier
+│   │   ├── noise_stripper.py             # Clean ±400c context slicing & boilerplate stripping
+│   │   ├── payload_formatter.py          # Carrier unwrapping & jsbeautifier formatting
+│   │   ├── llm_prompt_generator.py       # Progressive-disclosure LLM brief & playbooks
+│   │   ├── export_ingestor.py            # Universal export loader & host cluster consolidator
+│   │   ├── vault_compiler.py             # Stage 6 native LLM Evidence Vault compiler (DB & legacy exports)
 │   │   ├── classifier.py                 # 3-axis population classifier
-│   │   ├── decoder.py                    # Mojibake fix, 5-depth URL unquote, 6-layer Base64 decoder
+│   │   ├── decoder.py                    # Mojibake fix, token-scoped URL unquote, 6-layer Base64 decoder
 │   │   ├── diff_engine.py                # Chronological diffs, wipe/recreation detection, envelopes
 │   │   ├── redactor.py                   # 4-stage PII/secret & HTTP header redactor
 │   │   ├── portrait_summarizer.py        # [[ev-N: <page>@<rev>]] citation-validated handle portraits
-│   │   └── exporter.py                   # JSONL, SARIF v2.1.0, CSV & XSS-safe HTML exporters
+│   │   └── exporter.py                   # Zero-noise JSON/JSONL/SARIF/CSV/MD/HTML exporters (llm_zero_noise preset)
 │   ├── db/
 │   │   ├── __init__.py
-│   │   ├── engine.py                     # SQLite WAL / PostgreSQL engine & snapshot exporter
-│   │   ├── models.py                     # 10 SQLAlchemy 2.0 ORM tables
+│   │   ├── engine.py                     # SQLite WAL / PostgreSQL engine, idempotent v0.2.0 migrations & snapshots
+│   │   ├── models.py                     # 12 SQLAlchemy 2.0 ORM tables w/ v0.2.0 verification columns
 │   │   └── repositories.py               # WikiSpiderRepository CRUD, diffs, rollups & queries
 │   └── ui/
-│       ├── templates/index.html          # Dual-Mode UI (Simple default + Detailed toggle)
+│       ├── templates/index.html          # Dual-Mode UI (Simple default + Detailed toggle + Vault compiler)
 │       └── static/{app.js,styles.css}
 └── tests/
-    └── test_sentinal_wiki_spider.py      # Standalone 33-test end-to-end verification suite
+    ├── test_sentinal_wiki_spider.py      # Standalone end-to-end verification suite
+    ├── test_pass1_early_rejection.py     # Pass 1 Gates G3/G4/G5 & Stage 2 canary rejection tests
+    ├── test_pass2_selenium_cdp.py        # Live Selenium 4 + CDP DOM isolation, screenshots & carrier sandbox tests
+    ├── test_all_38_inline_sig_verifiers.py # All 38 TP/FP semantic verifier + live Pass 2 pipeline tests
+    └── test_zero_noise_exports_and_vault.py # Real 144.63 MB data/exports/ FP elimination, TP preservation & vault/API/CLI tests
 ```
 
 ---

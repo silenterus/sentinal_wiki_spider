@@ -14,11 +14,12 @@ from sentinal_wiki_spider.crawler.adapters.base import (
     resolve_cgi_wiki_page_slug,
 )
 from sentinal_wiki_spider.crawler.adapters.usemod_prowiki import (
-    AUTHOR_LINE_RE,
     collect_cgi_wiki_followups,
+    extract_sanitized_signoff_author,
 )
 from sentinal_wiki_spider.crawler.extractor import WikiPageSnapshot
 from sentinal_wiki_spider.crawler.frontier import safe_urlsplit
+from sentinal_wiki_spider.forensics.handle_sanitizer import sanitize_author_handle
 
 ODDMUSE_RE = re.compile(
     r"(?:Oddmuse|ludism\.org|texteditors\.org|emacswiki\.org|wiki\.pl|action=browse;id=|action=browse;raw=1)",
@@ -46,15 +47,19 @@ class OddmuseAdapter(BaseWikiAdapter):
         rev_m = ODDMUSE_REV_RE.search(snapshot.final_url)
         seq_num = int(rev_m.group(1)) if rev_m else None
 
-        author = q_dict.get("username") or q_dict.get("author") or "(oddmuse-editor)"
+        prose_surface = snapshot.isolated_wiki_prose or snapshot.content_text or snapshot.visible_text
+        raw_author = q_dict.get("username") or q_dict.get("author") or ""
+        author = "(oddmuse-editor)"
+        if raw_author:
+            san, _, _ = sanitize_author_handle(raw_author)
+            author = san or "(oddmuse-editor)"
         if author == "(oddmuse-editor)":
-            m_attr = re.search(r"(?:Author|Editor|User):\s*([A-Za-z0-9_.-]{2,40})", snapshot.visible_text)
+            m_attr = re.search(r"(?:Author|Editor|User):\s*([A-Za-z0-9_.-]{2,40})", prose_surface)
             if m_attr:
-                author = m_attr.group(1)
-            else:
-                all_signs = AUTHOR_LINE_RE.findall(snapshot.content_text or snapshot.visible_text)
-                if all_signs:
-                    author = all_signs[-1]
+                san, _, _ = sanitize_author_handle(m_attr.group(1))
+                author = san or "(oddmuse-editor)"
+            if author == "(oddmuse-editor)":
+                author = extract_sanitized_signoff_author(prose_surface, fallback="(oddmuse-editor)")
 
         cgi_base = snapshot.final_url.split("?")[0]
         if not cgi_base.lower().endswith((".pl", ".cgi")):
@@ -81,7 +86,9 @@ class OddmuseAdapter(BaseWikiAdapter):
         )
 
         rev_ts, ts_auth = extract_html_timestamp_with_source(snapshot.raw_html, snapshot.visible_text)
-        body_for_diff = snapshot.content_text or snapshot.visible_text or snapshot.combined_text
+        body_for_diff = (
+            snapshot.isolated_wiki_prose or snapshot.content_text or snapshot.visible_text or snapshot.combined_text
+        )
 
         return AdapterExtractionResult(
             adapter_name=self.name,

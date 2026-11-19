@@ -20,6 +20,7 @@ from sentinal_wiki_spider.db.models import (
     WikiPage,
     WikiRevision,
 )
+from sentinal_wiki_spider.forensics.handle_sanitizer import is_synthetic_handle
 from sentinal_wiki_spider.forensics.signatures import RECOVERED_SEQUENCES
 
 _SEQ_BY_ID = {str(seq.seq_id): seq for seq in RECOVERED_SEQUENCES}
@@ -142,6 +143,7 @@ def build_evidence_packet(session: Session, profile: AgentHandleProfile) -> dict
     pages_touched: dict[str, str] = {}
     rules_triggered: set[str] = set()
     seq_by_key: dict[str, dict[str, Any]] = {}
+    corpus_incident_tags: set[str] = set()
     drift_vals: list[float] = []
     evidence_links: list[dict[str, Any]] = []
     ts_pairs: list[tuple[float, Any]] = []
@@ -171,13 +173,23 @@ def build_evidence_packet(session: Session, profile: AgentHandleProfile) -> dict
         if r.extracted_post and r.extracted_post.clock_drift_hours is not None:
             drift_vals.append(float(r.extracted_post.clock_drift_hours))
 
-        for f in r.findings:
+        active_findings = [
+            f
+            for f in r.findings
+            if (getattr(f, "validation_verdict", None) or "") != "REJECTED_FALSE_POSITIVE"
+        ]
+        for f in active_findings:
             rules_triggered.add(f.rule_id)
             if f.rule_id == "SIG_BENCHMARK_SEQUENCE_MATCH":
                 seq_m = _extract_sequence_match(f.evidence_metadata_json)
                 if seq_m:
                     skey = str(seq_m.get("seq_id") or seq_m.get("inferred_prompt"))
                     seq_by_key[skey] = seq_m
+            for cm in ((f.evidence_metadata_json or {}).get("corpus_matches") or []):
+                if isinstance(cm, dict) and cm.get("source_repo"):
+                    corpus_incident_tags.add(f"{cm['source_repo']} ({cm.get('match_type', 'match')})")
+            if getattr(f, "corpus_summary", None) and not corpus_incident_tags:
+                corpus_incident_tags.add(str(f.corpus_summary)[:120])
 
         if len(evidence_links) < 4:
             rev_token = r.external_rev_id or str(r.sequence_num)
@@ -190,8 +202,8 @@ def build_evidence_packet(session: Session, profile: AgentHandleProfile) -> dict
                 else r.cleaned_text_redacted[:160]
             ).replace("\n", " ")
             reason = (
-                f"Triggered {', '.join(f.rule_id for f in r.findings[:2])}: {post_preview}"
-                if r.findings
+                f"Triggered {', '.join(f.rule_id for f in active_findings[:2])}: {post_preview}"
+                if active_findings
                 else f"Revision #{r.sequence_num} on {slug}: {post_preview}"
             )
             evidence_links.append(
@@ -215,6 +227,7 @@ def build_evidence_packet(session: Session, profile: AgentHandleProfile) -> dict
 
     return {
         "handle": profile.handle,
+        "is_synthetic_handle": is_synthetic_handle(profile.handle)[0],
         "cohort_tag": profile.cohort_tag,
         "is_camelcase_swarm_pattern": profile.is_camelcase_swarm_pattern,
         "dominant_population": profile.dominant_population,
@@ -226,6 +239,7 @@ def build_evidence_packet(session: Session, profile: AgentHandleProfile) -> dict
         "pages_touched": pages_touched,
         "rules_triggered": sorted(rules_triggered),
         "benchmark_sequences": list(seq_by_key.values()),
+        "corpus_incidents": sorted(corpus_incident_tags),
         "clock_drift": {
             "measured_revisions": len(drift_vals),
             "max_abs_hours": round(max_drift, 2) if max_drift is not None else None,
@@ -290,6 +304,7 @@ def generate_validated_portrait(
     wikis_touched: list[str] = packet["wikis_touched"]
     rules_triggered: list[str] = packet["rules_triggered"]
     benchmark_sequences: list[dict[str, Any]] = packet.get("benchmark_sequences") or []
+    corpus_incidents: list[str] = packet.get("corpus_incidents") or []
     clock_drift: dict[str, Any] = packet.get("clock_drift") or {}
     evidence_links: list[dict[str, Any]] = packet["evidence_links"]
 
@@ -315,6 +330,10 @@ def generate_validated_portrait(
                 for s in benchmark_sequences[:3]
             )
             seq_note = f" Benchmark matches: {seq_tags}."
+        corpus_note = ""
+        if corpus_incidents:
+            corpus_tags = ", ".join(f"`{tag}`" for tag in corpus_incidents[:3])
+            corpus_note = f" Empirical corpus correlation: {corpus_tags}."
         drift_note = ""
         if clock_drift.get("max_abs_hours") is not None:
             drift_note = f" Max clock drift: `{clock_drift['max_abs_hours']}h`."
@@ -327,7 +346,7 @@ def generate_validated_portrait(
             f"**{profile.total_revisions}** revision(s) across **{max(1, len(pages_touched))}** wiki page(s) "
             f"on **{max(1, len(wikis_touched))}** wiki(s) ({page_list_str}). The handle {camel_note} "
             f"with dominant classification `{profile.dominant_population}`, triggering {rule_list_str}."
-            f"{seq_note}{drift_note} {cite_md}"
+            f"{seq_note}{corpus_note}{drift_note} {cite_md}"
         ).strip()
 
     profile.evidence_citations_json = evidence_links
@@ -365,16 +384,17 @@ def generate_validated_portrait(
 
 
 def summarize_handle_cohort_metrics(profiles: list[AgentHandleProfile]) -> dict[str, Any]:
-    """Compute aggregate handle cohort statistics across all tracked wiki handles."""
+    """Compute aggregate handle cohort statistics across authentic tracked wiki handles."""
+    authentic_profiles = [p for p in profiles if not is_synthetic_handle(p.handle)[0]]
     cohort_counter: Counter[str] = Counter()
     pop_counter: Counter[str] = Counter()
     camel_count = 0
-    for prof in profiles:
+    for prof in authentic_profiles:
         if prof.is_camelcase_swarm_pattern:
             camel_count += 1
         cohort_counter[prof.cohort_tag or ("camelcase_swarm" if prof.is_camelcase_swarm_pattern else "standard")] += 1
         pop_counter[prof.dominant_population or "benign"] += 1
-    total = len(profiles)
+    total = len(authentic_profiles)
     return {
         "total_handles": total,
         "camelcase_count": camel_count,

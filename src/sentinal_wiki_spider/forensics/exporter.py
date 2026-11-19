@@ -13,10 +13,12 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from sentinal_wiki_spider import __version__
+from sentinal_wiki_spider.forensics.noise_gates import is_url_unquote_only_chain
 from sentinal_wiki_spider.forensics.signatures import SIGNATURE_RULES
 
 _RULE_NAME_MAP: dict[str, str] = {r.rule_id: r.name for r in SIGNATURE_RULES}
 _RULE_TIER_MAP: dict[str, str] = {r.rule_id: r.wiki_tier for r in SIGNATURE_RULES}
+_HARD_FIELD_CAP_BYTES = 16_384
 
 EXPORT_FIELD_CATALOG: list[dict[str, Any]] = [
     # Finding
@@ -80,10 +82,30 @@ EXPORT_FIELD_CATALOG: list[dict[str, Any]] = [
     {"key": "cleaned_text", "label": "Full Cleaned Revision Text", "group": "Revision & Content", "default": False, "description": "Full redacted visible text captured on revision."},
     {"key": "raw_html", "label": "Raw Captured HTML / Wikitext", "group": "Revision & Content", "default": False, "description": "Full redacted raw HTTP response captured by crawler."},
     # Decoded & Handle
-    {"key": "decoded_payloads", "label": "Decoded Payload Layers", "group": "Decoded & Handle", "default": True, "description": "Recursively unwrapped Base64 / URL payload layers."},
+    {"key": "decoded_payloads", "label": "Decoded Payload Layers", "group": "Decoded & Handle", "default": True, "description": "Recursively unwrapped Base64 / URL payload layers (echoes stripped)."},
     {"key": "handle_role", "label": "Handle Role Classification", "group": "Decoded & Handle", "default": True, "description": "Inferred forensic role for the author handle."},
     {"key": "handle_cohort_tag", "label": "Handle Cohort Tag", "group": "Decoded & Handle", "default": False, "description": "Detected swarm cohort tag (e.g. Jun18, shmq-*)."},
     {"key": "handle_portrait", "label": "Handle Portrait Markdown", "group": "Decoded & Handle", "default": False, "description": "Citation-validated handle activity portrait."},
+    # Validation & Zero-Noise Evidence (v0.2.0)
+    {"key": "validation_verdict", "label": "Validation Verdict", "group": "Validation", "default": True, "description": "4-tier composite verdict (VERIFIED_TRUE_POSITIVE, CORROBORATED_SUSPICIOUS, NEEDS_LLM_REVIEW, REJECTED_FALSE_POSITIVE)."},
+    {"key": "score_breakdown", "label": "Composite Score Breakdown", "group": "Validation", "default": False, "description": "Section 11 multi-stage score breakdown (G_hard, S_struct, S_proto, S_browser, S_sig, S_corpus, B_cooccur)."},
+    {"key": "semantic_status", "label": "Stage 4 Semantic Status", "group": "Validation", "default": True, "description": "Per-rule Stage 4 semantic verifier outcome (SEMANTIC_MATCH, SEMANTIC_PARTIAL, SEMANTIC_REJECTED)."},
+    {"key": "semantic_reason", "label": "Stage 4 Semantic Reason", "group": "Validation", "default": True, "description": "Human-readable forensic explanation from the Stage 4 semantic verifier."},
+    {"key": "corpus_score", "label": "Stage 5 Corpus Score", "group": "Validation", "default": True, "description": "Empirical incident corpus cross-correlation score against sources/."},
+    {"key": "corpus_summary", "label": "Stage 5 Corpus Summary", "group": "Validation", "default": False, "description": "Matched handles, pages, sequences, or artifacts from sources/."},
+    {"key": "clean_matched_token", "label": "Clean Matched Token", "group": "Validation", "default": True, "description": "Exact minimal matched forensic token (zero HTML chrome)."},
+    {"key": "focused_context_slice", "label": "Focused Context Slice (±400c)", "group": "Validation", "default": True, "description": "Boilerplate-stripped ±400-character isolated wiki prose window around the match."},
+    {"key": "enclosing_envelope_or_post", "label": "Enclosing Envelope / Post", "group": "Validation", "default": False, "description": "Complete clean <<<START_MESSAGE>>> envelope or signed post containing the match."},
+    {"key": "isolated_wiki_prose", "label": "Isolated Wiki Prose", "group": "Validation", "default": False, "description": "DOM-isolated wiki prose stripped of HTML navigation chrome and script bundles."},
+    {"key": "protocol_verdict", "label": "Stage 2 Protocol Verdict", "group": "Validation", "default": True, "description": "Pass 1 differential canary & engine handshake verdict."},
+    {"key": "detected_app_name", "label": "Detected Non-Wiki App", "group": "Validation", "default": False, "description": "Identified non-wiki application shell (if any) from Gate G5."},
+    {"key": "host_cluster_id", "label": "Host Cluster ID", "group": "Validation", "default": False, "description": "IP + root-HTML fingerprint cluster grouping multi-port/vhost aliases."},
+    {"key": "browser_engine", "label": "Pass 2 Browser Engine", "group": "Validation", "default": False, "description": "Browser engine used for Pass 2 DOM verification (selenium_chrome_cdp, playwright, offline_selectolax)."},
+    {"key": "browser_verdict", "label": "Stage 3 DOM/Browser Verdict", "group": "Validation", "default": True, "description": "Stage 3 DOM isolation / carrier sandbox verdict."},
+    {"key": "wiki_container_selector", "label": "Wiki DOM Container Selector", "group": "Validation", "default": False, "description": "CSS selector of isolated wiki prose container (#mw-content-text, #content, etc.)."},
+    {"key": "runtime_telemetry", "label": "CDP Runtime JS Telemetry", "group": "Validation", "default": False, "description": "Pre-load JS hook telemetry (XHR/fetch monkey-patches, sendBeacon, Baxia, hidden iframes)."},
+    {"key": "cdp_network_summary", "label": "CDP Network Summary", "group": "Validation", "default": False, "description": "Filtered Chrome DevTools Protocol network request trace summary."},
+    {"key": "screenshot_full_path", "label": "Selenium Screenshot Path", "group": "Validation", "default": False, "description": "Filesystem path to captured full-page PNG screenshot evidence."},
 ]
 
 _FIELD_META_BY_KEY: dict[str, dict[str, Any]] = {f["key"]: f for f in EXPORT_FIELD_CATALOG}
@@ -93,10 +115,44 @@ EXPORT_PRESETS: dict[str, list[str]] = {
         "rule_id",
         "severity",
         "confidence_score",
+        "validation_verdict",
         "wiki_url",
         "page_slug",
         "author_handle",
+        "clean_matched_token",
         "matched_snippet",
+        "priority_tag",
+        "reviewer_note",
+    ],
+    "llm_zero_noise": [
+        "finding_id",
+        "rule_id",
+        "rule_name",
+        "family",
+        "technique_lane",
+        "severity",
+        "confidence_score",
+        "validation_verdict",
+        "score_breakdown",
+        "semantic_status",
+        "semantic_reason",
+        "corpus_score",
+        "corpus_summary",
+        "protocol_verdict",
+        "browser_verdict",
+        "wiki_container_selector",
+        "wiki_url",
+        "wiki_engine",
+        "page_url",
+        "page_slug",
+        "sequence_num",
+        "author_handle",
+        "revision_timestamp",
+        "clean_matched_token",
+        "focused_context_slice",
+        "enclosing_envelope_or_post",
+        "decoded_payloads",
+        "screenshot_full_path",
         "priority_tag",
         "reviewer_note",
     ],
@@ -109,7 +165,10 @@ _TEXT_TRUNCATE_KEYS = {
     "cleaned_text",
     "raw_html",
     "handle_portrait",
+    "focused_context_slice",
+    "enclosing_envelope_or_post",
 }
+_HARD_CAP_KEYS = {"extracted_post_text", "cleaned_text", "raw_html"}
 _SEVERITY_RANK = {"critical": 5, "high": 4, "medium": 3, "low": 2, "info": 1}
 
 
@@ -142,21 +201,32 @@ def _as_finding_view(item: Any) -> dict[str, Any]:
         "technique_lane": item.technique_lane,
         "severity": item.severity,
         "confidence_score": float(getattr(item, "confidence_score", 0.0)),
+        "validation_verdict": getattr(item, "validation_verdict", "VERIFIED_TRUE_POSITIVE"),
+        "semantic_status": getattr(item, "semantic_status", ""),
+        "semantic_reason": getattr(item, "semantic_reason", ""),
+        "focused_context_slice": getattr(item, "focused_context_slice", ""),
         "matched_snippet": getattr(item, "matched_snippet", ""),
         "evidence_metadata": getattr(item, "evidence_metadata_json", {}) or {},
         "created_at": created_at.isoformat() if created_at else None,
     }
 
 
+def _is_rejected_finding(f: dict[str, Any]) -> bool:
+    return str(f.get("validation_verdict") or "").upper() == "REJECTED_FALSE_POSITIVE"
+
+
 def export_findings_jsonl(
     findings: Sequence[Any],
     *,
     include_metadata: bool = True,
+    include_rejected: bool = False,
 ) -> str:
     """Serialize `WikiFinding` rows into newline-delimited JSON (JSONL)."""
     lines: list[str] = []
     for raw in findings:
         f = _as_finding_view(raw)
+        if not include_rejected and _is_rejected_finding(f):
+            continue
         rec: dict[str, Any] = {
             "id": f.get("id"),
             "finding_fingerprint": f.get("finding_fingerprint"),
@@ -177,6 +247,8 @@ def export_findings_jsonl(
             "technique_lane": f.get("technique_lane"),
             "severity": f.get("severity"),
             "confidence_score": f.get("confidence_score"),
+            "validation_verdict": f.get("validation_verdict", "VERIFIED_TRUE_POSITIVE"),
+            "focused_context_slice": f.get("focused_context_slice", ""),
             "matched_snippet": f.get("matched_snippet"),
             "created_at": f.get("created_at"),
         }
@@ -186,11 +258,17 @@ def export_findings_jsonl(
     return ("\n".join(lines) + "\n") if lines else "\n"
 
 
-def export_findings_sarif(findings: Sequence[Any]) -> dict[str, Any]:
+def export_findings_sarif(
+    findings: Sequence[Any],
+    *,
+    include_rejected: bool = False,
+) -> dict[str, Any]:
     """Serialize `WikiFinding` rows into a SARIF v2.1.0 report document."""
     results: list[dict[str, Any]] = []
     for raw in findings:
         f = _as_finding_view(raw)
+        if not include_rejected and _is_rejected_finding(f):
+            continue
         sev = str(f.get("severity") or "medium").lower()
         results.append(
             {
@@ -244,7 +322,11 @@ def export_findings_sarif(findings: Sequence[Any]) -> dict[str, Any]:
     }
 
 
-def export_findings_csv(findings: Sequence[Any]) -> str:
+def export_findings_csv(
+    findings: Sequence[Any],
+    *,
+    include_rejected: bool = False,
+) -> str:
     """Serialize wiki findings into RFC 4180 CSV."""
     buf = io.StringIO()
     writer = csv.writer(buf)
@@ -270,6 +352,8 @@ def export_findings_csv(findings: Sequence[Any]) -> str:
     )
     for raw in findings:
         f = _as_finding_view(raw)
+        if not include_rejected and _is_rejected_finding(f):
+            continue
         writer.writerow(
             [
                 f.get("id") or "",
@@ -300,12 +384,18 @@ def render_wiki_html_report(
     *,
     handles: Sequence[dict[str, Any]] | None = None,
     generated_at: datetime | None = None,
+    include_rejected: bool = False,
 ) -> str:
     """Render a static, self-contained, XSS-escaped HTML Two-Pass Wiki Forensic Report."""
     ts = (generated_at or datetime.now(UTC)).strftime("%Y-%m-%d %H:%M:%S UTC")
     counts = overview.get("counts") or {}
     verdict_counts = overview.get("verdict_breakdown") or {}
-    norm_findings = [_as_finding_view(f) for f in findings]
+    norm_findings = [
+        fv
+        for f in findings
+        for fv in (_as_finding_view(f),)
+        if include_rejected or not _is_rejected_finding(fv)
+    ]
 
     kpi_cards = "".join(
         f'<div class="kpi"><div class="kpi-val">{int(v)}</div><div class="kpi-label">{html.escape(k)}</div></div>'
@@ -426,29 +516,52 @@ def _truncate_text(val: str, max_chars: int) -> str:
     return val
 
 
+def _sanitize_decoded_payloads_for_export(
+    val: Any,
+    snippet_max_chars: int = 0,
+) -> Any:
+    """Strip full-page `url_unquote_dN`-only echo entries and cap oversized decoded texts."""
+    if not isinstance(val, list):
+        return val
+    cap = snippet_max_chars if snippet_max_chars > 0 else _HARD_FIELD_CAP_BYTES
+    cleaned: list[Any] = []
+    for dp in val:
+        if not isinstance(dp, dict):
+            cleaned.append(dp)
+            continue
+        chain = str(dp.get("transform_chain") or "")
+        dec_txt = str(dp.get("decoded_text_redacted") or "")
+        if is_url_unquote_only_chain(chain) and len(dec_txt) > 1024:
+            continue
+        cleaned.append(
+            {
+                **dp,
+                "decoded_text_redacted": _truncate_text(dec_txt, cap),
+            }
+        )
+    return cleaned
+
+
 def _project_curated_record(
     rec: dict[str, Any],
     selected_fields: list[str],
     snippet_max_chars: int = 0,
 ) -> dict[str, Any]:
-    """Project a rich curated-result dict to the user's selected ordered fields."""
+    """Project a rich curated-result dict to the user's selected ordered fields with zero-noise caps."""
     projected: dict[str, Any] = {}
     for key in selected_fields:
         val = rec.get(key)
         if key in _TEXT_TRUNCATE_KEYS and isinstance(val, str):
-            val = _truncate_text(val, snippet_max_chars)
-        elif key == "decoded_payloads" and isinstance(val, list) and snippet_max_chars > 0:
-            val = [
-                {
-                    **dp,
-                    "decoded_text_redacted": _truncate_text(
-                        str(dp.get("decoded_text_redacted") or ""), snippet_max_chars
-                    ),
-                }
-                if isinstance(dp, dict)
-                else dp
-                for dp in val
-            ]
+            effective_cap = snippet_max_chars
+            if key in _HARD_CAP_KEYS:
+                effective_cap = (
+                    min(snippet_max_chars, _HARD_FIELD_CAP_BYTES)
+                    if snippet_max_chars > 0
+                    else _HARD_FIELD_CAP_BYTES
+                )
+            val = _truncate_text(val, effective_cap)
+        elif key == "decoded_payloads":
+            val = _sanitize_decoded_payloads_for_export(val, snippet_max_chars)
         projected[key] = val
     return projected
 
@@ -680,12 +793,22 @@ def build_customized_export(
     sort_by: str = "added_desc",
     group_by: str = "none",
     snippet_max_chars: int = 0,
+    include_rejected: bool = False,
     generated_at: datetime | None = None,
 ) -> tuple[str, str, str]:
-    """Build a customized export payload returning `(content_text, media_type, extension)`."""
+    """Build a customized zero-noise export payload returning `(content_text, media_type, extension)`."""
     norm_fmt = (fmt or "json").lower().strip()
     selected_fields = normalize_export_fields(fields)
-    sorted_raw = _sort_curated_records(records, sort_by)
+    filtered_records = (
+        list(records)
+        if include_rejected
+        else [
+            r
+            for r in records
+            if str(r.get("validation_verdict") or "") != "REJECTED_FALSE_POSITIVE"
+        ]
+    )
+    sorted_raw = _sort_curated_records(filtered_records, sort_by)
     projected = [_project_curated_record(r, selected_fields, snippet_max_chars) for r in sorted_raw]
     ts = (generated_at or datetime.now(UTC)).strftime("%Y-%m-%d %H:%M:%S UTC")
 

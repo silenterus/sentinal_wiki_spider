@@ -371,24 +371,26 @@ def mock_wiki_network():
 
 
 # ==================== PHASE 1 & STANDALONE AUDIT ====================
-def test_standalone_no_sentinel_swarm_or_selenium_imports() -> None:
-    """Ensure src/sentinal_wiki_spider has zero imports of sentinel_swarm or selenium."""
+def test_standalone_no_sentinel_swarm_and_selenium_cdp_ready() -> None:
+    """Ensure src/sentinal_wiki_spider has zero imports of sentinel_swarm and ships Selenium 4 + CDP support."""
     pkg_root = Path(__file__).resolve().parent.parent / "src" / "sentinal_wiki_spider"
     py_files = list(pkg_root.rglob("*.py"))
     assert len(py_files) >= 15
+    selenium_browser_imports_selenium = False
     for py_file in py_files:
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     assert not alias.name.startswith("sentinel_swarm"), f"{py_file} imports {alias.name}"
-                    assert not alias.name.startswith("selenium"), f"{py_file} imports {alias.name}"
-                    assert not alias.name.startswith("webdriver_manager"), f"{py_file} imports {alias.name}"
+                    if alias.name.startswith("selenium") and py_file.name == "selenium_browser.py":
+                        selenium_browser_imports_selenium = True
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
                 assert not mod.startswith("sentinel_swarm"), f"{py_file} imports from {mod}"
-                assert not mod.startswith("selenium"), f"{py_file} imports from {mod}"
-                assert not mod.startswith("webdriver_manager"), f"{py_file} imports from {mod}"
+                if mod.startswith("selenium") and py_file.name == "selenium_browser.py":
+                    selenium_browser_imports_selenium = True
+    assert selenium_browser_imports_selenium, "crawler/selenium_browser.py must import Selenium 4 + CDP"
 
 
 def test_phase1_config_and_in_memory_db_rollup() -> None:
@@ -1110,7 +1112,8 @@ def test_standalone_cli_subprocess_smoke(tmp_path: Path):
     assert pkg_toml.is_file()
     toml_text = pkg_toml.read_text(encoding="utf-8")
     assert 'sentinal-wiki-spider = "sentinal_wiki_spider.cli:app"' in toml_text
-    assert 'selenium' not in toml_text.lower()
+    assert "sentinel_swarm" not in toml_text.lower()
+    assert "selenium" in toml_text.lower()
 
     env = {
         **os.environ,

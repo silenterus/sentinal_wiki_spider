@@ -24,7 +24,12 @@ from sentinal_wiki_spider.forensics.exporter import (
     export_findings_sarif,
     render_wiki_html_report,
 )
+from sentinal_wiki_spider.forensics.sig_verifiers import RULE_SPEC_BY_ID, SIG_VERIFIER_REGISTRY
 from sentinal_wiki_spider.forensics.signatures import RECOVERED_SEQUENCES, SIGNATURE_RULES
+from sentinal_wiki_spider.forensics.vault_compiler import (
+    compile_vault_from_db,
+    validate_and_compile_vault_from_exports,
+)
 from sentinal_wiki_spider.spider.pass1_scanner import (
     Pass1JobConfig,
     build_pass1_config_from_job,
@@ -141,6 +146,12 @@ def _run_cli_pass1_with_resume(
     nat_safe_mode: bool | None,
     resume_job_id: int | None,
     auto_pass2: bool,
+    browser_engine: str | None = None,
+    browser_pool_size: int | None = None,
+    headless: bool | None = None,
+    capture_screenshots: bool | None = None,
+    verify_canary: bool | None = None,
+    reject_non_wiki: bool | None = None,
 ) -> tuple[dict[str, object], list[dict], list[dict]]:
     """Shared CLI runner for `two-pass` and `pass1`, supporting checkpoint resume and Ctrl+C recovery."""
     init_db()
@@ -166,6 +177,14 @@ def _run_cli_pass1_with_resume(
             )
             cfg.auto_pass2 = auto_pass2
             cfg.presets_dir = settings.presets_dir
+            if browser_engine is not None:
+                cfg.pass2_browser_engine = browser_engine
+            if browser_pool_size is not None:
+                cfg.pass2_browser_pool_size = browser_pool_size
+            if headless is not None:
+                cfg.pass2_headless = headless
+            if capture_screenshots is not None:
+                cfg.pass2_capture_screenshots = capture_screenshots
             eff_conc = cfg.concurrency
             eff_p2 = cfg.pass2_concurrency
             targets_display = f"Resume Job #{existing.id}: {', '.join(cfg.ranges[:3])}"
@@ -184,10 +203,16 @@ def _run_cli_pass1_with_resume(
                 max_hosts=max_hosts if max_hosts is not None else settings.pass1_max_hosts,
                 store_non_wikis=not wikis_only,
                 min_wiki_confidence=min_wiki_score,
+                verify_protocol_canary=settings.pass1_verify_protocol_canary if verify_canary is None else verify_canary,
+                reject_non_wiki_apps=settings.pass1_reject_non_wiki_apps if reject_non_wiki is None else reject_non_wiki,
                 auto_pass2=auto_pass2,
                 pass2_concurrency=eff_p2,
                 pass2_max_pages_per_wiki=max_pages,
                 pass2_max_depth=max_depth,
+                pass2_browser_engine=browser_engine or settings.pass2_browser_engine,
+                pass2_browser_pool_size=browser_pool_size or settings.pass2_browser_pool_size,
+                pass2_headless=settings.pass2_headless if headless is None else headless,
+                pass2_capture_screenshots=settings.pass2_capture_screenshots if capture_screenshots is None else capture_screenshots,
                 skip_processed=eff_skip,
                 nat_safe_mode=eff_nat,
                 presets_dir=settings.presets_dir,
@@ -279,8 +304,40 @@ def cmd_two_pass(
         int | None,
         typer.Option("--resume", min=1, help="Resume an interrupted/stopped Pass 1 job ID from its checkpoint."),
     ] = None,
+    browser_engine: Annotated[
+        str,
+        typer.Option("--browser-engine", help="Pass 2 browser engine: selenium (default), playwright, or httpx."),
+    ] = "selenium",
+    browser_pool_size: Annotated[
+        int,
+        typer.Option("--browser-pool-size", min=1, max=8, help="Concurrent Selenium/Playwright browser workers (1-8)."),
+    ] = 2,
+    headless: Annotated[
+        bool,
+        typer.Option("--headless/--no-headless", help="Run Selenium/Playwright browser in headless mode."),
+    ] = True,
+    screenshots: Annotated[
+        bool,
+        typer.Option("--screenshots/--no-screenshots", help="Capture full-page & wiki-container PNG screenshots."),
+    ] = True,
+    verify_canary: Annotated[
+        bool,
+        typer.Option("--verify-canary/--no-verify-canary", help="Run Pass 1 Stage 2 differential canary check."),
+    ] = True,
+    reject_non_wiki: Annotated[
+        bool,
+        typer.Option("--reject-non-wiki/--keep-non-wiki", help="Reject known non-wiki app shells in Pass 1 (Gate G5)."),
+    ] = True,
+    compile_vault: Annotated[
+        bool,
+        typer.Option("--compile-vault/--no-compile-vault", help="Compile a progressive-disclosure LLM Evidence Vault after Pass 2."),
+    ] = False,
+    vault_dir: Annotated[
+        Path | None,
+        typer.Option("--vault-dir", help="Optional output directory for --compile-vault (defaults to data/evidence_vault/<run_id>)."),
+    ] = None,
 ) -> None:
-    """Run Pass 1 IP-range wiki discovery followed automatically by Pass 2 AI activity crawling."""
+    """Run Pass 1 IP-range wiki discovery followed automatically by Pass 2 Selenium + CDP AI crawling."""
     summary, confirmed_rows, findings = _run_cli_pass1_with_resume(
         command_name="two-pass",
         ranges=ranges,
@@ -297,6 +354,12 @@ def cmd_two_pass(
         nat_safe_mode=nat_safe_mode,
         resume_job_id=resume,
         auto_pass2=True,
+        browser_engine=browser_engine,
+        browser_pool_size=browser_pool_size,
+        headless=headless,
+        capture_screenshots=screenshots,
+        verify_canary=verify_canary,
+        reject_non_wiki=reject_non_wiki,
     )
 
     _print_pass1_table(
@@ -326,6 +389,22 @@ def cmd_two_pass(
                 str(f.get("matched_snippet") or "")[:100],
             )
         console.print(f_table)
+    if compile_vault or vault_dir is not None:
+        from datetime import UTC, datetime
+
+        out_vault = vault_dir or (
+            Path(settings.evidence_vault_dir) / f"run_{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}"
+        )
+        with get_session() as session:
+            vault_res = compile_vault_from_db(
+                session,
+                out_vault,
+                wiki_target_ids=summary.get("confirmed_wiki_ids") or None,
+            )
+        console.print(
+            f"[bold green]Compiled LLM Evidence Vault[/bold green]: {vault_res.output_vault_dir} "
+            f"(verified={vault_res.summary.verified_true_positives}, suspicious={vault_res.summary.corroborated_suspicious})"
+        )
 
 
 @app.command("pass1")
@@ -409,9 +488,33 @@ def cmd_pass2(
         int | None,
         typer.Option("--workers", min=1, help="Alias for --pass2-workers."),
     ] = None,
+    browser_engine: Annotated[
+        str,
+        typer.Option("--browser-engine", help="Pass 2 browser engine: selenium (default), playwright, or httpx."),
+    ] = "selenium",
+    browser_pool_size: Annotated[
+        int,
+        typer.Option("--browser-pool-size", min=1, max=8, help="Concurrent Selenium/Playwright browser workers (1-8)."),
+    ] = 2,
+    headless: Annotated[
+        bool,
+        typer.Option("--headless/--no-headless", help="Run Selenium/Playwright browser in headless mode."),
+    ] = True,
+    screenshots: Annotated[
+        bool,
+        typer.Option("--screenshots/--no-screenshots", help="Capture full-page & wiki-container PNG screenshots."),
+    ] = True,
+    compile_vault: Annotated[
+        bool,
+        typer.Option("--compile-vault/--no-compile-vault", help="Compile a progressive-disclosure LLM Evidence Vault after Pass 2."),
+    ] = False,
+    vault_dir: Annotated[
+        Path | None,
+        typer.Option("--vault-dir", help="Optional output directory for --compile-vault (defaults to data/evidence_vault/<run_id>)."),
+    ] = None,
     urls: Annotated[list[str] | None, typer.Argument(help="Optional explicit wiki URLs to crawl directly.")] = None,
 ) -> None:
-    """Execute Pass 2 deep wiki crawl and 38-signature verification against confirmed wikis."""
+    """Execute Pass 2 deep wiki crawl and 38-signature Selenium + CDP verification against confirmed wikis."""
     init_db()
     eff_workers = (
         pass2_workers
@@ -444,13 +547,27 @@ def cmd_pass2(
             concurrency=eff_workers,
             max_pages_per_wiki=max_pages,
             max_depth=max_depth,
+            browser_engine=browser_engine,
+            browser_pool_size=browser_pool_size,
+            headless=headless,
+            capture_screenshots=screenshots,
         )
         summary = execute_pass2_crawl(session, cfg)
+        if compile_vault or vault_dir is not None:
+            from datetime import UTC, datetime
+
+            out_vault = vault_dir or (
+                Path(settings.evidence_vault_dir) / f"run_{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}"
+            )
+            vault_res = compile_vault_from_db(session, out_vault, wiki_target_ids=target_ids or None)
+            console.print(f"[bold green]Compiled LLM Evidence Vault[/bold green]: {vault_res.output_vault_dir}")
 
     console.print(
-        f"[green]Pass 2 completed[/green]: workers={summary.get('concurrency', eff_workers)}, "
+        f"[green]Pass 2 completed[/green]: engine={summary.get('browser_engine', browser_engine)}, "
+        f"workers={summary.get('concurrency', eff_workers)}, "
         f"wikis={summary['wikis_crawled']}, pages={summary['pages_crawled']}, "
-        f"revisions={summary['revisions_extracted']}, findings={summary['findings_count']}"
+        f"revisions={summary['revisions_extracted']}, findings={summary['findings_count']}, "
+        f"rejected={summary.get('rejected_findings_count', 0)}"
     )
     _print_pass2_verdict_table(summary.get("wikis") or [])
 
@@ -680,6 +797,99 @@ def cmd_status() -> None:
                 str(j.get("name") or "")[:48],
             )
         console.print(r_table)
+
+
+@app.command("compile-vault")
+def cmd_compile_vault(
+    input_path: Annotated[
+        Path | None,
+        typer.Option("--input", "-i", help="Optional export file or directory (e.g. data/exports) to validate & compile; omit to compile from live DB."),
+    ] = None,
+    output_dir: Annotated[
+        Path,
+        typer.Option("--output-dir", "-o", help="Output directory for the progressive-disclosure LLM Evidence Vault."),
+    ] = Path("data/evidence_vault"),
+    mode: Annotated[
+        str,
+        typer.Option("--mode", help="Validation mode for --input exports: offline (fast) or live (canary + browser)."),
+    ] = "offline",
+    browser_engine: Annotated[
+        str,
+        typer.Option("--browser-engine", help="Browser engine for --mode live: none, selenium, or playwright."),
+    ] = "none",
+    curated_only: Annotated[
+        bool,
+        typer.Option("--curated-only", help="When compiling from DB, include only findings curated in Results."),
+    ] = False,
+) -> None:
+    """Compile a zero-noise progressive-disclosure LLM Evidence Vault from live DB or legacy export files."""
+    if input_path is not None:
+        res = validate_and_compile_vault_from_exports(
+            input_path,
+            output_dir,
+            mode=mode,
+            browser_engine=browser_engine,
+            sqlite_curated_only=curated_only,
+        )
+    else:
+        init_db()
+        with get_session() as session:
+            res = compile_vault_from_db(session, output_dir, curated_only=curated_only)
+
+    s = res.summary
+    table = Table(title=f"LLM Evidence Vault Compiled ({s.run_id})", show_header=True, header_style="bold green")
+    table.add_column("Metric", style="bold")
+    table.add_column("Value", justify="right")
+    table.add_row("Output Vault Directory", str(res.output_vault_dir))
+    table.add_row("Mode / Engine", f"{s.mode} / {s.browser_engine}")
+    table.add_row("Raw Findings", str(s.raw_findings_total))
+    table.add_row("VERIFIED_TRUE_POSITIVE", str(s.verified_true_positives))
+    table.add_row("CORROBORATED_SUSPICIOUS", str(s.corroborated_suspicious))
+    table.add_row("NEEDS_LLM_REVIEW", str(s.needs_llm_review))
+    table.add_row("REJECTED_FALSE_POSITIVE", str(s.rejected_false_positives))
+    table.add_row("Targets (Verified / Rejected)", f"{s.verified_wiki_targets} / {s.rejected_targets}")
+    table.add_row("Compiled Vault Text Bytes", f"{s.compiled_vault_bytes:,}")
+    if s.input_bytes_total > 0:
+        table.add_row("Input Bytes -> Reduction", f"{s.input_bytes_total:,} -> {s.size_reduction_pct:.2f}%")
+    console.print(table)
+
+
+@app.command("audit-sigs")
+def cmd_audit_sigs() -> None:
+    """Audit all 38 SIG_* rules to verify 100% Stage 4 semantic verifier and docs/sigs/ coverage."""
+    sigs_dir = Path(settings.sigs_dir).resolve()
+    table = Table(
+        title=f"38-Rule Semantic Verifier & Documentation Audit ({len(SIGNATURE_RULES)} Rules)",
+        show_header=True,
+        header_style="bold cyan",
+    )
+    table.add_column("#", justify="right")
+    table.add_column("Rule ID", style="bold yellow")
+    table.add_column("Verifier")
+    table.add_column("Spec")
+    table.add_column("Doc File")
+
+    missing = 0
+    for idx, rule in enumerate(SIGNATURE_RULES, 1):
+        has_verifier = rule.rule_id in SIG_VERIFIER_REGISTRY
+        has_spec = rule.rule_id in RULE_SPEC_BY_ID
+        doc_path = sigs_dir / f"{rule.rule_id}.md"
+        has_doc = doc_path.is_file()
+        if not (has_verifier and has_spec):
+            missing += 1
+        table.add_row(
+            str(idx),
+            rule.rule_id,
+            "[green]OK[/green]" if has_verifier else "[red]MISSING[/red]",
+            "[green]OK[/green]" if has_spec else "[red]MISSING[/red]",
+            f"[green]{doc_path.name}[/green]" if has_doc else "[yellow]no md[/yellow]",
+        )
+    console.print(table)
+    console.print(
+        f"[bold green]Coverage[/bold green]: {len(SIG_VERIFIER_REGISTRY)}/{len(SIGNATURE_RULES)} Stage 4 semantic verifiers registered."
+    )
+    if missing > 0:
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":

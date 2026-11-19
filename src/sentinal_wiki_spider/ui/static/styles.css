@@ -882,6 +882,83 @@ th {
   font-weight: 600;
 }
 
+.verdict-rejected_non_wiki {
+  background: rgba(148, 163, 184, 0.14);
+  border-color: #64748b;
+  color: #cbd5e1;
+  font-weight: 600;
+}
+
+.badge-proto-confirmed {
+  background: rgba(34, 197, 94, 0.14);
+  border-color: var(--success);
+  color: #86efac;
+}
+
+.badge-proto-rejected {
+  background: rgba(239, 68, 68, 0.14);
+  border-color: var(--danger);
+  color: #fca5a5;
+}
+
+.badge-val-verified {
+  background: rgba(239, 68, 68, 0.2);
+  border-color: var(--danger);
+  color: #fca5a5;
+  font-weight: 700;
+}
+
+.badge-val-suspicious {
+  background: rgba(245, 158, 11, 0.2);
+  border-color: var(--amber);
+  color: #fcd34d;
+  font-weight: 700;
+}
+
+.badge-val-review {
+  background: rgba(168, 85, 247, 0.18);
+  border-color: var(--purple);
+  color: #d8b4fe;
+  font-weight: 600;
+}
+
+.badge-val-rejected {
+  background: rgba(100, 116, 139, 0.18);
+  border-color: #64748b;
+  color: #94a3b8;
+}
+
+.score-breakdown-table {
+  width: 100%;
+  margin: 8px 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 11.5px;
+}
+
+.score-breakdown-table th,
+.score-breakdown-table td {
+  padding: 5px 8px;
+}
+
+.screenshot-preview-wrap {
+  margin-top: 10px;
+  background: #080b10;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px;
+}
+
+.screenshot-preview-img {
+  display: block;
+  max-width: 100%;
+  max-height: 360px;
+  object-fit: contain;
+  border-radius: 6px;
+  border: 1px solid var(--border-light);
+  margin-top: 6px;
+}
+
 .sev-critical {
   background: rgba(239, 68, 68, 0.18);
   border-color: var(--danger);

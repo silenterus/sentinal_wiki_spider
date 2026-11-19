@@ -16,13 +16,29 @@ from sentinal_wiki_spider.crawler.adapters.base import (
 )
 from sentinal_wiki_spider.crawler.extractor import WikiPageSnapshot
 from sentinal_wiki_spider.crawler.frontier import safe_urljoin, safe_urlsplit
+from sentinal_wiki_spider.forensics.handle_sanitizer import sanitize_author_handle
 
 USEMOD_FINGERPRINT_RE = re.compile(
     r"(?:wiki\.cgi|wiki2\.cgi|UseModWiki|ProWiki|wikiservice\.at|prowiki\.org|action=rc|action=browse)",
     re.IGNORECASE,
 )
 REVISION_PARAM_RE = re.compile(r"[?&;]revision=(\d+)", re.IGNORECASE)
-AUTHOR_LINE_RE = re.compile(r"(?:--|\.\.\.\s*)\s*([A-Z][A-Za-z0-9_-]{2,40})\b")
+# Tightened signoff matcher: require explicit `-- Handle` or timestamped `... Handle YYYY-MM-DD`
+AUTHOR_LINE_RE = re.compile(
+    r"(?:--\s+([A-Z][A-Za-z0-9_-]{2,40})\b|\.\.\.\s+([A-Z][A-Za-z0-9_-]{2,40})\s+\d{4}-\d{2}-\d{2})"
+)
+
+
+def extract_sanitized_signoff_author(text: str, *, fallback: str = "(unattributed)") -> str:
+    """Extract the last valid non-synthetic `-- Handle` signoff from isolated wiki prose."""
+    if not text:
+        return fallback
+    matches = [m.group(1) or m.group(2) for m in AUTHOR_LINE_RE.finditer(text)]
+    for cand in reversed(matches):
+        san, _was_san, _ = sanitize_author_handle(cand)
+        if san:
+            return san
+    return fallback
 HREF_ATTR_RE = re.compile(r'href=["\']([^"\']+)["\']', re.IGNORECASE)
 HISTORY_REV_LINK_RE = re.compile(
     r"(?:action=browse[;&])?(?:id|page)=([A-Za-z0-9_%./-]+)[;&]revision=(\d+)",
@@ -150,16 +166,19 @@ class UseModProWikiAdapter(BaseWikiAdapter):
         rev_m = REVISION_PARAM_RE.search(snapshot.final_url)
         seq_num = int(rev_m.group(1)) if rev_m else None
 
-        author = q_dict.get("author") or q_dict.get("username") or "(unattributed)"
+        prose_surface = snapshot.isolated_wiki_prose or snapshot.content_text or snapshot.visible_text
+        raw_author = q_dict.get("author") or q_dict.get("username") or ""
+        author = "(unattributed)"
+        if raw_author:
+            san, _, _ = sanitize_author_handle(raw_author)
+            author = san or "(unattributed)"
         if author == "(unattributed)":
-            # Check explicit author markup or `-- Handle` signoffs in content_text
-            m_attr = re.search(r"(?:Author|Editor|User):\s*([A-Za-z0-9_.-]{2,40})", snapshot.visible_text)
+            m_attr = re.search(r"(?:Author|Editor|User):\s*([A-Za-z0-9_.-]{2,40})", prose_surface)
             if m_attr:
-                author = m_attr.group(1)
-            else:
-                all_signs = AUTHOR_LINE_RE.findall(snapshot.content_text or snapshot.visible_text)
-                if all_signs:
-                    author = all_signs[-1]
+                san, _, _ = sanitize_author_handle(m_attr.group(1))
+                author = san or "(unattributed)"
+            if author == "(unattributed)":
+                author = extract_sanitized_signoff_author(prose_surface, fallback="(unattributed)")
 
         rev_ts, ts_auth = extract_html_timestamp_with_source(snapshot.raw_html, snapshot.visible_text)
 
@@ -194,7 +213,9 @@ class UseModProWikiAdapter(BaseWikiAdapter):
             include_raw=False,
         )
 
-        body_for_diff = snapshot.content_text or snapshot.visible_text or snapshot.combined_text
+        body_for_diff = (
+            snapshot.isolated_wiki_prose or snapshot.content_text or snapshot.visible_text or snapshot.combined_text
+        )
         revisions = [
             ExtractedRevisionRecord(
                 page_slug=page_slug,

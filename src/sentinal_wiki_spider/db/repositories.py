@@ -14,7 +14,6 @@ from typing import Any
 from sqlalchemy import case, delete, desc, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
-from sentinal_wiki_spider.crawler.mutation_probe import inspect_url_and_forms_for_get_mutation
 from sentinal_wiki_spider.db.models import (
     AgentHandleProfile,
     CuratedResultItem,
@@ -377,6 +376,9 @@ def serialize_pass2_job(job: Pass2CrawlJob) -> dict[str, Any]:
         "pages_crawled": job.pages_crawled,
         "revisions_extracted": job.revisions_extracted,
         "findings_count": job.findings_count,
+        "rejected_findings_count": int(job.rejected_findings_count or 0),
+        "gate_rejection_counts": job.gate_rejection_counts_json or {},
+        "browser_engine": job.browser_engine or "selenium",
         "wikis_with_ai_count": job.wikis_with_ai_count,
         "started_at": job.started_at.isoformat() if job.started_at else None,
         "finished_at": job.finished_at.isoformat() if job.finished_at else None,
@@ -405,6 +407,16 @@ def serialize_wiki_target(w: WikiTarget) -> dict[str, Any]:
         "pass1_status": w.pass1_status,
         "wiki_engine": w.wiki_engine,
         "wiki_confidence_score": round(float(w.wiki_confidence_score or 0.0), 4),
+        "host_cluster_id": w.host_cluster_id or "",
+        "detected_app_name": w.detected_app_name,
+        "detected_app_category": w.detected_app_category,
+        "detected_app_version": w.detected_app_version,
+        "protocol_verdict": w.protocol_verdict or "UNVERIFIED",
+        "protocol_score": round(float(w.protocol_score if w.protocol_score is not None else 0.5), 4),
+        "protocol_details": w.protocol_details_json or {},
+        "landing_screenshot_path": w.landing_screenshot_path,
+        "rejection_summary": w.rejection_summary or "",
+        "gate_rejection_counts": w.gate_rejection_counts_json or {},
         "page_title": w.page_title,
         "has_open_write_surface": w.has_open_write_surface,
         "is_get_mutation_candidate": w.is_get_mutation_candidate,
@@ -500,6 +512,17 @@ def _serialize_finding_summary(
         "technique_lane": f.technique_lane,
         "severity": f.severity,
         "confidence_score": float(f.confidence_score),
+        "raw_confidence_score": float(f.raw_confidence_score if f.raw_confidence_score is not None else f.confidence_score),
+        "validation_verdict": f.validation_verdict or "VERIFIED_TRUE_POSITIVE",
+        "score_breakdown": f.score_breakdown_json or {},
+        "gate_decisions": f.gate_decisions_json or [],
+        "semantic_status": f.semantic_status or "SEMANTIC_MATCH",
+        "semantic_reason": f.semantic_reason or "",
+        "corpus_score": float(f.corpus_score or 0.0),
+        "corpus_summary": f.corpus_summary or "",
+        "clean_matched_token": f.clean_matched_token or "",
+        "focused_context_slice": f.focused_context_slice or "",
+        "enclosing_envelope_or_post": f.enclosing_envelope_or_post or "",
         "matched_snippet": f.matched_snippet,
         "evidence_metadata": f.evidence_metadata_json or {},
         "created_at": f.created_at.isoformat() if f.created_at else None,
@@ -514,6 +537,23 @@ def _serialize_finding_summary(
 
 def _build_verdict_summary(wiki: WikiTarget, pages: list[WikiPage], findings: list[WikiFinding]) -> str:
     """Produce a clear, human-readable verdict banner for Simple Mode."""
+    if wiki.ai_verdict == "rejected_non_wiki" or wiki.pass1_status in (
+        "non_wiki_app_shell",
+        "false_wiki_catchall",
+        "false_wiki_non_wiki_app",
+    ):
+        if wiki.rejection_summary:
+            return wiki.rejection_summary
+        if wiki.detected_app_name:
+            ver = f" {wiki.detected_app_version}" if wiki.detected_app_version else ""
+            return (
+                f"Rejected as non-wiki application shell: {wiki.detected_app_name}{ver} "
+                f"({wiki.detected_app_category or 'app'}, protocol={wiki.protocol_verdict})."
+            )
+        return (
+            f"Rejected as non-wiki / catch-all endpoint "
+            f"(pass1_status={wiki.pass1_status}, protocol={wiki.protocol_verdict})."
+        )
     if wiki.pass2_status == "failed":
         reason_detail = f": {wiki.error_reason}" if wiki.error_reason else " or target was unreachable"
         return (
@@ -751,6 +791,17 @@ class WikiSpiderRepository:
         pass1_matched_rules: list[str] | None = None,
         response_snippet_redacted: str = "",
         last_probed_at: datetime | None = None,
+        host_cluster_id: str | None = None,
+        detected_app_name: str | None = None,
+        detected_app_category: str | None = None,
+        detected_app_version: str | None = None,
+        protocol_verdict: str | None = None,
+        protocol_score: float | None = None,
+        protocol_details: dict[str, Any] | None = None,
+        landing_screenshot_path: str | None = None,
+        rejection_summary: str | None = None,
+        gate_rejection_counts: dict[str, int] | None = None,
+        ai_verdict: str | None = None,
     ) -> WikiTarget:
         clean_url = candidate_url.strip()[:2048]
         clean_host = hostname.lower().strip()[:255]
@@ -782,6 +833,16 @@ class WikiSpiderRepository:
                 pass1_status=pass1_status,
                 wiki_engine=wiki_engine,
                 wiki_confidence_score=float(wiki_confidence_score),
+                host_cluster_id=(host_cluster_id or "")[:128],
+                detected_app_name=detected_app_name[:128] if detected_app_name else None,
+                detected_app_category=detected_app_category[:64] if detected_app_category else None,
+                detected_app_version=detected_app_version[:64] if detected_app_version else None,
+                protocol_verdict=(protocol_verdict or "UNVERIFIED")[:64],
+                protocol_score=float(protocol_score if protocol_score is not None else 0.5),
+                protocol_details_json=dict(protocol_details or {}),
+                landing_screenshot_path=landing_screenshot_path[:1024] if landing_screenshot_path else None,
+                rejection_summary=rejection_summary or "",
+                gate_rejection_counts_json=dict(gate_rejection_counts or {}),
                 page_title=page_title[:1024] if page_title else None,
                 has_open_write_surface=has_open_write_surface,
                 is_get_mutation_candidate=is_get_mutation_candidate,
@@ -793,6 +854,7 @@ class WikiSpiderRepository:
                 pass1_matched_rules_json=list(pass1_matched_rules or []),
                 response_snippet_redacted=response_snippet_redacted,
                 last_probed_at=last_probed_at or datetime.now(UTC),
+                ai_verdict=ai_verdict or ("rejected_non_wiki" if pass1_status in ("non_wiki_app_shell", "false_wiki_catchall", "false_wiki_non_wiki_app") else "unverified"),
             )
             self.session.add(row)
             self.session.flush()
@@ -825,6 +887,30 @@ class WikiSpiderRepository:
         existing.pass1_status = pass1_status
         existing.wiki_engine = wiki_engine
         existing.wiki_confidence_score = float(wiki_confidence_score)
+        if host_cluster_id is not None:
+            existing.host_cluster_id = host_cluster_id[:128]
+        if detected_app_name is not None:
+            existing.detected_app_name = detected_app_name[:128] if detected_app_name else None
+        if detected_app_category is not None:
+            existing.detected_app_category = detected_app_category[:64] if detected_app_category else None
+        if detected_app_version is not None:
+            existing.detected_app_version = detected_app_version[:64] if detected_app_version else None
+        if protocol_verdict is not None:
+            existing.protocol_verdict = protocol_verdict[:64]
+        if protocol_score is not None:
+            existing.protocol_score = float(protocol_score)
+        if protocol_details is not None:
+            existing.protocol_details_json = dict(protocol_details)
+        if landing_screenshot_path is not None:
+            existing.landing_screenshot_path = landing_screenshot_path[:1024] if landing_screenshot_path else None
+        if rejection_summary is not None:
+            existing.rejection_summary = rejection_summary
+        if gate_rejection_counts is not None:
+            existing.gate_rejection_counts_json = dict(gate_rejection_counts)
+        if ai_verdict is not None:
+            existing.ai_verdict = ai_verdict[:32]
+        elif pass1_status in ("non_wiki_app_shell", "false_wiki_catchall", "false_wiki_non_wiki_app"):
+            existing.ai_verdict = "rejected_non_wiki"
         if page_title:
             existing.page_title = page_title[:1024]
         existing.has_open_write_surface = has_open_write_surface
@@ -872,10 +958,20 @@ class WikiSpiderRepository:
         limit: int = 500,
     ) -> list[WikiTarget]:
         stmt = select(WikiTarget)
-        if only_wikis:
-            stmt = stmt.where(WikiTarget.is_wiki.is_(True))
-        if ai_verdict and ai_verdict != "all":
-            stmt = stmt.where(WikiTarget.ai_verdict == ai_verdict)
+        if ai_verdict == "rejected_non_wiki":
+            stmt = stmt.where(
+                or_(
+                    WikiTarget.ai_verdict == "rejected_non_wiki",
+                    WikiTarget.pass1_status.in_(
+                        ("non_wiki_app_shell", "false_wiki_catchall", "false_wiki_non_wiki_app")
+                    ),
+                )
+            )
+        else:
+            if only_wikis:
+                stmt = stmt.where(WikiTarget.is_wiki.is_(True))
+            if ai_verdict and ai_verdict != "all":
+                stmt = stmt.where(WikiTarget.ai_verdict == ai_verdict)
         if wiki_engine and wiki_engine != "all":
             stmt = stmt.where(WikiTarget.wiki_engine == wiki_engine)
         if min_wiki_score is not None:
@@ -928,37 +1024,56 @@ class WikiSpiderRepository:
         handles_set: set[str] = set()
         for p in pages:
             for r in p.revisions:
-                if r.author_handle and not r.author_handle.startswith("("):
-                    handles_set.add(r.author_handle)
-                elif r.author_handle:
+                if r.author_handle and not r.author_handle.startswith("(") and not getattr(r, "handle_was_sanitized", False):
                     handles_set.add(r.author_handle)
 
-        unique_rules = list(dict.fromkeys(f.rule_id for f in findings))
-        max_conf = max((float(f.confidence_score or 0.0) for f in findings), default=0.0)
+        # Active (non-rejected) findings drive verdict rollup
+        active_findings = [
+            f for f in findings if (f.validation_verdict or "VERIFIED_TRUE_POSITIVE") != "REJECTED_FALSE_POSITIVE"
+        ]
+        unique_rules = list(dict.fromkeys(f.rule_id for f in active_findings))
+        max_conf = max((float(f.confidence_score or 0.0) for f in active_findings), default=0.0)
         max_page_score = max((float(p.composite_ai_score or 0.0) for p in pages), default=0.0)
-        has_high_or_crit = any(f.severity in ("high", "critical") for f in findings)
+        verified_tp = [
+            f for f in active_findings
+            if (f.validation_verdict or "") == "VERIFIED_TRUE_POSITIVE" and float(f.confidence_score or 0.0) >= 0.80
+        ]
+        corroborated = [
+            f for f in active_findings if (f.validation_verdict or "") == "CORROBORATED_SUSPICIOUS"
+        ]
+        corroborated_lanes = {f.technique_lane for f in corroborated}
+        has_high_or_crit = any(f.severity in ("high", "critical") for f in active_findings)
 
-        if findings:
+        is_rejected_non_wiki = (
+            wiki.ai_verdict == "rejected_non_wiki"
+            or wiki.pass1_status in ("non_wiki_app_shell", "false_wiki_catchall", "false_wiki_non_wiki_app")
+            or (wiki.protocol_verdict or "") in ("FALSE_WIKI_CATCHALL", "FALSE_WIKI_NON_WIKI_APP")
+        )
+
+        if is_rejected_non_wiki and not verified_tp:
+            ai_score = 0.0
+            verdict = "rejected_non_wiki"
+        elif active_findings:
             multi_rule_bonus = min(0.08, 0.02 * max(0, len(unique_rules) - 1))
-            if has_high_or_crit or len(unique_rules) >= 2:
+            if verified_tp or has_high_or_crit or len(unique_rules) >= 2:
                 ai_score = round(min(1.0, max(max_conf, max_page_score) + multi_rule_bonus), 4)
             else:
-                # Single medium/low hit (e.g. CamelCase morphology or clock drift alone) -> suspected tier [0.30, 0.65)
                 ai_score = round(min(0.62, max(0.32, max_conf * 0.72)), 4)
-        else:
-            ai_score = round(min(0.29, max_page_score), 4)
 
-        if ai_score >= 0.65 or has_high_or_crit:
-            verdict = "confirmed_ai_swarm"
-        elif ai_score >= 0.30 or findings:
-            verdict = "suspected_ai_activity"
+            if verified_tp or (len(corroborated) >= 2 and len(corroborated_lanes) >= 2 and ai_score >= 0.65) or ai_score >= 0.65 or has_high_or_crit:
+                verdict = "confirmed_ai_swarm"
+            elif ai_score >= 0.25 or active_findings:
+                verdict = "suspected_ai_activity"
+            else:
+                verdict = "clean_wiki"
         else:
+            ai_score = round(min(0.24, max_page_score), 4)
             verdict = "clean_wiki"
 
         tq_max = max((float(p.timed_quiz_score or 0.0) for p in pages), default=0.0)
         rc_max = max((float(p.retrieval_cache_score or 0.0) for p in pages), default=0.0)
         ce_max = max((float(p.carrier_exfil_score or 0.0) for p in pages), default=0.0)
-        if verdict == "clean_wiki" and max(tq_max, rc_max, ce_max) < 0.20:
+        if verdict in ("clean_wiki", "rejected_non_wiki") and max(tq_max, rc_max, ce_max) < 0.20:
             dom_pop = "benign"
         else:
             dom_pop = resolve_dominant_population(tq_max, rc_max, ce_max, ai_score)
@@ -970,7 +1085,7 @@ class WikiSpiderRepository:
         wiki.dominant_population = dom_pop
         wiki.pages_crawled_count = len(pages)
         wiki.revisions_analyzed_count = revs_count
-        wiki.findings_count = len(findings)
+        wiki.findings_count = len(active_findings)
         wiki.agent_handles_count = len(handles_set)
         wiki.pass2_matched_rules_json = unique_rules
         wiki.last_crawled_at = datetime.now(UTC)
@@ -1031,6 +1146,16 @@ class WikiSpiderRepository:
                     "is_get_mutation_candidate": p.is_get_mutation_candidate,
                     "was_deleted_and_recreated": p.was_deleted_and_recreated,
                     "recreation_count": p.recreation_count,
+                    "wiki_container_selector": p.wiki_container_selector,
+                    "browser_engine": p.browser_engine or "offline_selectolax",
+                    "browser_verdict": p.browser_verdict or "SKIPPED",
+                    "browser_score": round(float(p.browser_score if p.browser_score is not None else 0.5), 4),
+                    "screenshot_full_path": p.screenshot_full_path,
+                    "screenshot_element_path": p.screenshot_element_path,
+                    "cdp_network_summary": p.cdp_network_summary_json or {},
+                    "runtime_telemetry": p.runtime_telemetry_json or {},
+                    "is_static_asset": bool(p.is_static_asset),
+                    "is_error_or_tombstone": bool(p.is_error_or_tombstone),
                     "revisions_count": len(p.revisions),
                     "findings_count": len(p.findings),
                     "crawled_at": p.crawled_at.isoformat() if p.crawled_at else None,
@@ -1104,6 +1229,17 @@ class WikiSpiderRepository:
                 "technique_lane": f.technique_lane,
                 "severity": f.severity,
                 "confidence_score": float(f.confidence_score),
+                "raw_confidence_score": float(f.raw_confidence_score if f.raw_confidence_score is not None else f.confidence_score),
+                "validation_verdict": f.validation_verdict or "VERIFIED_TRUE_POSITIVE",
+                "score_breakdown": f.score_breakdown_json or {},
+                "gate_decisions": f.gate_decisions_json or [],
+                "semantic_status": f.semantic_status or "SEMANTIC_MATCH",
+                "semantic_reason": f.semantic_reason or "",
+                "corpus_score": float(f.corpus_score or 0.0),
+                "corpus_summary": f.corpus_summary or "",
+                "clean_matched_token": f.clean_matched_token or "",
+                "focused_context_slice": f.focused_context_slice or "",
+                "enclosing_envelope_or_post": f.enclosing_envelope_or_post or "",
                 "matched_snippet": f.matched_snippet,
                 "evidence_metadata": f.evidence_metadata_json or {},
                 "created_at": f.created_at.isoformat() if f.created_at else None,
@@ -1111,6 +1247,8 @@ class WikiSpiderRepository:
             finding_items.append(f_dict)
             if f.rule_id == "SIG_GET_DISGUISED_MUTATION":
                 get_mutation_findings.append(f_dict)
+
+        from sentinal_wiki_spider.crawler.mutation_probe import inspect_url_and_forms_for_get_mutation
 
         url_probe = inspect_url_and_forms_for_get_mutation(
             url=wiki.candidate_url,
@@ -1194,6 +1332,7 @@ class WikiSpiderRepository:
         seed_urls: list[str],
         crawl_config: dict[str, Any] | None = None,
         source_pass1_job_id: int | None = None,
+        browser_engine: str = "selenium",
     ) -> Pass2CrawlJob:
         job = Pass2CrawlJob(
             name=name[:255],
@@ -1202,6 +1341,7 @@ class WikiSpiderRepository:
             wiki_target_ids_json=list(wiki_target_ids),
             seed_urls_json=list(seed_urls),
             crawl_config_json=dict(crawl_config or {}),
+            browser_engine=(browser_engine or "selenium")[:64],
             started_at=datetime.now(UTC),
         )
         self.session.add(job)
@@ -1226,6 +1366,9 @@ class WikiSpiderRepository:
         pages_crawled: int | None = None,
         revisions_extracted: int | None = None,
         findings_count: int | None = None,
+        rejected_findings_count: int | None = None,
+        gate_rejection_counts: dict[str, int] | None = None,
+        browser_engine: str | None = None,
         wikis_with_ai_count: int | None = None,
         finished: bool = False,
     ) -> Pass2CrawlJob | None:
@@ -1240,6 +1383,12 @@ class WikiSpiderRepository:
             job.revisions_extracted = revisions_extracted
         if findings_count is not None:
             job.findings_count = findings_count
+        if rejected_findings_count is not None:
+            job.rejected_findings_count = int(rejected_findings_count)
+        if gate_rejection_counts is not None:
+            job.gate_rejection_counts_json = dict(gate_rejection_counts)
+        if browser_engine is not None:
+            job.browser_engine = browser_engine[:64]
         if wikis_with_ai_count is not None:
             job.wikis_with_ai_count = wikis_with_ai_count
         if finished:
@@ -1266,6 +1415,16 @@ class WikiSpiderRepository:
         carrier_exfil_score: float = 0.0,
         dominant_population: str = "benign",
         is_get_mutation_candidate: bool = False,
+        wiki_container_selector: str | None = None,
+        browser_engine: str | None = None,
+        browser_verdict: str | None = None,
+        browser_score: float | None = None,
+        screenshot_full_path: str | None = None,
+        screenshot_element_path: str | None = None,
+        cdp_network_summary: dict[str, Any] | None = None,
+        runtime_telemetry: dict[str, Any] | None = None,
+        is_static_asset: bool | None = None,
+        is_error_or_tombstone: bool | None = None,
     ) -> WikiPage:
         canon = canonical_url[:2048]
         existing = self.session.scalar(
@@ -1293,6 +1452,16 @@ class WikiSpiderRepository:
                 carrier_exfil_score=float(carrier_exfil_score),
                 dominant_population=dominant_population[:32],
                 is_get_mutation_candidate=is_get_mutation_candidate,
+                wiki_container_selector=wiki_container_selector[:128] if wiki_container_selector else None,
+                browser_engine=(browser_engine or "offline_selectolax")[:64],
+                browser_verdict=(browser_verdict or "SKIPPED")[:64],
+                browser_score=float(browser_score if browser_score is not None else 0.5),
+                screenshot_full_path=screenshot_full_path[:1024] if screenshot_full_path else None,
+                screenshot_element_path=screenshot_element_path[:1024] if screenshot_element_path else None,
+                cdp_network_summary_json=dict(cdp_network_summary or {}),
+                runtime_telemetry_json=dict(runtime_telemetry or {}),
+                is_static_asset=bool(is_static_asset or False),
+                is_error_or_tombstone=bool(is_error_or_tombstone or False),
                 crawled_at=datetime.now(UTC),
             )
             self.session.add(row)
@@ -1325,6 +1494,26 @@ class WikiSpiderRepository:
         )[:32]
         if is_get_mutation_candidate:
             existing.is_get_mutation_candidate = True
+        if wiki_container_selector is not None:
+            existing.wiki_container_selector = wiki_container_selector[:128] if wiki_container_selector else None
+        if browser_engine is not None:
+            existing.browser_engine = browser_engine[:64]
+        if browser_verdict is not None:
+            existing.browser_verdict = browser_verdict[:64]
+        if browser_score is not None:
+            existing.browser_score = float(browser_score)
+        if screenshot_full_path is not None:
+            existing.screenshot_full_path = screenshot_full_path[:1024] if screenshot_full_path else None
+        if screenshot_element_path is not None:
+            existing.screenshot_element_path = screenshot_element_path[:1024] if screenshot_element_path else None
+        if cdp_network_summary is not None:
+            existing.cdp_network_summary_json = dict(cdp_network_summary)
+        if runtime_telemetry is not None:
+            existing.runtime_telemetry_json = dict(runtime_telemetry)
+        if is_static_asset is not None:
+            existing.is_static_asset = bool(is_static_asset)
+        if is_error_or_tombstone is not None:
+            existing.is_error_or_tombstone = bool(is_error_or_tombstone)
         existing.crawled_at = datetime.now(UTC)
         self.session.flush()
         return existing
@@ -1363,6 +1552,10 @@ class WikiSpiderRepository:
         encoding_repaired_latin1: bool = False,
         is_deleted_stub: bool = False,
         is_recreated: bool = False,
+        isolated_wiki_prose_redacted: str = "",
+        is_catchall_clone: bool = False,
+        canonical_clone_of: str | None = None,
+        handle_was_sanitized: bool = False,
         post_data: dict[str, Any] | None = None,
     ) -> WikiRevision:
         # Check for existing revision by external_rev_id on same page (idempotent re-crawl)
@@ -1477,10 +1670,14 @@ class WikiSpiderRepository:
             sha256_raw=sha256_raw,
             raw_html_redacted=raw_html_redacted,
             cleaned_text_redacted=cleaned_text_redacted,
+            isolated_wiki_prose_redacted=isolated_wiki_prose_redacted or cleaned_text_redacted,
             diff_base_revision_id=diff_base_revision_id,
             encoding_repaired_latin1=encoding_repaired_latin1,
             is_deleted_stub=is_deleted_stub,
             is_recreated=is_recreated,
+            is_catchall_clone=is_catchall_clone,
+            canonical_clone_of=canonical_clone_of[:2048] if canonical_clone_of else None,
+            handle_was_sanitized=handle_was_sanitized,
         )
         self.session.add(rev)
         self.session.flush()
@@ -1590,6 +1787,16 @@ class WikiSpiderRepository:
                 "is_get_mutation_candidate": page.is_get_mutation_candidate,
                 "was_deleted_and_recreated": page.was_deleted_and_recreated,
                 "recreation_count": page.recreation_count,
+                "wiki_container_selector": page.wiki_container_selector,
+                "browser_engine": page.browser_engine or "offline_selectolax",
+                "browser_verdict": page.browser_verdict or "SKIPPED",
+                "browser_score": round(float(page.browser_score if page.browser_score is not None else 0.5), 4),
+                "screenshot_full_path": page.screenshot_full_path,
+                "screenshot_element_path": page.screenshot_element_path,
+                "cdp_network_summary": page.cdp_network_summary_json or {},
+                "runtime_telemetry": page.runtime_telemetry_json or {},
+                "is_static_asset": bool(page.is_static_asset),
+                "is_error_or_tombstone": bool(page.is_error_or_tombstone),
                 "crawled_at": page.crawled_at.isoformat() if page.crawled_at else None,
             },
             "revisions": [
@@ -1769,6 +1976,17 @@ class WikiSpiderRepository:
         confidence_score: float,
         matched_snippet: str,
         evidence_metadata: dict[str, Any] | None = None,
+        raw_confidence_score: float | None = None,
+        validation_verdict: str = "VERIFIED_TRUE_POSITIVE",
+        score_breakdown: dict[str, Any] | None = None,
+        gate_decisions: list[dict[str, Any]] | None = None,
+        semantic_status: str = "SEMANTIC_MATCH",
+        semantic_reason: str = "",
+        corpus_score: float = 0.0,
+        corpus_summary: str = "",
+        clean_matched_token: str = "",
+        focused_context_slice: str = "",
+        enclosing_envelope_or_post: str = "",
     ) -> tuple[WikiFinding, bool]:
         fp = compute_finding_fingerprint(
             wiki_target_id=wiki_target_id,
@@ -1793,6 +2011,19 @@ class WikiSpiderRepository:
             technique_lane=technique_lane[:32],
             severity=severity[:16],
             confidence_score=float(confidence_score),
+            raw_confidence_score=float(
+                raw_confidence_score if raw_confidence_score is not None else confidence_score
+            ),
+            validation_verdict=(validation_verdict or "VERIFIED_TRUE_POSITIVE")[:32],
+            score_breakdown_json=dict(score_breakdown or {}),
+            gate_decisions_json=list(gate_decisions or []),
+            semantic_status=(semantic_status or "SEMANTIC_MATCH")[:32],
+            semantic_reason=semantic_reason or "",
+            corpus_score=float(corpus_score or 0.0),
+            corpus_summary=corpus_summary or "",
+            clean_matched_token=(clean_matched_token or "")[:512],
+            focused_context_slice=focused_context_slice or "",
+            enclosing_envelope_or_post=enclosing_envelope_or_post or "",
             matched_snippet=matched_snippet,
             evidence_metadata_json=dict(evidence_metadata or {}),
             finding_fingerprint=fp,
@@ -2180,8 +2411,20 @@ class WikiSpiderRepository:
                 "is_get_mutation_candidate": page.is_get_mutation_candidate,
                 "was_deleted_and_recreated": page.was_deleted_and_recreated,
                 "recreation_count": page.recreation_count,
+                "wiki_container_selector": page.wiki_container_selector,
+                "browser_engine": page.browser_engine or "offline_selectolax",
+                "browser_verdict": page.browser_verdict or "SKIPPED",
+                "browser_score": round(float(page.browser_score if page.browser_score is not None else 0.5), 4),
+                "screenshot_full_path": page.screenshot_full_path,
+                "screenshot_element_path": page.screenshot_element_path,
+                "cdp_network_summary": page.cdp_network_summary_json or {},
+                "runtime_telemetry": page.runtime_telemetry_json or {},
+                "is_static_asset": bool(page.is_static_asset),
+                "is_error_or_tombstone": bool(page.is_error_or_tombstone),
                 "crawled_at": page.crawled_at.isoformat() if page.crawled_at else None,
             }
+            from sentinal_wiki_spider.crawler.mutation_probe import inspect_url_and_forms_for_get_mutation
+
             mut_probe = inspect_url_and_forms_for_get_mutation(
                 url=page.url or page.canonical_url,
                 links=list(wiki.discovered_urls_json or []) if wiki else [],
@@ -2209,6 +2452,10 @@ class WikiSpiderRepository:
                 "encoding_repaired_latin1": rev.encoding_repaired_latin1,
                 "is_deleted_stub": rev.is_deleted_stub,
                 "is_recreated": rev.is_recreated,
+                "is_catchall_clone": bool(rev.is_catchall_clone),
+                "canonical_clone_of": rev.canonical_clone_of,
+                "handle_was_sanitized": bool(rev.handle_was_sanitized),
+                "isolated_wiki_prose_redacted": rev.isolated_wiki_prose_redacted or "",
                 "cleaned_text_redacted": rev.cleaned_text_redacted,
                 "raw_html_redacted": rev.raw_html_redacted,
                 "created_at": rev.created_at.isoformat() if rev.created_at else None,
@@ -2337,6 +2584,17 @@ class WikiSpiderRepository:
             "technique_lane": f.technique_lane,
             "severity": f.severity,
             "confidence_score": float(f.confidence_score),
+            "raw_confidence_score": float(f.raw_confidence_score if f.raw_confidence_score is not None else f.confidence_score),
+            "validation_verdict": f.validation_verdict or "VERIFIED_TRUE_POSITIVE",
+            "score_breakdown": f.score_breakdown_json or {},
+            "gate_decisions": f.gate_decisions_json or [],
+            "semantic_status": f.semantic_status or "SEMANTIC_MATCH",
+            "semantic_reason": f.semantic_reason or "",
+            "corpus_score": float(f.corpus_score or 0.0),
+            "corpus_summary": f.corpus_summary or "",
+            "clean_matched_token": f.clean_matched_token or "",
+            "focused_context_slice": f.focused_context_slice or "",
+            "enclosing_envelope_or_post": f.enclosing_envelope_or_post or "",
             "matched_snippet": f.matched_snippet,
             "evidence_metadata": f.evidence_metadata_json or {},
             "created_at": f.created_at.isoformat() if f.created_at else None,
@@ -2349,6 +2607,12 @@ class WikiSpiderRepository:
             "wiki_title": w.page_title if w else "",
             "wiki_engine": w.wiki_engine if w else "",
             "wiki_confidence_score": round(float(w.wiki_confidence_score or 0.0), 4) if w else 0.0,
+            "protocol_verdict": (w.protocol_verdict or "UNVERIFIED") if w else "UNVERIFIED",
+            "protocol_score": round(float(w.protocol_score if w.protocol_score is not None else 0.5), 4) if w else 0.5,
+            "detected_app_name": w.detected_app_name if w else None,
+            "detected_app_category": w.detected_app_category if w else None,
+            "detected_app_version": w.detected_app_version if w else None,
+            "host_cluster_id": (w.host_cluster_id or "") if w else "",
             "ai_verdict": w.ai_verdict if w else "unverified",
             "ai_activity_score": round(float(w.ai_activity_score or 0.0), 4) if w else 0.0,
             "dominant_population": w.dominant_population if w else "benign",
@@ -2375,6 +2639,13 @@ class WikiSpiderRepository:
             "page_http_status": p.http_status if p else None,
             "was_deleted_and_recreated": bool(p.was_deleted_and_recreated) if p else False,
             "recreation_count": int(p.recreation_count or 0) if p else 0,
+            "browser_verdict": (p.browser_verdict or "SKIPPED") if p else "SKIPPED",
+            "browser_engine": (p.browser_engine or "offline_selectolax") if p else "offline_selectolax",
+            "wiki_container_selector": p.wiki_container_selector if p else None,
+            "screenshot_full_path": p.screenshot_full_path if p else None,
+            "screenshot_element_path": p.screenshot_element_path if p else None,
+            "runtime_telemetry": (p.runtime_telemetry_json or {}) if p else {},
+            "cdp_network_summary": (p.cdp_network_summary_json or {}) if p else {},
             # Revision & Content
             "revision_id": f.revision_id,
             "sequence_num": rev.sequence_num if rev else None,
@@ -2385,6 +2656,7 @@ class WikiSpiderRepository:
             "diff_kind": ep.diff_kind if ep else None,
             "clock_drift_hours": ep.clock_drift_hours if ep else None,
             "has_delimiter_envelope": bool(ep.has_delimiter_envelope) if ep else False,
+            "isolated_wiki_prose": (rev.isolated_wiki_prose_redacted or "") if rev else "",
             "extracted_post_text": ep.post_text_redacted if ep else "",
             "cleaned_text": rev.cleaned_text_redacted if rev else "",
             "raw_html": rev.raw_html_redacted if rev else "",
@@ -2748,6 +3020,12 @@ class WikiSpiderRepository:
         wikis = [t for t in all_targets if t.is_wiki]
 
         verdict_counts: Counter[str] = Counter(w.ai_verdict for w in wikis)
+        rejected_non_wikis = sum(
+            1
+            for t in all_targets
+            if t.ai_verdict == "rejected_non_wiki"
+            or t.pass1_status in ("non_wiki_app_shell", "false_wiki_catchall", "false_wiki_non_wiki_app")
+        )
         pop_counts: Counter[str] = Counter(w.dominant_population for w in wikis)
         engine_counts: Counter[str] = Counter(w.wiki_engine for w in wikis)
 
@@ -2796,6 +3074,7 @@ class WikiSpiderRepository:
                 "pass1_processed_tracked": processed_summary["total_processed"],
                 "targets_recorded": len(all_targets),
                 "wikis_confirmed": len(wikis),
+                "rejected_non_wikis": rejected_non_wikis,
                 "open_write_wikis": sum(1 for w in wikis if w.has_open_write_surface),
                 "wikis_with_ai": sum(
                     1
@@ -2815,6 +3094,7 @@ class WikiSpiderRepository:
                 "confirmed_ai_swarm": verdict_counts.get("confirmed_ai_swarm", 0),
                 "suspected_ai_activity": verdict_counts.get("suspected_ai_activity", 0),
                 "clean_wiki": verdict_counts.get("clean_wiki", 0),
+                "rejected_non_wiki": rejected_non_wikis,
                 "unverified": verdict_counts.get("unverified", 0),
             },
             "population_breakdown": dict(pop_counts),

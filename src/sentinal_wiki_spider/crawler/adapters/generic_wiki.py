@@ -13,9 +13,10 @@ from sentinal_wiki_spider.crawler.adapters.base import (
     infer_wiki_page_kind,
     resolve_cgi_wiki_page_slug,
 )
-from sentinal_wiki_spider.crawler.adapters.usemod_prowiki import AUTHOR_LINE_RE
+from sentinal_wiki_spider.crawler.adapters.usemod_prowiki import extract_sanitized_signoff_author
 from sentinal_wiki_spider.crawler.extractor import WikiPageSnapshot
 from sentinal_wiki_spider.crawler.frontier import safe_urljoin, safe_urlsplit
+from sentinal_wiki_spider.forensics.handle_sanitizer import sanitize_author_handle
 
 DOKU_PM_MOIN_RE = re.compile(
     r"(?:doku\.php|DokuWiki|do=recent|do=revisions|do=export_raw|pmwiki\.php|PmWiki|n=Main\.RecentChanges|MoinMoin|action=info|action=diff|action=raw)",
@@ -55,11 +56,14 @@ class DokuPmMoinWikiAdapter(BaseWikiAdapter):
         rev_str = q_dict.get("rev") or q_dict.get("revision") or q_dict.get("version") or ""
         seq_num = int(rev_str) if rev_str.isdigit() else None
 
-        author = q_dict.get("author") or q_dict.get("user") or "(wiki-editor)"
+        prose_surface = snapshot.isolated_wiki_prose or snapshot.content_text or snapshot.visible_text
+        raw_author = q_dict.get("author") or q_dict.get("user") or ""
+        author = "(wiki-editor)"
+        if raw_author:
+            san, _, _ = sanitize_author_handle(raw_author)
+            author = san or "(wiki-editor)"
         if author == "(wiki-editor)":
-            signs = AUTHOR_LINE_RE.findall(snapshot.content_text or snapshot.visible_text)
-            if signs:
-                author = signs[-1]
+            author = extract_sanitized_signoff_author(prose_surface, fallback="(wiki-editor)")
 
         base_path = snapshot.final_url.split("?", 1)[0]
         origin = f"{split.scheme}://{split.netloc}"
@@ -168,7 +172,9 @@ class DokuPmMoinWikiAdapter(BaseWikiAdapter):
                             priority_urls.append(f"{lk_base}?action=history")
 
         rev_ts, ts_auth = extract_html_timestamp_with_source(snapshot.raw_html, snapshot.visible_text)
-        body_for_diff = snapshot.content_text or snapshot.visible_text or snapshot.combined_text
+        body_for_diff = (
+            snapshot.isolated_wiki_prose or snapshot.content_text or snapshot.visible_text or snapshot.combined_text
+        )
 
         return AdapterExtractionResult(
             adapter_name=engine,

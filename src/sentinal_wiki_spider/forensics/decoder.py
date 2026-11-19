@@ -25,13 +25,20 @@ STANDALONE_B64_RE = re.compile(
 )
 
 MOJIBAKE_MARKERS = (
-    "\u00e2\u0080\u0094",  # —
+    "\u00e2\u0080\u0094",  # — (raw latin-1)
+    "\u00e2\u20ac\u201d",  # — (WHATWG HTML5 cp1252 browser decoding of charset=latin-1)
     "\u00e2\u0080\u0093",  # –
+    "\u00e2\u20ac\u201c",  # – (cp1252)
     "\u00e2\u0086\u0092",  # →
+    "\u00e2\u2020\u2019",  # → (cp1252)
     "\u00e2\u0080\u009c",  # “
+    "\u00e2\u20ac\u0153",  # “ (cp1252)
     "\u00e2\u0080\u009d",  # ”
+    "\u00e2\u20ac\u009d",  # ” (cp1252)
     "\u00e2\u0080\u0099",  # ’
+    "\u00e2\u20ac\u2122",  # ’ (cp1252)
     "\u00e2\u0080\u00a6",  # …
+    "\u00e2\u20ac\u2026",  # … (cp1252)
     "\u00c3\u00a4",        # ä
     "\u00c3\u00b6",        # ö
     "\u00c3\u00bc",        # ü
@@ -88,21 +95,29 @@ def normalize_encoding(text: str) -> tuple[str, bool, str]:
     if not has_marker:
         return text, False, raw_digest
 
-    try:
-        candidate = text.encode("latin-1").decode("utf-8")
-        if candidate != text:
-            return candidate, True, raw_digest
-    except (UnicodeEncodeError, UnicodeDecodeError):
-        pass
+    for enc in ("latin-1", "cp1252"):
+        try:
+            candidate = text.encode(enc).decode("utf-8")
+            if candidate != text:
+                return candidate, True, raw_digest
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            continue
 
     def _repair_chunk(match: re.Match[str]) -> str:
         chunk = match.group(0)
-        try:
-            return chunk.encode("latin-1").decode("utf-8")
-        except (UnicodeEncodeError, UnicodeDecodeError):
-            return chunk
+        for enc in ("latin-1", "cp1252"):
+            try:
+                return chunk.encode(enc).decode("utf-8")
+            except (UnicodeEncodeError, UnicodeDecodeError):
+                continue
+        return chunk
 
-    repaired = re.sub(r"[\u0080-\u00ff]{2,}", _repair_chunk, text)
+    # Include CP1252 printable control-range mappings (€, ‚, ƒ, „, …, †, ‡, ˆ, ‰, Š, ‹, Œ, Ž, ‘, ’, “, ”, •, –, —, ˜, ™, š, ›, œ, ž, Ÿ)
+    repaired = re.sub(
+        r"[\u0080-\u00ff\u0152\u0153\u0160\u0161\u0178\u017d\u017e\u0192\u02c6\u02dc\u2013\u2014\u2018-\u201a\u201c-\u201e\u2020-\u2022\u2026\u2030\u2039\u203a\u20ac\u2122]{2,}",
+        _repair_chunk,
+        text,
+    )
     return repaired, (repaired != text), raw_digest
 
 
@@ -227,12 +242,29 @@ def extract_urls_from_text(text: str) -> list[str]:
     return cleaned
 
 
+_PERCENT_HEX_RE = re.compile(r"%[0-9A-Fa-f]{2}")
+_PERCENT_TOKEN_RE = re.compile(r"[^\s\"'<>`)\]\[]{8,}")
+_MEANINGFUL_UNQUOTE_RE = re.compile(
+    r"(?:https?://|data:[a-zA-Z0-9.+/-]+;base64,|<\s*script\b|base64/|webhook\.site|ntfy\.sh|httpbin\.org|httpbun\.com)",
+    re.IGNORECASE,
+)
+
+
+def _is_meaningful_unquote(original: str, unquoted: str, depth: int) -> bool:
+    """Return True when percent-unquoting reveals nested encoding, a new URL, or a carrier payload."""
+    if depth >= 2:
+        return True
+    orig_hits = len(_MEANINGFUL_UNQUOTE_RE.findall(original))
+    new_hits = len(_MEANINGFUL_UNQUOTE_RE.findall(unquoted))
+    return new_hits > orig_hits
+
+
 def decode_recursive_payloads(
     text: str,
     max_b64_depth: int = 6,
     max_unquote_depth: int = 5,
 ) -> list[DecodedArtifact]:
-    """Perform Latin-1/UTF-8 repair, multi-depth URL unquoting, and up to 6-layer recursive Base64 unpacking."""
+    """Perform Latin-1/UTF-8 repair, token-scoped URL unquoting, and up to 6-layer recursive Base64 unpacking."""
     if not text:
         return []
 
@@ -288,37 +320,71 @@ def decode_recursive_payloads(
         base_chain_prefix = "latin1_utf8_fix"
         depth_offset = 1
 
-    unquoted, unquote_depth, unquote_steps = unwrap_percent_encoding(
-        work_text, max_depth=max_unquote_depth
-    )
-    unquote_chain = " -> ".join(unquote_steps) if unquote_steps else ""
-    if base_chain_prefix and unquote_chain:
-        unquote_chain = f"{base_chain_prefix} -> {unquote_chain}"
-    elif base_chain_prefix:
-        unquote_chain = base_chain_prefix
+    queue: list[tuple[str, int, str, int | None]] = []
 
-    queue_text = work_text
-    queue_chain = base_chain_prefix
-    queue_parent_idx = root_parent_idx
-
-    if unquote_depth >= 1 and unquoted != work_text:
-        digest = sha256_hex(unquoted)
-        seen_hashes.add(digest)
-        queue_parent_idx = _record_artifact(
-            decode_depth=depth_offset + unquote_depth,
-            transform_chain=unquote_chain,
-            raw_sha256=digest,
-            decoded_text=unquoted,
-            source_span=work_text[:180],
-            parent_index=root_parent_idx,
-            url_scan_text=work_text,
+    if len(work_text) <= 1024:
+        unquoted, unquote_depth, unquote_steps = unwrap_percent_encoding(
+            work_text, max_depth=max_unquote_depth
         )
-        queue_text = unquoted
-        queue_chain = unquote_chain
+        unquote_chain = " -> ".join(unquote_steps) if unquote_steps else ""
+        if base_chain_prefix and unquote_chain:
+            unquote_chain = f"{base_chain_prefix} -> {unquote_chain}"
+        elif base_chain_prefix:
+            unquote_chain = base_chain_prefix
 
-    queue: list[tuple[str, int, str, int | None]] = [
-        (queue_text, 0, queue_chain, queue_parent_idx)
-    ]
+        queue_text = work_text
+        queue_chain = base_chain_prefix
+        queue_parent_idx = root_parent_idx
+
+        if unquote_depth >= 1 and unquoted != work_text:
+            if _is_meaningful_unquote(work_text, unquoted, unquote_depth):
+                digest = sha256_hex(unquoted)
+                seen_hashes.add(digest)
+                queue_parent_idx = _record_artifact(
+                    decode_depth=depth_offset + unquote_depth,
+                    transform_chain=unquote_chain,
+                    raw_sha256=digest,
+                    decoded_text=unquoted,
+                    source_span=work_text[:180],
+                    parent_index=root_parent_idx,
+                    url_scan_text=work_text,
+                )
+            queue_text = unquoted
+            queue_chain = unquote_chain
+        queue.append((queue_text, 0, queue_chain, queue_parent_idx))
+    else:
+        # Token-scoped percent unquoting prevents full-page `url_unquote_d1` clones (Gate G1)
+        queue.append((work_text, 0, base_chain_prefix, root_parent_idx))
+        if "%" in work_text:
+            seen_tokens: set[str] = set()
+            for tok_m in _PERCENT_TOKEN_RE.finditer(work_text):
+                raw_tok = tok_m.group(0).rstrip(".,;:")
+                if not raw_tok or raw_tok in seen_tokens or not _PERCENT_HEX_RE.search(raw_tok):
+                    continue
+                seen_tokens.add(raw_tok)
+                unq_tok, tok_depth, tok_steps = unwrap_percent_encoding(
+                    raw_tok, max_depth=max_unquote_depth
+                )
+                if tok_depth < 1 or unq_tok == raw_tok:
+                    continue
+                tok_chain = " -> ".join(tok_steps)
+                if base_chain_prefix:
+                    tok_chain = f"{base_chain_prefix} -> {tok_chain}"
+                tok_parent_idx = root_parent_idx
+                if _is_meaningful_unquote(raw_tok, unq_tok, tok_depth):
+                    digest = sha256_hex(unq_tok)
+                    if digest not in seen_hashes:
+                        seen_hashes.add(digest)
+                        tok_parent_idx = _record_artifact(
+                            decode_depth=depth_offset + tok_depth,
+                            transform_chain=tok_chain,
+                            raw_sha256=digest,
+                            decoded_text=unq_tok,
+                            source_span=raw_tok[:180],
+                            parent_index=root_parent_idx,
+                            url_scan_text=raw_tok,
+                        )
+                queue.append((unq_tok, 0, tok_chain, tok_parent_idx))
 
     while queue:
         current_text, depth, chain_so_far, parent_idx = queue.pop(0)

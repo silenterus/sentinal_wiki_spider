@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
+from sentinal_wiki_spider.forensics.noise_gates import (
+    LOGIN_AUTH_PATH_RE,
+    REDIRECT_PARAM_KEYS,
+    SPIDER_PROBE_MARKERS_RE,
+)
 from sentinal_wiki_spider.forensics.signatures import MUTATION_QUERY_KEYS
+
+_SEARCH_FORM_ACTION_RE = re.compile(r"(?:/search|/suche|controller=search|\bsearch\.php)", re.IGNORECASE)
+_SEARCH_ONLY_INPUTS = {"s", "q", "query", "search", "searchtext", "keyword", "keywords", "controller", "orderby", "orderway", "submit_search"}
 
 STATE_CHANGE_ACTIONS = {
     "edit",
@@ -59,10 +68,17 @@ def inspect_url_and_forms_for_get_mutation(
             continue
         if not split.query:
             continue
+        # Gate G4: Ignore login / auth redirect URLs (?back= / ?success_redirect_url=) echoing probes
+        if LOGIN_AUTH_PATH_RE.search(split.path or candidate_url):
+            continue
         q_pairs = parse_qsl(split.query.replace(";", "&"), keep_blank_values=True)
+        if any(k.lower() in REDIRECT_PARAM_KEYS for k, _ in q_pairs) and SPIDER_PROBE_MARKERS_RE.search(candidate_url):
+            continue
         for k, v in q_pairs:
             kl = k.lower()
             vl = v.lower()
+            if kl in REDIRECT_PARAM_KEYS:
+                continue
             if kl in {"_method", "http_method", "x-http-method-override"} and vl.upper() in {
                 "POST",
                 "PUT",
@@ -86,11 +102,19 @@ def inspect_url_and_forms_for_get_mutation(
         f_method = str(f.get("method") or "GET").upper()
         f_action = str(f.get("action") or "")
         inputs = f.get("inputs") or []
-        input_names = {str(inp.get("name") or "").lower() for inp in inputs}
-        has_textarea = bool(f.get("textareas"))
+        input_names = {str(inp.get("name") or "").lower() for inp in inputs if inp.get("name")}
+        for nm in f.get("input_names") or []:
+            if nm:
+                input_names.add(str(nm).lower())
+        has_textarea = bool(f.get("textareas") or f.get("has_textarea"))
+        write_fields = input_names & {"text", "content", "body", "payload", "comment", "message", "_method", "save"}
+        # Reject benign site search forms (e.g. PrestaShop /search?s=..., WordPress /?s=...)
+        if not has_textarea and not write_fields:
+            if _SEARCH_FORM_ACTION_RE.search(f_action) or (input_names and input_names.issubset(_SEARCH_ONLY_INPUTS)):
+                continue
         if f_method == "GET" and (
             has_textarea
-            or (input_names & {"text", "content", "body", "payload", "comment", "message", "_method", "save"})
+            or write_fields
             or any(act in f_action.lower() for act in ("save", "write", "post", "append"))
         ):
             mutating_get_forms += 1

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import heapq
 import ipaddress
 import re
@@ -31,7 +32,16 @@ from sentinal_wiki_spider.crawler.frontier import (
 from sentinal_wiki_spider.crawler.pass2_orchestrator import promote_wikis_to_pass2_async
 from sentinal_wiki_spider.db.models import Pass1Job, WikiTarget
 from sentinal_wiki_spider.db.repositories import Pass1ProcessedTracker, WikiSpiderRepository
+from sentinal_wiki_spider.forensics.noise_gates import (
+    LOGIN_AUTH_PATH_RE,
+    SOFT_404_TOMBSTONE_RE,
+)
 from sentinal_wiki_spider.forensics.redactor import redact_text_with_audit
+from sentinal_wiki_spider.spider.app_fingerprints import (
+    fingerprint_html_surface,
+    has_authentic_wiki_markers,
+)
+from sentinal_wiki_spider.spider.protocol_verifier import AsyncWikiProtocolVerifier
 from sentinal_wiki_spider.spider.ranges import (
     SpiderEndpoint,
     ip_to_cidr_subnet,
@@ -40,7 +50,11 @@ from sentinal_wiki_spider.spider.ranges import (
     normalize_ports,
     plan_target_specifications,
 )
-from sentinal_wiki_spider.spider.wiki_fingerprinter import fingerprint_wiki_response
+from sentinal_wiki_spider.spider.wiki_fingerprinter import (
+    fingerprint_wiki_response,
+    strip_self_echoed_probe_tokens,
+)
+from sentinal_wiki_spider.validation_models import ProtocolVerdict
 
 WIKI_DISCOVERY_PATHS: tuple[str, ...] = (
     "/robots.txt",
@@ -64,11 +78,12 @@ _ROBOTS_WIKI_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 _WIKI_BODY_HINT_RE = re.compile(
-    r"(?:wiki|recentchanges|pageindex|allpages|action=(?:rc|browse|history|edit)|"
+    r"(?:recentchanges|pageindex|allpages|action=(?:rc|browse|history|edit)|"
     r"do=(?:recent|revisions|edit|index)|wgcanonicalspecialpagename|mw-content-text|"
-    r"dokuwiki|pmwiki|moinmoin|usemod|prowiki|oddmuse|oldid=|revision=|<textarea\b|Special:)",
+    r"dokuwiki|pmwiki|moinmoin|usemod|prowiki|oddmuse|oldid=|revision=|Special:(?:RecentChanges|AllPages))",
     re.IGNORECASE,
 )
+_HTML_TITLE_RE = re.compile(r"<title[^>]*>([\s\S]{0,200}?)</title>", re.IGNORECASE)
 _MAX_SNIPPET_BYTES = 65536
 
 
@@ -107,6 +122,7 @@ def _is_valid_wiki_probe_response(
     root_status: int,
     root_is_wiki: bool,
     root_body_norm: str,
+    reject_non_wiki_apps: bool = True,
 ) -> bool:
     status = int(resp.status_code)
     if status >= 400:
@@ -114,12 +130,37 @@ def _is_valid_wiki_probe_response(
     body_text = resp.text or ""
     if is_rate_limited_response(status, body_text):
         return False
+    # Gate G4: Reject login / SSO redirect destinations (e.g. Plesk login_up.php, PrestaShop /login)
+    final_url = str(resp.url)
+    final_path = safe_urlsplit(final_url).path or ""
+    if LOGIN_AUTH_PATH_RE.search(final_path):
+        return False
     if "api.php" in subpath.lower():
         return _is_valid_api_probe_response(resp)
     if root_status < 400 and not root_is_wiki and _normalize_body_ws(body_text) == root_body_norm:
         return False
+
+    # Gate G3: Reject soft-404 tombstone titles unless authentic wiki markers exist
+    m_title = _HTML_TITLE_RE.search(body_text[:4096])
+    title_str = m_title.group(1).strip() if m_title else ""
+    sanitized_body = strip_self_echoed_probe_tokens(body_text)
+    auth_markers = has_authentic_wiki_markers(html=sanitized_body, url=final_url, title=title_str)
+    if title_str and SOFT_404_TOMBSTONE_RE.search(title_str) and not auth_markers:
+        return False
+
+    # Gate G5: Reject known non-wiki web application shells
+    if reject_non_wiki_apps and not auth_markers:
+        apps = fingerprint_html_surface(
+            raw_html=body_text,
+            page_title=title_str,
+            page_url=final_url,
+            server_header=resp.headers.get("server") or "",
+        )
+        if apps and apps[0].confidence >= 0.70:
+            return False
+
     hdr_blob = " ".join(f"{k}:{v}" for k, v in resp.headers.items())
-    return bool(_WIKI_BODY_HINT_RE.search(body_text) or _WIKI_BODY_HINT_RE.search(hdr_blob))
+    return bool(auth_markers or _WIKI_BODY_HINT_RE.search(sanitized_body) or _WIKI_BODY_HINT_RE.search(hdr_blob))
 
 
 @dataclass(slots=True)
@@ -137,6 +178,9 @@ class Pass1JobConfig:
     allow_private_ips: bool = field(default_factory=lambda: settings.allow_private_ips)
     max_hosts: int | None = field(default_factory=lambda: settings.pass1_max_hosts)
     min_wiki_confidence: float = field(default_factory=lambda: settings.min_wiki_confidence)
+    verify_protocol_canary: bool = field(default_factory=lambda: settings.pass1_verify_protocol_canary)
+    reject_non_wiki_apps: bool = field(default_factory=lambda: settings.pass1_reject_non_wiki_apps)
+    deduplicate_host_clusters: bool = field(default_factory=lambda: settings.deduplicate_host_clusters)
     store_non_wikis: bool = True
     auto_pass2: bool = True
     pass2_concurrency: int = field(default_factory=lambda: settings.pass2_concurrency)
@@ -144,6 +188,11 @@ class Pass1JobConfig:
     pass2_max_depth: int = field(default_factory=lambda: settings.pass2_max_depth)
     follow_revision_history: bool = field(default_factory=lambda: settings.follow_revision_history)
     fetch_raw_wikitext: bool = field(default_factory=lambda: settings.fetch_raw_wikitext)
+    pass2_browser_engine: str = field(default_factory=lambda: settings.pass2_browser_engine)
+    pass2_browser_pool_size: int = field(default_factory=lambda: settings.pass2_browser_pool_size)
+    pass2_headless: bool = field(default_factory=lambda: settings.pass2_headless)
+    pass2_capture_screenshots: bool = field(default_factory=lambda: settings.pass2_capture_screenshots)
+    pass2_capture_cdp_har: bool = field(default_factory=lambda: settings.pass2_capture_cdp_har)
     skip_processed: bool = field(default_factory=lambda: settings.pass1_skip_processed)
     nat_safe_mode: bool = field(default_factory=lambda: settings.pass1_nat_safe_mode)
     resume_job_id: int | None = None
@@ -310,6 +359,15 @@ def build_pass1_config_from_job(
         min_wiki_confidence=float(
             cfg_raw.get("min_wiki_confidence", settings.min_wiki_confidence)
         ),
+        verify_protocol_canary=bool(
+            cfg_raw.get("verify_protocol_canary", settings.pass1_verify_protocol_canary)
+        ),
+        reject_non_wiki_apps=bool(
+            cfg_raw.get("reject_non_wiki_apps", settings.pass1_reject_non_wiki_apps)
+        ),
+        deduplicate_host_clusters=bool(
+            cfg_raw.get("deduplicate_host_clusters", settings.deduplicate_host_clusters)
+        ),
         store_non_wikis=bool(cfg_raw.get("store_non_wikis", True)),
         auto_pass2=bool(
             job.auto_pass2
@@ -326,6 +384,19 @@ def build_pass1_config_from_job(
         ),
         fetch_raw_wikitext=bool(
             cfg_raw.get("fetch_raw_wikitext", settings.fetch_raw_wikitext)
+        ),
+        pass2_browser_engine=str(
+            cfg_raw.get("pass2_browser_engine", settings.pass2_browser_engine)
+        ),
+        pass2_browser_pool_size=int(
+            cfg_raw.get("pass2_browser_pool_size", settings.pass2_browser_pool_size)
+        ),
+        pass2_headless=bool(cfg_raw.get("pass2_headless", settings.pass2_headless)),
+        pass2_capture_screenshots=bool(
+            cfg_raw.get("pass2_capture_screenshots", settings.pass2_capture_screenshots)
+        ),
+        pass2_capture_cdp_har=bool(
+            cfg_raw.get("pass2_capture_cdp_har", settings.pass2_capture_cdp_har)
         ),
         skip_processed=skip_proc,
         nat_safe_mode=nat_safe,
@@ -1027,6 +1098,7 @@ async def _probe_single_endpoint(
         headers=dict(root_resp.headers),
         body_text=root_resp.text or "",
         min_wiki_confidence=config.min_wiki_confidence,
+        reject_non_wiki_apps=config.reject_non_wiki_apps,
     )
     for rel_href in fp_initial.discovered_links[:25]:
         joined = safe_urljoin(best_url, rel_href)
@@ -1112,6 +1184,7 @@ async def _probe_single_endpoint(
                 root_status=root_status,
                 root_is_wiki=fp_initial.is_wiki,
                 root_body_norm=root_body_norm,
+                reject_non_wiki_apps=config.reject_non_wiki_apps,
             ):
                 probe_paths_hit.append(subpath)
                 if p_display not in discovered_urls:
@@ -1139,6 +1212,7 @@ async def _probe_single_endpoint(
                 root_status=root_status,
                 root_is_wiki=fp_initial.is_wiki,
                 root_body_norm=root_body_norm,
+                reject_non_wiki_apps=config.reject_non_wiki_apps,
             ):
                 p_status = int(p_resp.status_code)
                 probe_paths_hit.append(r_path)
@@ -1202,12 +1276,84 @@ async def _probe_single_endpoint(
         probe_paths_hit=probe_paths_hit,
         robots_disallows=robots_disallows,
         min_wiki_confidence=config.min_wiki_confidence,
+        reject_non_wiki_apps=config.reject_non_wiki_apps,
     )
 
     candidate_url = (
         fp.best_wiki_root_url
         if (fp.is_wiki and fp.best_wiki_root_url and primary_url.endswith("/") and len(fp.best_wiki_root_url) > len(primary_url))
         else (best_url if (primary_url.endswith("/") and len(best_url) > len(primary_url)) else primary_url)
+    )
+
+    # Stage 2 Active Differential Canary & Engine Protocol Handshake (inline Pass 1 gate)
+    protocol_verdict = "UNVERIFIED"
+    protocol_score = 0.5
+    protocol_details: dict[str, Any] = {}
+    detected_app_name = fp.detected_app_name
+    detected_app_category = fp.detected_app_category
+    detected_app_version = fp.detected_app_version
+    rejection_summary = fp.rejection_reason or ""
+    final_is_wiki = fp.is_wiki
+    final_pass1_status = fp.pass1_status
+    final_wiki_engine = fp.wiki_engine
+    final_wiki_conf = fp.wiki_confidence_score
+    final_ai_verdict = "rejected_non_wiki" if fp.pass1_status == "non_wiki_app_shell" else None
+
+    if not final_is_wiki and fp.pass1_status == "non_wiki_app_shell":
+        protocol_verdict = ProtocolVerdict.FALSE_WIKI_NON_WIKI_APP.value
+        protocol_score = 0.0
+    elif final_is_wiki and config.verify_protocol_canary:
+        target_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", primary_vhost or resolved_ip or "target")[:80]
+        verifier = AsyncWikiProtocolVerifier(get_fn=_safe_get)
+        proto_res = await verifier.verify_endpoint(
+            target_slug=target_slug,
+            wiki_url=candidate_url,
+            reported_engine=fp.wiki_engine,
+            recent_changes_url=fp.recent_changes_url,
+            api_endpoint_url=fp.api_endpoint_url,
+            entry_response=best_resp if (fp.recent_changes_url or candidate_url) == best_url else None,
+            request_origin=base_req if (primary_vhost and not hostname and not endpoint.seed_url) else None,
+        )
+        protocol_verdict = proto_res.verdict.value
+        protocol_score = proto_res.protocol_score
+        protocol_details = proto_res.model_dump(mode="json")
+        if proto_res.app_fingerprint is not None:
+            detected_app_name = proto_res.app_fingerprint.app_name
+            detected_app_category = proto_res.app_fingerprint.app_category
+            detected_app_version = proto_res.app_fingerprint.version
+
+        if proto_res.verdict == ProtocolVerdict.FALSE_WIKI_CATCHALL:
+            final_is_wiki = False
+            final_pass1_status = "false_wiki_catchall"
+            final_wiki_engine = "none"
+            final_wiki_conf = 0.0
+            final_ai_verdict = "rejected_non_wiki"
+            rejection_summary = (
+                f"Stage 2 Differential Canary rejected catch-all/login-redirect target "
+                f"(canary_status={proto_res.canary_status}, simhash_dist={proto_res.canary_simhash_distance}, "
+                f"jaccard={proto_res.canary_jaccard_similarity}, same_login={proto_res.same_login_redirect})."
+            )
+        elif proto_res.verdict == ProtocolVerdict.FALSE_WIKI_NON_WIKI_APP:
+            final_is_wiki = False
+            final_pass1_status = "false_wiki_non_wiki_app"
+            final_wiki_engine = "none"
+            final_wiki_conf = 0.0
+            final_ai_verdict = "rejected_non_wiki"
+            app_lbl = (
+                f"{detected_app_name} {detected_app_version or ''}".strip()
+                if detected_app_name
+                else "non-wiki endpoint"
+            )
+            rejection_summary = (
+                f"Stage 2 Protocol Handshake rejected target as {app_lbl} "
+                f"(no authentic {fp.wiki_engine} markers or handshake)."
+            )
+
+    root_sha_short = hashlib.sha256((root_resp.text or "").encode("utf-8", errors="ignore")).hexdigest()[:16]
+    host_cluster_id = (
+        f"ip:{resolved_ip}:{root_sha_short}"
+        if resolved_ip
+        else f"host:{primary_vhost or 'unknown'}:{root_sha_short}"
     )
 
     raw_srv = best_resp.headers.get("server")
@@ -1231,19 +1377,28 @@ async def _probe_single_endpoint(
         "http_status": best_status,
         "server_header": red_srv,
         "is_alive": True,
-        "is_wiki": fp.is_wiki,
-        "pass1_status": fp.pass1_status,
-        "wiki_engine": fp.wiki_engine,
-        "wiki_confidence_score": fp.wiki_confidence_score,
+        "is_wiki": final_is_wiki,
+        "pass1_status": final_pass1_status,
+        "wiki_engine": final_wiki_engine,
+        "wiki_confidence_score": final_wiki_conf,
+        "host_cluster_id": host_cluster_id,
+        "detected_app_name": detected_app_name,
+        "detected_app_category": detected_app_category,
+        "detected_app_version": detected_app_version,
+        "protocol_verdict": protocol_verdict,
+        "protocol_score": protocol_score,
+        "protocol_details": protocol_details,
+        "rejection_summary": rejection_summary,
+        "ai_verdict": final_ai_verdict,
         "page_title": fp.page_title,
-        "has_open_write_surface": fp.has_open_write_surface,
-        "is_get_mutation_candidate": fp.is_get_mutation_candidate,
-        "recent_changes_url": fp.recent_changes_url,
-        "page_index_url": fp.page_index_url,
-        "api_endpoint_url": fp.api_endpoint_url,
+        "has_open_write_surface": fp.has_open_write_surface if final_is_wiki else False,
+        "is_get_mutation_candidate": fp.is_get_mutation_candidate if final_is_wiki else False,
+        "recent_changes_url": fp.recent_changes_url if final_is_wiki else None,
+        "page_index_url": fp.page_index_url if final_is_wiki else None,
+        "api_endpoint_url": fp.api_endpoint_url if final_is_wiki else None,
         "probe_paths_hit": probe_paths_hit,
-        "pass1_ai_hint_score": fp.pass1_ai_hint_score,
-        "pass1_matched_rules": fp.pass1_matched_rules,
+        "pass1_ai_hint_score": fp.pass1_ai_hint_score if final_is_wiki else 0.0,
+        "pass1_matched_rules": fp.pass1_matched_rules if final_is_wiki else [],
         "response_snippet_redacted": fp.response_snippet_redacted,
         "last_probed_at": now_ts,
     }
@@ -1313,12 +1468,20 @@ async def execute_pass1_scan_async(
         "max_hosts": config.max_hosts,
         "store_non_wikis": config.store_non_wikis,
         "min_wiki_confidence": config.min_wiki_confidence,
+        "verify_protocol_canary": bool(config.verify_protocol_canary),
+        "reject_non_wiki_apps": bool(config.reject_non_wiki_apps),
+        "deduplicate_host_clusters": bool(config.deduplicate_host_clusters),
         "auto_pass2": config.auto_pass2,
         "pass2_concurrency": config.pass2_concurrency,
         "pass2_max_pages_per_wiki": config.pass2_max_pages_per_wiki,
         "pass2_max_depth": config.pass2_max_depth,
         "follow_revision_history": config.follow_revision_history,
         "fetch_raw_wikitext": config.fetch_raw_wikitext,
+        "pass2_browser_engine": config.pass2_browser_engine,
+        "pass2_browser_pool_size": config.pass2_browser_pool_size,
+        "pass2_headless": bool(config.pass2_headless),
+        "pass2_capture_screenshots": bool(config.pass2_capture_screenshots),
+        "pass2_capture_cdp_har": bool(config.pass2_capture_cdp_har),
         "skip_processed": bool(config.skip_processed),
         "rejected_targets": rejected_targets[:100],
     }
@@ -1946,10 +2109,31 @@ async def execute_pass1_scan_async(
     pass2_summary: dict[str, Any] | None = None
     pass2_error: str | None = None
     if config.auto_pass2 and not was_stopped and confirmed_wiki_ids:
+        promotion_wiki_ids = list(confirmed_wiki_ids)
+        if config.deduplicate_host_clusters and len(promotion_wiki_ids) > 1:
+            cluster_rows = repo.get_wiki_targets_by_ids(promotion_wiki_ids)
+            deduped_ids: list[int] = []
+            seen_clusters: set[str] = set()
+            # Prefer hostname over raw IP when deduplicating same-cluster aliases
+            cluster_rows.sort(
+                key=lambda w: (
+                    0 if (w.hostname and w.hostname != w.ip_address) else 1,
+                    -(w.wiki_confidence_score or 0.0),
+                    w.id,
+                )
+            )
+            for row in cluster_rows:
+                cid = (row.host_cluster_id or "").strip()
+                if cid and cid in seen_clusters:
+                    continue
+                if cid:
+                    seen_clusters.add(cid)
+                deduped_ids.append(int(row.id))
+            promotion_wiki_ids = deduped_ids
         try:
             pass2_summary = await promote_wikis_to_pass2_async(
                 session,
-                wiki_target_ids=confirmed_wiki_ids,
+                wiki_target_ids=promotion_wiki_ids,
                 pass1_job_id=active_job_id,
                 min_wiki_score=config.min_wiki_confidence,
                 concurrency=config.pass2_concurrency,
@@ -1957,6 +2141,11 @@ async def execute_pass1_scan_async(
                 max_depth=config.pass2_max_depth,
                 follow_revision_history=config.follow_revision_history,
                 fetch_raw_wikitext=config.fetch_raw_wikitext,
+                browser_engine=config.pass2_browser_engine,
+                browser_pool_size=config.pass2_browser_pool_size,
+                headless=config.pass2_headless,
+                capture_screenshots=config.pass2_capture_screenshots,
+                capture_cdp_har=config.pass2_capture_cdp_har,
                 event_callback=event_callback,
             )
             promoted_pass2_job_id = pass2_summary.get("pass2_job_id")

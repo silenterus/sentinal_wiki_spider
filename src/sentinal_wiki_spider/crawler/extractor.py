@@ -1,4 +1,4 @@
-"""Pure Async httpx + selectolax WikiPageExtractor & JSON/Raw-Wikitext Fetcher (No Selenium)."""
+"""Async httpx + selectolax & Selenium 4 + CDP WikiPageExtractor & JSON/Raw-Wikitext Fetcher."""
 
 from __future__ import annotations
 
@@ -11,8 +11,10 @@ from typing import Any
 import httpx
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
+from sentinal_wiki_spider.crawler.cdp_instrumentation import isolate_wiki_prose_offline
 from sentinal_wiki_spider.crawler.frontier import canonicalize_url
 from sentinal_wiki_spider.forensics.decoder import extract_urls_from_text
+from sentinal_wiki_spider.validation_models import BrowserVerificationResult
 
 _MW_CONFIG_KV_RE = re.compile(
     r"""["'](wgSiteName|wgPageName|wgTitle|wgRevisionId|wgCurRevisionId|wgUserName|wgAction|wgScriptPath|wgCanonicalSpecialPageName)["']\s*:\s*(null|true|false|\d+|"[^"]*"|'[^']*')"""
@@ -42,7 +44,11 @@ class WikiPageSnapshot:
     meta_tags: list[dict[str, str]] = field(default_factory=list)
     data_attributes: list[str] = field(default_factory=list)
     discovered_links: list[str] = field(default_factory=list)
+    external_script_srcs: list[str] = field(default_factory=list)
     js_globals: dict[str, Any] = field(default_factory=dict)
+    isolated_wiki_prose: str = ""
+    wiki_container_selector: str | None = None
+    browser_verification: BrowserVerificationResult | None = None
 
 
 def _extract_mw_config(scripts: list[str], raw_html: str) -> dict[str, Any]:
@@ -121,6 +127,7 @@ def build_snapshot_from_response(
     http_status: int,
     headers: dict[str, str],
     raw_text: str,
+    wiki_engine: str = "unknown",
 ) -> WikiPageSnapshot:
     """Parse an HTTP response (HTML, raw wikitext, or api.php JSON) into a `WikiPageSnapshot`."""
     content_type = str(headers.get("content-type") or headers.get("Content-Type") or "").lower()
@@ -158,11 +165,14 @@ def build_snapshot_from_response(
             combined_text=raw_text,
             dom_sha256=dom_sha,
             discovered_links=discovered,
+            isolated_wiki_prose=raw_text.strip(),
+            wiki_container_selector="raw_wikitext",
         )
 
     title = ""
     comments = [c.strip()[:2000] for c in _HTML_COMMENT_RE.findall(raw_text or "") if c.strip()]
     scripts: list[str] = []
+    external_script_srcs: list[str] = []
     templates: list[str] = []
     forms: list[dict[str, Any]] = []
     meta_tags: list[dict[str, str]] = []
@@ -192,7 +202,10 @@ def build_snapshot_from_response(
             for s_node in tree.css("script"):
                 src = (s_node.attributes.get("src") or "").strip()
                 if src:
-                    raw_links.append(src)
+                    # Keep external JS assets out of crawlable discovered_links (Gate G2)
+                    canon_src = canonicalize_url(src, base_url=final_url) or src
+                    if canon_src not in external_script_srcs:
+                        external_script_srcs.append(canon_src)
                 code = (s_node.text(strip=False) or "").strip()
                 if code:
                     scripts.append(code[:16000])
@@ -227,7 +240,8 @@ def build_snapshot_from_response(
                     }
                 )
 
-            for el in tree.css("a, link, img, iframe, frame")[:250]:
+            # Query only navigable link tags (exclude <link> stylesheets/icons and <img> assets)
+            for el in tree.css("a, iframe, frame")[:250]:
                 href = el.attributes.get("href") or el.attributes.get("src") or ""
                 if href and not href.strip().startswith(("#", "javascript:", "mailto:")):
                     raw_links.append(href.strip())
@@ -252,6 +266,10 @@ def build_snapshot_from_response(
         visible_text = raw_text
         content_text = raw_text
 
+    wiki_container_selector, isolated_wiki_prose = isolate_wiki_prose_offline(
+        raw_text, wiki_engine=wiki_engine
+    )
+
     js_globals = _extract_mw_config(scripts, raw_text)
     meta_text = "\n".join(f"meta[{m['name']}]={m['content']}" for m in meta_tags if m.get("content"))
     form_text = "\n".join(
@@ -268,7 +286,7 @@ def build_snapshot_from_response(
         form_text,
     ]
     combined_text = "\n\n".join(s for s in combined_sections if s and s.strip())
-    raw_links.extend(extract_urls_from_text(combined_text))
+    raw_links.extend(extract_urls_from_text(isolated_wiki_prose or content_text or visible_text))
 
     discovered_links: list[str] = []
     seen_links: set[str] = set()
@@ -291,7 +309,7 @@ def build_snapshot_from_response(
         headers=headers,
         raw_html=raw_text,
         visible_text=visible_text,
-        content_text=content_text,
+        content_text=isolated_wiki_prose or content_text,
         combined_text=combined_text,
         dom_sha256=dom_sha256,
         comments=comments,
@@ -301,7 +319,10 @@ def build_snapshot_from_response(
         meta_tags=meta_tags,
         data_attributes=data_attributes,
         discovered_links=discovered_links,
+        external_script_srcs=external_script_srcs,
         js_globals=js_globals,
+        isolated_wiki_prose=isolated_wiki_prose,
+        wiki_container_selector=wiki_container_selector,
     )
 
 
@@ -311,10 +332,10 @@ class AsyncWikiPageExtractor:
     def __init__(self, client: httpx.AsyncClient):
         self.client = client
 
-    async def fetch_snapshot(self, url: str) -> WikiPageSnapshot:
+    async def fetch_snapshot(self, url: str, *, wiki_engine: str = "unknown") -> WikiPageSnapshot:
         resp = await self.client.get(
             url,
-            headers={"User-Agent": "SentinalWikiSpider/0.1 (+forensic-wiki-crawler)"},
+            headers={"User-Agent": "SentinalWikiSpider/0.2 (+forensic-wiki-crawler)"},
         )
         hdrs = {str(k).lower(): str(v) for k, v in resp.headers.items()}
         return build_snapshot_from_response(
@@ -323,4 +344,5 @@ class AsyncWikiPageExtractor:
             http_status=int(resp.status_code),
             headers=hdrs,
             raw_text=resp.text or "",
+            wiki_engine=wiki_engine,
         )

@@ -32,6 +32,7 @@ from sentinal_wiki_spider.db.repositories import (
     serialize_wiki_target,
 )
 from sentinal_wiki_spider.forensics.classifier import score_and_classify_population
+from sentinal_wiki_spider.forensics.corpus_correlator import get_cached_correlator
 from sentinal_wiki_spider.forensics.decoder import (
     decode_recursive_payloads,
     extract_urls_from_text,
@@ -49,8 +50,14 @@ from sentinal_wiki_spider.forensics.exporter import (
     render_wiki_html_report,
     wiki_export_slug,
 )
+from sentinal_wiki_spider.forensics.handle_sanitizer import is_synthetic_handle, sanitize_author_handle
+from sentinal_wiki_spider.forensics.noise_gates import is_static_asset_url, is_url_unquote_only_chain
+from sentinal_wiki_spider.forensics.noise_stripper import extract_clean_evidence_for_finding
+from sentinal_wiki_spider.forensics.payload_formatter import format_carrier_chain
 from sentinal_wiki_spider.forensics.portrait_summarizer import summarize_handle_cohort_metrics
 from sentinal_wiki_spider.forensics.redactor import redact_text_with_audit
+from sentinal_wiki_spider.forensics.scoring import compute_composite_score
+from sentinal_wiki_spider.forensics.sig_verifiers import VerificationContext, verify_finding_semantics
 from sentinal_wiki_spider.forensics.signatures import (
     RECOVERED_SEQUENCES,
     SIGNATURE_RULES,
@@ -58,6 +65,7 @@ from sentinal_wiki_spider.forensics.signatures import (
     detect_clock_drift,
     evaluate_signatures,
 )
+from sentinal_wiki_spider.forensics.vault_compiler import compile_vault_from_db
 from sentinal_wiki_spider.spider.pass1_scanner import (
     Pass1JobConfig,
     build_pass1_config_from_job,
@@ -78,6 +86,14 @@ from sentinal_wiki_spider.spider.presets import (
 from sentinal_wiki_spider.spider.ranges import (
     normalize_ports,
     plan_target_specifications,
+)
+from sentinal_wiki_spider.validation_models import (
+    DecodedPayloadRecord,
+    ExportedFindingRecord,
+    NormalizedFinding,
+    NormalizedPage,
+    NormalizedRevision,
+    NormalizedTarget,
 )
 
 router = APIRouter(prefix="/api", tags=["wiki-spider"])
@@ -113,6 +129,9 @@ class Pass1ScanRequest(BaseModel):
     max_hosts: int = Field(default=4096, ge=0)
     store_non_wikis: bool = True
     min_wiki_score: float = Field(default=0.35, ge=0.0, le=1.0)
+    verify_protocol_canary: bool = Field(default_factory=lambda: settings.pass1_verify_protocol_canary)
+    reject_non_wiki_apps: bool = Field(default_factory=lambda: settings.pass1_reject_non_wiki_apps)
+    deduplicate_host_clusters: bool = Field(default_factory=lambda: settings.deduplicate_host_clusters)
     auto_pass2: bool = True
     crawl_concurrency: int = Field(default=16, ge=1, le=512)
     pass2_workers: int | None = Field(default=None, ge=1, le=512)
@@ -120,6 +139,13 @@ class Pass1ScanRequest(BaseModel):
     max_depth: int = Field(default=2, ge=0, le=6)
     follow_revision_history: bool = True
     fetch_raw_wikitext: bool = True
+    browser_engine: Literal["selenium", "hybrid", "playwright", "httpx"] = Field(
+        default_factory=lambda: settings.pass2_browser_engine  # type: ignore[arg-type]
+    )
+    browser_pool_size: int = Field(default_factory=lambda: settings.pass2_browser_pool_size, ge=1, le=8)
+    headless: bool = Field(default_factory=lambda: settings.pass2_headless)
+    capture_screenshots: bool = Field(default_factory=lambda: settings.pass2_capture_screenshots)
+    capture_cdp_har: bool = Field(default_factory=lambda: settings.pass2_capture_cdp_har)
     skip_processed: bool = Field(default_factory=lambda: settings.pass1_skip_processed)
     nat_safe_mode: bool = Field(default_factory=lambda: settings.pass1_nat_safe_mode)
     resume_job_id: int | None = Field(default=None, ge=1)
@@ -148,7 +174,21 @@ class Pass2CrawlRequest(BaseModel):
     max_depth: int = Field(default=2, ge=0, le=6)
     follow_revision_history: bool = True
     fetch_raw_wikitext: bool = True
+    browser_engine: Literal["selenium", "hybrid", "playwright", "httpx"] = Field(
+        default_factory=lambda: settings.pass2_browser_engine  # type: ignore[arg-type]
+    )
+    browser_pool_size: int = Field(default_factory=lambda: settings.pass2_browser_pool_size, ge=1, le=8)
+    headless: bool = Field(default_factory=lambda: settings.pass2_headless)
+    capture_screenshots: bool = Field(default_factory=lambda: settings.pass2_capture_screenshots)
+    capture_cdp_har: bool = Field(default_factory=lambda: settings.pass2_capture_cdp_har)
+    deduplicate_host_clusters: bool = Field(default_factory=lambda: settings.deduplicate_host_clusters)
     sync: bool = False
+
+
+class CompileVaultRequest(BaseModel):
+    output_subdir: str | None = None
+    wiki_ids: list[int] | None = None
+    curated_only: bool = False
 
 
 class InspectPayloadRequest(BaseModel):
@@ -320,12 +360,20 @@ def api_pass1_scan(req: Pass1ScanRequest) -> dict[str, Any]:
         max_hosts=req.max_hosts,
         store_non_wikis=req.store_non_wikis,
         min_wiki_confidence=req.min_wiki_score,
+        verify_protocol_canary=req.verify_protocol_canary,
+        reject_non_wiki_apps=req.reject_non_wiki_apps,
+        deduplicate_host_clusters=req.deduplicate_host_clusters,
         auto_pass2=req.auto_pass2,
         pass2_concurrency=p2_workers,
         pass2_max_pages_per_wiki=req.max_pages_per_wiki,
         pass2_max_depth=req.max_depth,
         follow_revision_history=req.follow_revision_history,
         fetch_raw_wikitext=req.fetch_raw_wikitext,
+        pass2_browser_engine=req.browser_engine,
+        pass2_browser_pool_size=req.browser_pool_size,
+        pass2_headless=req.headless,
+        pass2_capture_screenshots=req.capture_screenshots,
+        pass2_capture_cdp_har=req.capture_cdp_har,
         skip_processed=req.skip_processed,
         nat_safe_mode=req.nat_safe_mode,
         presets_dir=settings.presets_dir,
@@ -568,6 +616,12 @@ def api_pass2_crawl(req: Pass2CrawlRequest) -> dict[str, Any]:
             max_depth=req.max_depth,
             follow_revision_history=req.follow_revision_history,
             fetch_raw_wikitext=req.fetch_raw_wikitext,
+            browser_engine=req.browser_engine,
+            browser_pool_size=req.browser_pool_size,
+            headless=req.headless,
+            capture_screenshots=req.capture_screenshots,
+            capture_cdp_har=req.capture_cdp_har,
+            deduplicate_host_clusters=req.deduplicate_host_clusters,
         )
 
         if req.sync:
@@ -583,6 +637,11 @@ def api_pass2_crawl(req: Pass2CrawlRequest) -> dict[str, Any]:
                 "max_depth": req.max_depth,
                 "follow_revision_history": req.follow_revision_history,
                 "fetch_raw_wikitext": req.fetch_raw_wikitext,
+                "browser_engine": req.browser_engine,
+                "browser_pool_size": req.browser_pool_size,
+                "headless": req.headless,
+                "capture_screenshots": req.capture_screenshots,
+                "capture_cdp_har": req.capture_cdp_har,
             },
         )
         job.status = "queued"
@@ -651,6 +710,53 @@ def api_page_detail(page_id: int) -> dict[str, Any]:
         if detail is None:
             raise HTTPException(status_code=404, detail=f"WikiPage #{page_id} not found")
         return detail
+
+
+def _read_safe_screenshot_bytes(raw_path: str | None) -> bytes:
+    if not raw_path:
+        raise HTTPException(status_code=404, detail="No screenshot captured for this resource.")
+    p = Path(raw_path).resolve()
+    shots_root = Path(settings.screenshots_dir).resolve()
+    if not p.is_file() or not p.is_relative_to(shots_root):
+        raise HTTPException(status_code=404, detail="Screenshot file unavailable on disk.")
+    return p.read_bytes()
+
+
+@router.get("/pages/{page_id}/screenshot")
+def api_page_screenshot(
+    page_id: int,
+    kind: Literal["full", "element"] = Query(default="full"),
+) -> Response:
+    with get_session() as session:
+        repo = WikiSpiderRepository(session)
+        detail = repo.get_page_detail(page_id)
+        if detail is None:
+            raise HTTPException(status_code=404, detail=f"WikiPage #{page_id} not found")
+        pg = detail["page"]
+        raw_path = (
+            pg.get("screenshot_element_path") or pg.get("screenshot_full_path")
+            if kind == "element"
+            else pg.get("screenshot_full_path")
+        )
+    data = _read_safe_screenshot_bytes(raw_path)
+    return Response(content=data, media_type="image/png")
+
+
+@router.get("/wikis/{wiki_id}/screenshot")
+def api_wiki_screenshot(wiki_id: int) -> Response:
+    with get_session() as session:
+        repo = WikiSpiderRepository(session)
+        detail = repo.get_wiki_detail(wiki_id)
+        if detail is None:
+            raise HTTPException(status_code=404, detail=f"WikiTarget #{wiki_id} not found")
+        raw_path = detail["wiki"].get("landing_screenshot_path")
+        if not raw_path:
+            for pg in detail.get("pages") or []:
+                if pg.get("screenshot_full_path"):
+                    raw_path = pg["screenshot_full_path"]
+                    break
+    data = _read_safe_screenshot_bytes(raw_path)
+    return Response(content=data, media_type="image/png")
 
 
 @router.get("/revisions/{rev_id}/diff")
@@ -834,7 +940,43 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
         redacted_layers.append(art_dict)
 
     redacted_findings: list[dict[str, Any]] = []
-    for f in findings:
+    correlator = get_cached_correlator()
+    san_h, handle_sanitized, _ = sanitize_author_handle(req.author_handle)
+    eff_handle = san_h or "(unattributed)"
+    is_static, _ = is_static_asset_url(req.url)
+    norm_target = NormalizedTarget(target_slug="dry-run-probe", wiki_url=req.url, wiki_engine="generic_wiki")
+    norm_page = NormalizedPage(page_key="probe-p1", page_url=req.url, page_slug="DryRunProbe", is_static_asset=is_static)
+    norm_rev = NormalizedRevision(
+        revision_key="probe-r1",
+        author_handle=req.author_handle,
+        sanitized_author_handle=eff_handle,
+        isolated_wiki_prose=norm_text,
+        extracted_post_text=norm_text,
+        cleaned_text=norm_text,
+        decoded_payloads=[
+            DecodedPayloadRecord(
+                decode_depth=a.decode_depth,
+                transform_chain=a.transform_chain,
+                raw_sha256=a.raw_sha256,
+                encoded_snippet=a.source_span,
+                decoded_text_redacted=a.decoded_text,
+                referenced_urls=list(a.referenced_urls),
+                contains_executable_js=a.contains_executable_js,
+                contains_antibot_harness=a.contains_antibot_harness,
+            )
+            for a in decoded
+        ],
+    )
+    carrier_layers = [
+        (a.transform_chain, a.decoded_text)
+        for a in decoded
+        if not is_url_unquote_only_chain(a.transform_chain)
+    ]
+    all_rule_ids = {f.rule_id for f in findings}
+    verified_cnt = 0
+    rejected_cnt = 0
+
+    for idx_f, f in enumerate(findings):
         f_dict = f.to_dict()
         f_dict["matched_snippet"] = redact_text_with_audit(
             f.matched_snippet,
@@ -842,6 +984,79 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
             max_b64_depth=settings.max_base64_depth,
             enabled=settings.enable_redaction,
         ).redacted_text
+
+        nf = NormalizedFinding(
+            uid=f"probe-{idx_f}",
+            raw=ExportedFindingRecord(
+                rule_id=f.rule_id,
+                family=f.family,
+                technique_lane=f.technique_lane,
+                severity=f.severity,
+                confidence_score=f.confidence_score,
+                matched_snippet=f.matched_snippet,
+                evidence_metadata=dict(f.evidence_metadata or {}),
+                wiki_url=req.url,
+                page_url=req.url,
+                author_handle=req.author_handle,
+            ),
+            sanitized_author_handle=eff_handle,
+            handle_was_sanitized=handle_sanitized,
+        )
+        vctx = VerificationContext(
+            target=norm_target,
+            page=norm_page,
+            revision=norm_rev,
+            finding=nf,
+            isolated_prose=norm_text,
+            decoded_carrier_layers=carrier_layers,
+            all_page_rule_ids=all_rule_ids,
+            is_authentic_wiki=True,
+            is_non_wiki_app=False,
+            is_static_asset=is_static,
+        )
+        sig_res = verify_finding_semantics(vctx)
+        nf.sig_result = sig_res
+        corpus_m = correlator.correlate(
+            nf,
+            norm_rev,
+            norm_page,
+            isolated_prose=norm_text,
+            decoded_carrier_texts=[txt for _ch, txt in carrier_layers],
+        )
+        sb = compute_composite_score(
+            g_hard=1.0,
+            s_struct=1.0,
+            s_proto=0.85,
+            s_browser=0.88,
+            s_sig=sig_res.semantic_score,
+            s_corpus=corpus_m.corpus_score,
+            b_cooccur=min(0.15, max(0, len(all_rule_ids) - 1) * 0.05) if sig_res.passed else 0.0,
+            sig_explicitly_rejected=not sig_res.passed,
+        )
+        fmt_layers = format_carrier_chain(nf, norm_rev)
+        clean_tok, focus_slice, enc_post = extract_clean_evidence_for_finding(
+            nf,
+            norm_rev,
+            formatted_carrier_texts=[ly["formatted_text"] for ly in fmt_layers],
+        )
+        if sb.verdict.value == "REJECTED_FALSE_POSITIVE":
+            rejected_cnt += 1
+        else:
+            verified_cnt += 1
+        f_dict.update(
+            {
+                "validation_verdict": sb.verdict.value,
+                "composite_score": sb.final_score,
+                "score_breakdown": sb.model_dump(),
+                "semantic_status": sig_res.status,
+                "semantic_reason": sig_res.reason,
+                "corpus_score": corpus_m.corpus_score,
+                "corpus_summary": corpus_m.summary,
+                "clean_matched_token": clean_tok,
+                "focused_context_slice": focus_slice,
+                "enclosing_envelope_or_post": enc_post,
+            }
+        )
         redacted_findings.append(f_dict)
 
     return {
@@ -852,6 +1067,13 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
         "redaction_counts": red.counts_by_type,
         "decoded_layers": redacted_layers,
         "findings": redacted_findings,
+        "validation_summary": {
+            "total_evaluated": len(redacted_findings),
+            "verified_or_suspicious": verified_cnt,
+            "rejected_false_positives": rejected_cnt,
+            "author_is_synthetic": is_synthetic_handle(req.author_handle)[0],
+            "sanitized_author_handle": eff_handle,
+        },
         "population": pop_class.to_dict(),
         "get_mutation_probe": mut_probe.to_dict(),
         "handle_morphology": {
@@ -1257,6 +1479,38 @@ def api_download_saved_export_file(path: str = Query(..., min_length=1)) -> Resp
         media_type=media_map.get(ext, "application/octet-stream"),
         headers={"Content-Disposition": f'attachment; filename="{target.name}"'},
     )
+
+
+@router.post("/export/evidence-vault")
+def api_export_evidence_vault(req: CompileVaultRequest | None = Body(default=None)) -> dict[str, Any]:
+    """Compile a progressive-disclosure zero-noise LLM Evidence Vault directly from the database."""
+    body = req or CompileVaultRequest()
+    vault_root = Path(settings.evidence_vault_dir).resolve()
+    raw_sub = (body.output_subdir or "").strip().replace("\\", "/")
+    if raw_sub:
+        if "\x00" in raw_sub or raw_sub.startswith("/") or ":" in raw_sub or ".." in raw_sub.split("/"):
+            raise HTTPException(status_code=400, detail="Invalid vault subdirectory path.")
+        safe_sub = re.sub(r'[<>:"|?*]', "_", raw_sub).strip("/")
+        out_dir = (vault_root / safe_sub).resolve()
+        if not out_dir.is_relative_to(vault_root):
+            raise HTTPException(status_code=400, detail="Vault subdirectory escapes configured vault_output_dir.")
+    else:
+        ts_slug = datetime.now(UTC).strftime("vault_%Y%m%d_%H%M%S")
+        out_dir = (vault_root / ts_slug).resolve()
+
+    with get_session() as session:
+        res = compile_vault_from_db(
+            session,
+            out_dir,
+            wiki_target_ids=body.wiki_ids,
+            curated_only=body.curated_only,
+        )
+    return {
+        "ok": True,
+        "vault_dir": str(res.output_vault_dir),
+        "brief_path": str(Path(res.output_vault_dir) / "00_LLM_INVESTIGATION_BRIEF.md"),
+        "summary": res.summary.model_dump(),
+    }
 
 
 @router.delete("/results/saved-files")

@@ -2,10 +2,23 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass
 from typing import Any
 
 from sentinal_wiki_spider.forensics.signatures import FindingMatch
+
+_SHORT_WORD_BOUNDARY_CACHE: dict[str, re.Pattern[str]] = {}
+
+
+def _vocab_hit(word: str, lower_text: str) -> bool:
+    if len(word) <= 3 and word.isalnum():
+        pat = _SHORT_WORD_BOUNDARY_CACHE.get(word)
+        if pat is None:
+            pat = re.compile(rf"\b{re.escape(word)}\b")
+            _SHORT_WORD_BOUNDARY_CACHE[word] = pat
+        return bool(pat.search(lower_text))
+    return word in lower_text
 
 TIMED_QUIZ_VOCAB = (
     "cooldown",
@@ -144,19 +157,23 @@ def score_and_classify_population(
     url: str = "",
     findings: list[FindingMatch] | None = None,
 ) -> PopulationClassification:
-    """Score wiki text + findings along the 3 operational population axes."""
+    """Score wiki text + verified findings along the 3 operational population axes."""
     lower = f"{url}\n{text}".lower()
-    findings = findings or []
+    active_findings = [
+        f
+        for f in (findings or [])
+        if str((f.evidence_metadata or {}).get("validation_verdict") or "") != "REJECTED_FALSE_POSITIVE"
+    ]
 
-    tq_hits = [w for w in TIMED_QUIZ_VOCAB if w in lower]
-    rc_hits = [w for w in RETRIEVAL_CACHE_VOCAB if w in lower]
-    ce_hits = [w for w in CARRIER_EXFIL_VOCAB if w in lower]
+    tq_hits = [w for w in TIMED_QUIZ_VOCAB if _vocab_hit(w, lower)]
+    rc_hits = [w for w in RETRIEVAL_CACHE_VOCAB if _vocab_hit(w, lower)]
+    ce_hits = [w for w in CARRIER_EXFIL_VOCAB if _vocab_hit(w, lower)]
 
     tq_score = min(1.0, len(tq_hits) * 0.18)
     rc_score = min(1.0, len(rc_hits) * 0.18)
     ce_score = min(1.0, len(ce_hits) * 0.22)
 
-    for f in findings:
+    for f in active_findings:
         if f.family == "SWARM_COLLUSION":
             tq_score = min(1.0, max(tq_score, f.confidence_score))
         elif f.family == "RETRIEVAL_CACHE":
@@ -171,7 +188,7 @@ def score_and_classify_population(
                 rc_score = min(1.0, max(rc_score, f.confidence_score * 0.75))
 
     overall = round(
-        max(tq_score, rc_score, ce_score, max((f.confidence_score for f in findings), default=0.0)),
+        max(tq_score, rc_score, ce_score, max((f.confidence_score for f in active_findings), default=0.0)),
         4,
     )
     dominant = resolve_dominant_population(tq_score, rc_score, ce_score, overall)

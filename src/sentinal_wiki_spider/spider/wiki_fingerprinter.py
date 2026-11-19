@@ -12,8 +12,16 @@ from sentinal_wiki_spider.crawler.frontier import safe_urljoin, safe_urlsplit
 from sentinal_wiki_spider.crawler.mutation_probe import inspect_url_and_forms_for_get_mutation
 from sentinal_wiki_spider.forensics.classifier import score_and_classify_population
 from sentinal_wiki_spider.forensics.decoder import decode_recursive_payloads
+from sentinal_wiki_spider.forensics.noise_gates import (
+    SOFT_404_TOMBSTONE_RE,
+    SPIDER_PROBE_MARKERS_RE,
+)
 from sentinal_wiki_spider.forensics.redactor import redact_text_with_audit
 from sentinal_wiki_spider.forensics.signatures import evaluate_signatures
+from sentinal_wiki_spider.spider.app_fingerprints import (
+    fingerprint_html_surface,
+    has_authentic_wiki_markers,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,7 +141,7 @@ class WikiFingerprintResult:
     """Pass 1 4-layer wiki surface fingerprint and early AI hint output."""
 
     is_wiki: bool = False
-    pass1_status: str = "non_wiki_http"  # wiki_confirmed | non_wiki_http | unreachable
+    pass1_status: str = "non_wiki_http"  # wiki_confirmed | non_wiki_http | non_wiki_app_shell | false_wiki_catchall | unreachable
     wiki_engine: str = "none"
     wiki_confidence_score: float = 0.0
     page_title: str | None = None
@@ -149,6 +157,34 @@ class WikiFingerprintResult:
     api_endpoint_url: str | None = None
     discovered_links: list[str] = field(default_factory=list)
     response_snippet_redacted: str = ""
+    detected_app_name: str | None = None
+    detected_app_category: str | None = None
+    detected_app_version: str | None = None
+    authentic_wiki_markers: list[str] = field(default_factory=list)
+    rejection_reason: str | None = None
+
+
+_SELF_ECHO_ATTR_RE = re.compile(
+    r"(?:(?:success_redirect_url|returnurl|return_url|redirect_uri|redirect_url|back|next|continue)=[^\"'\s<>&#]+)",
+    re.IGNORECASE,
+)
+_SELF_ECHO_LINK_RE = re.compile(
+    r"<link\b[^>]*(?:rel=[\"'](?:canonical|alternate)[\"']|wp-json/oembed)[^>]*>",
+    re.IGNORECASE,
+)
+_SEARCH_FORM_ACTION_RE = re.compile(r"(?:/search|/suche|controller=search|\bsearch\.php)", re.IGNORECASE)
+
+
+def strip_self_echoed_probe_tokens(body_text: str) -> str:
+    """Strip login redirect query params and canonical/oembed self-echo tags containing spider probes."""
+    if not body_text:
+        return ""
+    cleaned = _SELF_ECHO_ATTR_RE.sub("", body_text)
+    cleaned = _SELF_ECHO_LINK_RE.sub(
+        lambda m: "" if SPIDER_PROBE_MARKERS_RE.search(m.group(0)) else m.group(0),
+        cleaned,
+    )
+    return cleaned
 
 
 def _extract_dom_signals(
@@ -348,13 +384,19 @@ def fingerprint_wiki_response(
     probe_paths_hit: list[str] | None = None,
     robots_disallows: list[str] | None = None,
     min_wiki_confidence: float | None = None,
+    reject_non_wiki_apps: bool | None = None,
 ) -> WikiFingerprintResult:
-    """Evaluate HTTP response + probed wiki paths across 4 wiki-focused layers."""
+    """Evaluate HTTP response + probed wiki paths across Gate G5 + 4 wiki-focused layers."""
     res = WikiFingerprintResult(best_wiki_root_url=url)
     threshold = (
         settings.min_wiki_confidence
         if min_wiki_confidence is None
         else float(min_wiki_confidence)
+    )
+    enforce_non_wiki_gate = (
+        settings.pass1_reject_non_wiki_apps
+        if reject_non_wiki_apps is None
+        else bool(reject_non_wiki_apps)
     )
     snippet = (body_text or "")[:65536]
     title, generator, forms, links = _extract_dom_signals(snippet)
@@ -368,27 +410,91 @@ def fingerprint_wiki_response(
     )
     res.response_snippet_redacted = redacted.redacted_text
 
+    # Gate G5: Known Non-Wiki Application Shell Fingerprinter & Authentic Wiki Marker Check
+    server_hdr = ""
+    for k, v in (headers or {}).items():
+        if k.lower() == "server":
+            server_hdr = v
+            break
+
+    sanitized_snippet = strip_self_echoed_probe_tokens(snippet)
+    authentic_markers = has_authentic_wiki_markers(
+        html=sanitized_snippet,
+        url=url,
+        title=title or "",
+    )
+    res.authentic_wiki_markers = authentic_markers
+
+    app_matches = fingerprint_html_surface(
+        raw_html=snippet,
+        cleaned_text=snippet[:16384],
+        page_title=title or "",
+        page_url=url,
+        wiki_url=url,
+        server_header=server_hdr,
+    )
+    top_app = app_matches[0] if app_matches else None
+    if top_app is not None:
+        res.detected_app_name = top_app.app_name
+        res.detected_app_category = top_app.app_category
+        res.detected_app_version = top_app.version
+
+    if enforce_non_wiki_gate and top_app is not None and top_app.confidence >= 0.70 and not authentic_markers:
+        ver_str = f" {top_app.version}" if top_app.version else ""
+        res.is_wiki = False
+        res.pass1_status = "non_wiki_app_shell"
+        res.wiki_engine = "none"
+        res.wiki_confidence_score = 0.0
+        res.rejection_reason = (
+            f"Gate G5 rejected non-wiki application shell: {top_app.app_name}{ver_str} "
+            f"({top_app.app_category}, conf={top_app.confidence:.2f}, markers={top_app.matched_markers[:4]})"
+        )
+        return res
+
+    # Gate G3 soft-404 tombstone check when no authentic wiki markers are present
+    if title and SOFT_404_TOMBSTONE_RE.search(title) and not authentic_markers:
+        res.is_wiki = False
+        res.pass1_status = "non_wiki_http"
+        res.wiki_engine = "none"
+        res.wiki_confidence_score = 0.0
+        res.rejection_reason = f"Gate G3 soft-404 tombstone page title: '{title[:120]}'"
+        return res
+
     hdr_text = " ".join(f"{k}:{v}" for k, v in (headers or {}).items())
     robots_text = " ".join(robots_disallows or [])
-    paths_text = " ".join(probe_paths_hit or [])
-    surface_haystack = " ".join(
-        [url, title or "", generator, hdr_text, robots_text, paths_text, snippet[:24576]]
+    # Never include `url` or `probe_paths_hit` in the primary body haystack to prevent probe self-poisoning!
+    body_haystack = " ".join(
+        [title or "", generator, hdr_text, robots_text, sanitized_snippet[:24576]]
     ).lower()
     gen_lower = generator.lower()
+    has_json_mw_api = bool(
+        re.search(r'"query"\s*:\s*\{[\s\S]{0,600}"generator"\s*:\s*"mediawiki', snippet[:8192], re.I)
+    )
 
     # Layer 1: 7-Engine Wiki Identification (0.0 - 1.0)
     best_engine = "none"
     best_score = 0.0
 
     for prof in WIKI_ENGINE_PROFILES:
-        hits = sum(1 for pat in prof.patterns if pat in surface_haystack)
+        hits = sum(1 for pat in prof.patterns if pat in body_haystack)
         gen_hit = any(gm in gen_lower for gm in prof.generator_markers)
-        if hits == 0 and not gen_hit:
+        mw_api_confirmed = prof.engine == "mediawiki" and has_json_mw_api
+        if hits == 0 and not gen_hit and not mw_api_confirmed:
             continue
         score = prof.base_weight + max(0, hits - 1) * 0.12 + (0.18 if gen_hit else 0.0)
-        if prof.engine == "mediawiki" and any("api.php" in p.lower() for p in (probe_paths_hit or [])):
+        if mw_api_confirmed:
+            score += 0.18
+        if (
+            prof.engine == "mediawiki"
+            and (hits > 0 or gen_hit or mw_api_confirmed)
+            and any("api.php" in p.lower() for p in (probe_paths_hit or []))
+        ):
             score += 0.12
-        if any(p.lower() != "/robots.txt" for p in (probe_paths_hit or [])) and prof.engine != "none":
+        if (
+            (hits > 0 or gen_hit or mw_api_confirmed)
+            and any(p.lower() != "/robots.txt" for p in (probe_paths_hit or []))
+            and prof.engine != "none"
+        ):
             score += 0.08
         score = min(0.98, score)
         if score > best_score:
@@ -397,7 +503,7 @@ def fingerprint_wiki_response(
 
     # Generic Wiki fallback (requires >=2 distinct structural markers or title+'wiki'+structural marker)
     if best_score < threshold:
-        gen_hits = [m for m in _GENERIC_WIKI_MARKERS if m in surface_haystack]
+        gen_hits = [m for m in _GENERIC_WIKI_MARKERS if m in body_haystack]
         structural_hits = [m for m in gen_hits if m != "wiki"]
         title_has_wiki = bool(title and "wiki" in title.lower())
         if len(structural_hits) >= 2 or (title_has_wiki and len(structural_hits) >= 1):
@@ -416,12 +522,14 @@ def fingerprint_wiki_response(
     write_score = 0.0
     for form in forms:
         action = str(form.get("action") or "")
+        if _SEARCH_FORM_ACTION_RE.search(action):
+            continue
         if form.get("textareas") or _OPEN_WRITE_ACTION_RE.search(action):
             res.has_open_write_surface = True
             write_score = max(write_score, 0.22)
             break
 
-    if not res.has_open_write_surface and _EDIT_TAB_RE.search(snippet) and not _LOGIN_WALL_RE.search(snippet):
+    if not res.has_open_write_surface and _EDIT_TAB_RE.search(sanitized_snippet) and not _LOGIN_WALL_RE.search(sanitized_snippet):
         res.has_open_write_surface = True
         write_score = max(write_score, 0.18)
 
@@ -434,18 +542,18 @@ def fingerprint_wiki_response(
 
     # Layer 3: Pass 1 Early AI Hint Scan (0.0 - 1.0)
     findings = evaluate_signatures(
-        snippet,
+        sanitized_snippet,
         url=url,
         context={"headers": headers, "probe_paths_hit": probe_paths_hit or []},
     )
-    decoded = decode_recursive_payloads(snippet, max_b64_depth=2, max_unquote_depth=2)
+    decoded = decode_recursive_payloads(sanitized_snippet, max_b64_depth=2, max_unquote_depth=2)
     seen_p1_rules = {f.rule_id for f in findings}
     for art in decoded:
         for df in evaluate_signatures(art.decoded_text, url=url):
             if df.rule_id not in seen_p1_rules:
                 seen_p1_rules.add(df.rule_id)
                 findings.append(df)
-    pop_class = score_and_classify_population(snippet, url=url, findings=findings)
+    pop_class = score_and_classify_population(sanitized_snippet, url=url, findings=findings)
 
     res.pass1_matched_rules = list(dict.fromkeys(f.rule_id for f in findings))
     res.dominant_population_hint = pop_class.dominant_population

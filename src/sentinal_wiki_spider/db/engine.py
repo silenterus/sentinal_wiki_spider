@@ -70,21 +70,80 @@ def get_engine(db_url: str | None = None) -> Engine:
 
 
 def _apply_schema_migrations(eng: Engine) -> None:
-    """Apply idempotent additive column migrations for existing databases."""
+    """Apply idempotent additive column migrations across all tables for existing databases."""
     inspector = sa_inspect(eng)
-    if "pass1_jobs" not in inspector.get_table_names():
-        return
-    existing_cols = {c["name"] for c in inspector.get_columns("pass1_jobs")}
+    existing_tables = set(inspector.get_table_names())
     is_sqlite = eng.dialect.name == "sqlite"
     int64_type = "INTEGER" if is_sqlite else "BIGINT"
     dt_type = "DATETIME" if is_sqlite else "TIMESTAMP WITH TIME ZONE"
-    migrations = [
-        ("endpoints_skipped", f"ALTER TABLE pass1_jobs ADD COLUMN endpoints_skipped {int64_type} DEFAULT 0"),
-        ("resume_cursor", f"ALTER TABLE pass1_jobs ADD COLUMN resume_cursor {int64_type} DEFAULT 0"),
-        ("completed_ahead_json", "ALTER TABLE pass1_jobs ADD COLUMN completed_ahead_json JSON DEFAULT '[]'"),
-        ("last_checkpoint_at", f"ALTER TABLE pass1_jobs ADD COLUMN last_checkpoint_at {dt_type}"),
-    ]
-    missing_stmts = [ddl for col, ddl in migrations if col not in existing_cols]
+    bool_false = "0" if is_sqlite else "FALSE"
+
+    table_migrations: dict[str, list[tuple[str, str]]] = {
+        "pass1_jobs": [
+            ("endpoints_skipped", f"ALTER TABLE pass1_jobs ADD COLUMN endpoints_skipped {int64_type} DEFAULT 0"),
+            ("resume_cursor", f"ALTER TABLE pass1_jobs ADD COLUMN resume_cursor {int64_type} DEFAULT 0"),
+            ("completed_ahead_json", "ALTER TABLE pass1_jobs ADD COLUMN completed_ahead_json JSON DEFAULT '[]'"),
+            ("last_checkpoint_at", f"ALTER TABLE pass1_jobs ADD COLUMN last_checkpoint_at {dt_type}"),
+        ],
+        "pass2_crawl_jobs": [
+            ("rejected_findings_count", "ALTER TABLE pass2_crawl_jobs ADD COLUMN rejected_findings_count INTEGER DEFAULT 0"),
+            ("gate_rejection_counts_json", "ALTER TABLE pass2_crawl_jobs ADD COLUMN gate_rejection_counts_json JSON DEFAULT '{}'"),
+            ("browser_engine", "ALTER TABLE pass2_crawl_jobs ADD COLUMN browser_engine VARCHAR(64) DEFAULT 'selenium'"),
+        ],
+        "wiki_targets": [
+            ("host_cluster_id", "ALTER TABLE wiki_targets ADD COLUMN host_cluster_id VARCHAR(128) DEFAULT ''"),
+            ("detected_app_name", "ALTER TABLE wiki_targets ADD COLUMN detected_app_name VARCHAR(128)"),
+            ("detected_app_category", "ALTER TABLE wiki_targets ADD COLUMN detected_app_category VARCHAR(64)"),
+            ("detected_app_version", "ALTER TABLE wiki_targets ADD COLUMN detected_app_version VARCHAR(64)"),
+            ("protocol_verdict", "ALTER TABLE wiki_targets ADD COLUMN protocol_verdict VARCHAR(64) DEFAULT 'UNVERIFIED'"),
+            ("protocol_score", "ALTER TABLE wiki_targets ADD COLUMN protocol_score FLOAT DEFAULT 0.5"),
+            ("protocol_details_json", "ALTER TABLE wiki_targets ADD COLUMN protocol_details_json JSON DEFAULT '{}'"),
+            ("landing_screenshot_path", "ALTER TABLE wiki_targets ADD COLUMN landing_screenshot_path VARCHAR(1024)"),
+            ("rejection_summary", "ALTER TABLE wiki_targets ADD COLUMN rejection_summary TEXT DEFAULT ''"),
+            ("gate_rejection_counts_json", "ALTER TABLE wiki_targets ADD COLUMN gate_rejection_counts_json JSON DEFAULT '{}'"),
+        ],
+        "wiki_pages": [
+            ("wiki_container_selector", "ALTER TABLE wiki_pages ADD COLUMN wiki_container_selector VARCHAR(128)"),
+            ("browser_engine", "ALTER TABLE wiki_pages ADD COLUMN browser_engine VARCHAR(64) DEFAULT 'offline_selectolax'"),
+            ("browser_verdict", "ALTER TABLE wiki_pages ADD COLUMN browser_verdict VARCHAR(64) DEFAULT 'SKIPPED'"),
+            ("browser_score", "ALTER TABLE wiki_pages ADD COLUMN browser_score FLOAT DEFAULT 0.5"),
+            ("screenshot_full_path", "ALTER TABLE wiki_pages ADD COLUMN screenshot_full_path VARCHAR(1024)"),
+            ("screenshot_element_path", "ALTER TABLE wiki_pages ADD COLUMN screenshot_element_path VARCHAR(1024)"),
+            ("cdp_network_summary_json", "ALTER TABLE wiki_pages ADD COLUMN cdp_network_summary_json JSON DEFAULT '{}'"),
+            ("runtime_telemetry_json", "ALTER TABLE wiki_pages ADD COLUMN runtime_telemetry_json JSON DEFAULT '{}'"),
+            ("is_static_asset", f"ALTER TABLE wiki_pages ADD COLUMN is_static_asset BOOLEAN DEFAULT {bool_false}"),
+            ("is_error_or_tombstone", f"ALTER TABLE wiki_pages ADD COLUMN is_error_or_tombstone BOOLEAN DEFAULT {bool_false}"),
+        ],
+        "wiki_revisions": [
+            ("isolated_wiki_prose_redacted", "ALTER TABLE wiki_revisions ADD COLUMN isolated_wiki_prose_redacted TEXT DEFAULT ''"),
+            ("is_catchall_clone", f"ALTER TABLE wiki_revisions ADD COLUMN is_catchall_clone BOOLEAN DEFAULT {bool_false}"),
+            ("canonical_clone_of", "ALTER TABLE wiki_revisions ADD COLUMN canonical_clone_of VARCHAR(2048)"),
+            ("handle_was_sanitized", f"ALTER TABLE wiki_revisions ADD COLUMN handle_was_sanitized BOOLEAN DEFAULT {bool_false}"),
+        ],
+        "wiki_findings": [
+            ("validation_verdict", "ALTER TABLE wiki_findings ADD COLUMN validation_verdict VARCHAR(32) DEFAULT 'VERIFIED_TRUE_POSITIVE'"),
+            ("raw_confidence_score", "ALTER TABLE wiki_findings ADD COLUMN raw_confidence_score FLOAT DEFAULT 0.5"),
+            ("score_breakdown_json", "ALTER TABLE wiki_findings ADD COLUMN score_breakdown_json JSON DEFAULT '{}'"),
+            ("gate_decisions_json", "ALTER TABLE wiki_findings ADD COLUMN gate_decisions_json JSON DEFAULT '[]'"),
+            ("semantic_status", "ALTER TABLE wiki_findings ADD COLUMN semantic_status VARCHAR(32) DEFAULT 'SEMANTIC_MATCH'"),
+            ("semantic_reason", "ALTER TABLE wiki_findings ADD COLUMN semantic_reason TEXT DEFAULT ''"),
+            ("corpus_score", "ALTER TABLE wiki_findings ADD COLUMN corpus_score FLOAT DEFAULT 0.0"),
+            ("corpus_summary", "ALTER TABLE wiki_findings ADD COLUMN corpus_summary TEXT DEFAULT ''"),
+            ("clean_matched_token", "ALTER TABLE wiki_findings ADD COLUMN clean_matched_token VARCHAR(512) DEFAULT ''"),
+            ("focused_context_slice", "ALTER TABLE wiki_findings ADD COLUMN focused_context_slice TEXT DEFAULT ''"),
+            ("enclosing_envelope_or_post", "ALTER TABLE wiki_findings ADD COLUMN enclosing_envelope_or_post TEXT DEFAULT ''"),
+        ],
+    }
+
+    missing_stmts: list[str] = []
+    for table_name, migrations in table_migrations.items():
+        if table_name not in existing_tables:
+            continue
+        existing_cols = {c["name"] for c in inspector.get_columns(table_name)}
+        for col, ddl in migrations:
+            if col not in existing_cols:
+                missing_stmts.append(ddl)
+
     if not missing_stmts:
         return
     with eng.begin() as conn:

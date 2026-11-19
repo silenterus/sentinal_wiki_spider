@@ -23,6 +23,10 @@ HIGH_PRIORITY_WIKI_PATTERNS = re.compile(
 )
 
 STATIC_ASSET_EXTS = (
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".map",
     ".png",
     ".jpg",
     ".jpeg",
@@ -34,11 +38,16 @@ STATIC_ASSET_EXTS = (
     ".woff",
     ".woff2",
     ".ttf",
+    ".eot",
     ".mp4",
     ".mp3",
     ".zip",
     ".gz",
+    ".tar",
     ".pdf",
+    ".xml",
+    ".rss",
+    ".atom",
 )
 
 
@@ -213,6 +222,11 @@ class PriorityFrontierQueue:
             return added
 
     def is_in_scope(self, url: str) -> bool:
+        from sentinal_wiki_spider.forensics.noise_gates import (
+            is_login_or_oauth_redirect_url,
+            is_static_asset_url,
+        )
+
         split = safe_urlsplit(url)
         if split.scheme not in ("http", "https"):
             return False
@@ -222,6 +236,14 @@ class PriorityFrontierQueue:
         netloc = _effective_netloc(split)
         lower_path = split.path.lower()
         if lower_path.endswith(STATIC_ASSET_EXTS):
+            return False
+        # Gate G2: Static code/bundle asset exclusion (paths, filenames, extensions)
+        is_static, _ = is_static_asset_url(url)
+        if is_static:
+            return False
+        # Gate G4: Login / SSO / OAuth redirect exclusion
+        is_auth_redir, _ = is_login_or_oauth_redirect_url(url)
+        if is_auth_redir:
             return False
 
         # Skip destructive or authentication action URLs if present in links
@@ -256,6 +278,11 @@ class PriorityFrontierQueue:
         priority_boost: int = 0,
         wiki_target_id: int | None = None,
     ) -> bool:
+        from sentinal_wiki_spider.forensics.noise_gates import (
+            is_login_or_oauth_redirect_url,
+            is_static_asset_url,
+        )
+
         if depth > self.max_depth:
             return False
         canon = canonicalize_url(url, base_url=parent_url)
@@ -264,11 +291,16 @@ class PriorityFrontierQueue:
         with self._lock:
             if canon in self._seen:
                 return False
-            if depth > 0 and not self.is_in_scope(canon):
-                return False
             lower_path = safe_urlsplit(canon).path.lower()
             if lower_path.endswith(STATIC_ASSET_EXTS):
                 return False
+            is_static, _ = is_static_asset_url(canon)
+            if is_static:
+                return False
+            if depth > 0:
+                is_auth_redir, _ = is_login_or_oauth_redirect_url(canon)
+                if is_auth_redir or not self.is_in_scope(canon):
+                    return False
 
             self._seen.add(canon)
             self._seq += 1

@@ -1,17 +1,18 @@
-"""Async Pass 2 Wiki Crawl Coordinator, Revision Diff Pipeline & AI Verdict Rollup (No Selenium)."""
+"""Async Pass 2 Wiki Crawl Coordinator with Selenium 4 + CDP Browser Pool & 5-Stage Inline Verification."""
 
 from __future__ import annotations
 
 import asyncio
 import ipaddress
-import json
 import os
 import re
 import threading
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, quote, urlencode, urlunsplit
 
@@ -22,6 +23,7 @@ from sqlalchemy.orm import Session
 from sentinal_wiki_spider.config import settings
 from sentinal_wiki_spider.crawler.adapters import select_wiki_adapter
 from sentinal_wiki_spider.crawler.adapters.base import infer_wiki_page_kind
+from sentinal_wiki_spider.crawler.cdp_instrumentation import extract_forms_from_html
 from sentinal_wiki_spider.crawler.extractor import AsyncWikiPageExtractor, WikiPageSnapshot
 from sentinal_wiki_spider.crawler.frontier import (
     FrontierItem,
@@ -34,17 +36,57 @@ from sentinal_wiki_spider.crawler.frontier import (
     safe_urlsplit,
 )
 from sentinal_wiki_spider.crawler.mutation_probe import inspect_url_and_forms_for_get_mutation
-from sentinal_wiki_spider.db.models import AgentHandleProfile, Pass2CrawlJob, WikiPage, WikiRevision, WikiTarget
+from sentinal_wiki_spider.crawler.selenium_browser import (
+    BrowserBackend,
+    create_browser_pool,
+    verify_page_offline_dom,
+)
+from sentinal_wiki_spider.db.models import (
+    AgentHandleProfile,
+    Pass2CrawlJob,
+    WikiFinding,
+    WikiPage,
+    WikiRevision,
+    WikiTarget,
+)
 from sentinal_wiki_spider.db.repositories import WikiSpiderRepository, serialize_wiki_target
 from sentinal_wiki_spider.forensics.classifier import resolve_dominant_population, score_and_classify_population
-from sentinal_wiki_spider.forensics.decoder import decode_recursive_payloads, normalize_encoding
+from sentinal_wiki_spider.forensics.corpus_correlator import get_cached_correlator
+from sentinal_wiki_spider.forensics.decoder import (
+    DecodedArtifact,
+    decode_recursive_payloads,
+    normalize_encoding,
+)
 from sentinal_wiki_spider.forensics.diff_engine import extract_post_from_revision
+from sentinal_wiki_spider.forensics.handle_sanitizer import is_synthetic_handle, sanitize_author_handle
+from sentinal_wiki_spider.forensics.noise_gates import (
+    check_g3_http_status_and_tombstone,
+    is_static_asset_url,
+    is_url_unquote_only_chain,
+)
+from sentinal_wiki_spider.forensics.noise_stripper import extract_clean_evidence_for_finding
+from sentinal_wiki_spider.forensics.payload_formatter import format_carrier_chain
 from sentinal_wiki_spider.forensics.portrait_summarizer import generate_validated_portrait
 from sentinal_wiki_spider.forensics.redactor import redact_text_with_audit
+from sentinal_wiki_spider.forensics.scoring import TIER_D_SANDBOX_RULES, compute_composite_score
+from sentinal_wiki_spider.forensics.sig_verifiers import VerificationContext, verify_finding_semantics
 from sentinal_wiki_spider.forensics.signatures import (
+    FindingMatch,
     analyze_handle_morphology,
     detect_clock_drift,
     evaluate_signatures,
+)
+from sentinal_wiki_spider.validation_models import (
+    BrowserDOMVerdict,
+    BrowserVerificationResult,
+    DecodedPayloadRecord,
+    ExportedFindingRecord,
+    GateDecision,
+    NormalizedFinding,
+    NormalizedPage,
+    NormalizedRevision,
+    NormalizedTarget,
+    ValidationVerdict,
 )
 
 _RAW_WIKITEXT_URL_RE = re.compile(r"(?:[?&;](?:raw=1|action=raw|do=export_raw|action=source)\b)", re.IGNORECASE)
@@ -52,6 +94,45 @@ _HISTORY_URL_RE = re.compile(
     r"(?:[?&;](?:action=(?:history|diff|info)|do=revisions|revision=\d+|oldid=\d+|rev=\d+|prop=revisions))",
     re.IGNORECASE,
 )
+
+
+def _is_httpx_fastpath_url(url: str) -> bool:
+    """Return True for structured JSON APIs and raw plaintext endpoints that need no browser render."""
+    low = (url or "").lower()
+    if "api.php" in low:
+        return True
+    if _RAW_WIKITEXT_URL_RE.search(low):
+        return True
+    path = safe_urlsplit(url).path.lower()
+    return path.endswith((".json", ".txt", "/robots.txt"))
+
+
+def _persist_page_screenshots(
+    wiki_id: int,
+    page_id: int,
+    bver: BrowserVerificationResult | None,
+) -> tuple[str | None, str | None]:
+    """Write Selenium PNG screenshots to `settings.screenshots_dir` and return `(full_path, element_path)`."""
+    if bver is None or (not bver.screenshot_full_bytes and not bver.screenshot_element_bytes):
+        return None, None
+    out_dir = Path(settings.screenshots_dir) / f"wiki_{wiki_id}"
+    full_path_str: str | None = None
+    elem_path_str: str | None = None
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if bver.screenshot_full_bytes:
+            full_file = out_dir / f"page_{page_id}_full.png"
+            full_file.write_bytes(bver.screenshot_full_bytes)
+            full_path_str = full_file.resolve().as_posix()
+            bver.screenshot_full_path = full_path_str
+        if bver.screenshot_element_bytes:
+            elem_file = out_dir / f"page_{page_id}_element.png"
+            elem_file.write_bytes(bver.screenshot_element_bytes)
+            elem_path_str = elem_file.resolve().as_posix()
+            bver.screenshot_element_path = elem_path_str
+    except Exception:
+        return full_path_str, elem_path_str
+    return full_path_str, elem_path_str
 
 
 @dataclass(slots=True)
@@ -65,6 +146,13 @@ class Pass2JobConfig:
     request_timeout_sec: float = field(default_factory=lambda: settings.pass2_request_timeout_sec)
     follow_revision_history: bool = field(default_factory=lambda: settings.follow_revision_history)
     fetch_raw_wikitext: bool = field(default_factory=lambda: settings.fetch_raw_wikitext)
+    browser_engine: str = field(default_factory=lambda: settings.pass2_browser_engine)
+    browser_pool_size: int = field(default_factory=lambda: settings.pass2_browser_pool_size)
+    headless: bool = field(default_factory=lambda: settings.pass2_headless)
+    capture_screenshots: bool = field(default_factory=lambda: settings.pass2_capture_screenshots)
+    capture_cdp_har: bool = field(default_factory=lambda: settings.pass2_capture_cdp_har)
+    carrier_sandbox_wait_ms: int = field(default_factory=lambda: settings.pass2_carrier_sandbox_wait_ms)
+    deduplicate_host_clusters: bool = field(default_factory=lambda: settings.deduplicate_host_clusters)
     source_pass1_job_id: int | None = None
 
 
@@ -202,10 +290,7 @@ def _canonical_wiki_page_url(
             kept_cgi.append(("id", page_slug))
             return urlunsplit((split.scheme, split.netloc, split.path, urlencode(sorted(kept_cgi)), ""))
 
-    if not split.query:
-        return canonicalize_url(final_url) or final_url
-
-    if "=" not in split.query:
+    if not split.query or "=" not in split.query:
         return canonicalize_url(final_url) or final_url
 
     pairs = parse_qsl(split.query.replace(";", "&"), keep_blank_values=True)
@@ -221,33 +306,6 @@ def _canonical_wiki_page_url(
         kept.append((k, v))
     canon = urlunsplit((split.scheme, split.netloc, split.path, urlencode(sorted(kept)), ""))
     return canon or final_url
-
-
-def _serialize_forms_blob(snapshot: WikiPageSnapshot) -> str:
-    if not snapshot.forms:
-        return ""
-    return "\n".join(
-        f"form[{fm.get('method', 'GET')} {fm.get('action', '')}]={json.dumps(fm, ensure_ascii=False)}"
-        for fm in snapshot.forms
-        if isinstance(fm, dict)
-    )
-
-
-def _serialize_html_extras_blob(snapshot: WikiPageSnapshot, forms_blob: str) -> str:
-    meta_text = "\n".join(
-        f"meta[{m.get('name', '')}]={m.get('content', '')}"
-        for m in snapshot.meta_tags
-        if isinstance(m, dict) and m.get("content")
-    )
-    sections = [
-        "\n".join(snapshot.comments),
-        "\n".join(snapshot.templates),
-        meta_text,
-        "\n".join(snapshot.data_attributes),
-        "\n".join(snapshot.scripts),
-        forms_blob,
-    ]
-    return "\n\n".join(s for s in sections if s and s.strip())
 
 
 def _infer_engine_from_url(url: str) -> str:
@@ -289,11 +347,345 @@ def _build_wiki_seed_urls(wiki: WikiTarget) -> list[str]:
     return seeds
 
 
+async def _run_carrier_sandboxes_for_snapshot(
+    *,
+    snapshot: WikiPageSnapshot,
+    browser_pool: BrowserBackend | None,
+    carrier_wait_ms: int,
+    sandbox_cache: dict[str, BrowserVerificationResult],
+) -> None:
+    """Execute any decoded JS/HTML carrier payloads in the network-intercepted Selenium sandbox."""
+    if browser_pool is None:
+        return
+    text_surface = snapshot.isolated_wiki_prose or snapshot.content_text
+    if not text_surface:
+        return
+    if not any(
+        tok in text_surface.lower()
+        for tok in ("base64", "httpbin.org", "httpbun.com", "atob(", "data:text/html", "data:application/javascript")
+    ):
+        return
+    artifacts = decode_recursive_payloads(
+        text_surface,
+        max_b64_depth=settings.max_base64_depth,
+        max_unquote_depth=settings.max_url_unquote_depth,
+    )
+    for art in artifacts:
+        if is_url_unquote_only_chain(art.transform_chain):
+            continue
+        if not (art.contains_executable_js or art.contains_antibot_harness):
+            continue
+        if art.raw_sha256 in sandbox_cache:
+            continue
+        try:
+            s_res = await asyncio.to_thread(
+                browser_pool.execute_carrier_sandbox,
+                art.decoded_text,
+                wait_ms=carrier_wait_ms,
+                capture_screenshot=False,
+            )
+            sandbox_cache[art.raw_sha256] = s_res
+        except Exception:
+            continue
+
+
+def _verify_and_score_revision_candidates(
+    *,
+    wiki: WikiTarget,
+    snapshot: WikiPageSnapshot,
+    page_slug: str,
+    page_kind: str,
+    rev_rec: Any,
+    norm_body: str,
+    rev_eval_text: str,
+    isolated_prose: str,
+    is_json_batch: bool,
+    is_raw_wikitext: bool,
+    is_authentic_wiki: bool,
+    is_non_wiki_app: bool,
+    raw_l0: list[FindingMatch],
+    decoded_artifacts: list[DecodedArtifact],
+    dec_findings_per_art: list[list[FindingMatch]],
+    sandbox_cache: dict[str, BrowserVerificationResult],
+    gate_rejections: Counter[str],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    """Run Gates G1..G6 + Stage 4 (all 38 verifiers) + Stage 5 (corpus) + Section 11 scoring + Stage 6 slicing.
+
+    Returns `(verified_l0_records, verified_decoded_records, rejected_count)`.
+    Each record dict has keys: `match`, `artifact_idx`, `sig_result`, `corpus_match`,
+    `score_breakdown`, `gate_decisions`, `clean_matched_token`, `focused_context_slice`,
+    `enclosing_envelope_or_post`, `formatted_decoded_layers`, `kept`.
+    """
+    correlator = get_cached_correlator()
+    san_h, handle_was_sanitized, _ = sanitize_author_handle(rev_rec.author_handle)
+    sanitized_handle = san_h or "(unattributed)"
+    is_static, _ = is_static_asset_url(snapshot.final_url)
+
+    norm_target = NormalizedTarget(
+        target_slug=f"wiki-{wiki.id}",
+        wiki_target_id=wiki.id,
+        wiki_url=wiki.candidate_url or "",
+        wiki_title=wiki.page_title,
+        wiki_engine=wiki.wiki_engine or "generic_wiki",
+        wiki_confidence_score=float(wiki.wiki_confidence_score or 0.0),
+        reported_ai_verdict=wiki.ai_verdict or "unverified",
+        reported_ai_score=float(wiki.ai_activity_score or 0.0),
+        dominant_population=wiki.dominant_population or "benign",
+        ip_address=wiki.ip_address or "",
+        cidr_subnet=wiki.cidr_subnet or "",
+        port=wiki.port,
+        hostname=wiki.hostname or "",
+    )
+    norm_page = NormalizedPage(
+        page_key=f"page-{wiki.id}-{page_slug}",
+        page_url=snapshot.final_url,
+        page_slug=page_slug,
+        page_kind=page_kind,
+        page_title=snapshot.title,
+        page_http_status=snapshot.http_status,
+        is_static_asset=is_static,
+        is_error_or_tombstone=bool(snapshot.http_status >= 400),
+        browser_result=snapshot.browser_verification,
+    )
+    dp_records = [
+        DecodedPayloadRecord(
+            decode_depth=art.decode_depth,
+            transform_chain=art.transform_chain,
+            raw_sha256=art.raw_sha256,
+            encoded_snippet=art.source_span,
+            decoded_text_redacted=art.decoded_text,
+            referenced_urls=list(art.referenced_urls),
+            contains_executable_js=art.contains_executable_js,
+            contains_antibot_harness=art.contains_antibot_harness,
+        )
+        for art in decoded_artifacts
+    ]
+    norm_rev = NormalizedRevision(
+        revision_key=f"rev-{rev_rec.sequence_num or 1}",
+        sequence_num=int(rev_rec.sequence_num or 1),
+        external_rev_id=rev_rec.external_rev_id,
+        author_handle=rev_rec.author_handle or "(unattributed)",
+        sanitized_author_handle=sanitized_handle,
+        sha256_raw=snapshot.dom_sha256,
+        extracted_post_text=rev_eval_text,
+        cleaned_text=norm_body,
+        raw_html=snapshot.raw_html[:65536],
+        isolated_wiki_prose=isolated_prose,
+        decoded_payloads=dp_records,
+    )
+
+    # Gate G1: Collapse url_unquote-only echoes that duplicate layer-0 rule_ids
+    l0_rule_ids = {f.rule_id for f in raw_l0}
+    candidates: list[tuple[int | None, FindingMatch, DecodedArtifact | None]] = [
+        (None, f, None) for f in raw_l0
+    ]
+    g1_rejected = 0
+    for art_idx, (art, df_list) in enumerate(zip(decoded_artifacts, dec_findings_per_art, strict=True)):
+        is_unquote_only = is_url_unquote_only_chain(art.transform_chain)
+        for df in df_list:
+            if is_unquote_only and df.rule_id in l0_rule_ids:
+                g1_rejected += 1
+                gate_rejections["G1_DECODER_ECHO"] += 1
+                continue
+            candidates.append((art_idx, df, art))
+
+    if not candidates:
+        return [], [], g1_rejected
+
+    all_candidate_rules = {f.rule_id for _, f, _ in candidates}
+    forms_list = snapshot.forms or extract_forms_from_html(snapshot.raw_html)
+    decoded_carrier_layers = [
+        (art.transform_chain, art.decoded_text)
+        for art in decoded_artifacts
+        if not is_url_unquote_only_chain(art.transform_chain)
+    ]
+    decoded_carrier_texts = [txt for _ch, txt in decoded_carrier_layers]
+
+    # Pick strongest sandbox result for this revision (if any carrier ran in Selenium sandbox)
+    rev_sandbox_res: BrowserVerificationResult | None = None
+    for art in decoded_artifacts:
+        sr = sandbox_cache.get(art.raw_sha256)
+        if sr is not None:
+            if rev_sandbox_res is None or sr.browser_score > rev_sandbox_res.browser_score:
+                rev_sandbox_res = sr
+
+    # Pass A: Run Stage 4 semantic verification across all candidates to determine passing rule set
+    stage4_items: list[dict[str, Any]] = []
+    passing_rules: set[str] = set()
+    for cand_idx, (art_idx, f_match, art) in enumerate(candidates):
+        raw_rec = ExportedFindingRecord(
+            rule_id=f_match.rule_id,
+            family=f_match.family,
+            technique_lane=f_match.technique_lane,
+            severity=f_match.severity,
+            confidence_score=float(f_match.confidence_score),
+            matched_snippet=f_match.matched_snippet,
+            evidence_metadata=dict(f_match.evidence_metadata or {}),
+            wiki_url=wiki.candidate_url or "",
+            page_url=snapshot.final_url,
+            page_slug=page_slug,
+            author_handle=rev_rec.author_handle,
+        )
+        nf = NormalizedFinding(
+            uid=f"cand-{cand_idx}",
+            raw=raw_rec,
+            sanitized_author_handle=sanitized_handle,
+            handle_was_sanitized=handle_was_sanitized,
+            is_decoded_layer_finding=art is not None,
+            decoded_layer_depth=art.decode_depth if art else 0,
+            decoded_transform_chain=art.transform_chain if art else "",
+            gate_decisions=[
+                GateDecision(
+                    gate_id="G1..G7",
+                    passed=True,
+                    reason="Passed inline deterministic noise gates.",
+                )
+            ],
+        )
+        cand_sandbox = sandbox_cache.get(art.raw_sha256) if art is not None else rev_sandbox_res
+        effective_browser = (
+            cand_sandbox
+            if (f_match.rule_id in TIER_D_SANDBOX_RULES and cand_sandbox is not None)
+            else snapshot.browser_verification
+        )
+        nf.browser_result = effective_browser
+
+        vctx = VerificationContext(
+            target=norm_target,
+            page=norm_page,
+            revision=norm_rev,
+            finding=nf,
+            isolated_prose=isolated_prose,
+            decoded_carrier_layers=decoded_carrier_layers,
+            forms=forms_list,
+            all_page_rule_ids=all_candidate_rules,
+            browser_result=effective_browser,
+            is_authentic_wiki=is_authentic_wiki,
+            is_non_wiki_app=is_non_wiki_app,
+            is_static_asset=is_static,
+        )
+        sig_res = verify_finding_semantics(vctx)
+        nf.sig_result = sig_res
+        if sig_res.passed:
+            passing_rules.add(f_match.rule_id)
+        stage4_items.append(
+            {
+                "art_idx": art_idx,
+                "art": art,
+                "match": f_match,
+                "nf": nf,
+                "sig_res": sig_res,
+                "effective_browser": effective_browser,
+            }
+        )
+
+    b_cooccur = min(0.15, max(0, len(passing_rules) - 1) * 0.05)
+
+    # Pass B: Stage 5 corpus correlation, Section 11 composite scoring, and Stage 6 clean slicing
+    verified_l0: list[dict[str, Any]] = []
+    verified_dec: list[dict[str, Any]] = []
+    rejected_count = g1_rejected
+
+    proto_verdict = (wiki.protocol_verdict or "").upper()
+    if proto_verdict == "CONFIRMED_LIVE_WIKI":
+        s_proto = max(0.85, float(wiki.protocol_score or 0.90))
+    elif proto_verdict in ("FALSE_WIKI_CATCHALL", "FALSE_WIKI_NON_WIKI_APP", "NON_WIKI_APP_SHELL"):
+        s_proto = 0.0
+    elif is_authentic_wiki:
+        s_proto = 0.85
+    else:
+        s_proto = 0.50
+
+    s_struct = 1.0 if (is_authentic_wiki and bool(isolated_prose)) else (0.85 if is_authentic_wiki else 0.50)
+
+    for item in stage4_items:
+        f_match: FindingMatch = item["match"]
+        nf: NormalizedFinding = item["nf"]
+        sig_res = item["sig_res"]
+        effective_browser: BrowserVerificationResult | None = item["effective_browser"]
+
+        corpus_match = correlator.correlate(
+            nf,
+            norm_rev,
+            norm_page,
+            isolated_prose=isolated_prose,
+            decoded_carrier_texts=decoded_carrier_texts,
+        )
+        nf.corpus_match = corpus_match
+
+        if f_match.rule_id in TIER_D_SANDBOX_RULES and effective_browser and effective_browser.carrier_sandbox_executed:
+            s_browser = float(effective_browser.browser_score)
+        elif is_json_batch or is_raw_wikitext:
+            # Structured MediaWiki api.php JSON or raw plaintext wikitext has zero HTML chrome
+            s_browser = 0.90
+        elif effective_browser is not None:
+            if effective_browser.verdict == BrowserDOMVerdict.DOM_PROSE_CONFIRMED:
+                s_browser = float(effective_browser.browser_score)
+            elif effective_browser.verdict == BrowserDOMVerdict.OFFLINE_DOM_ISOLATED:
+                s_browser = float(effective_browser.browser_score)
+            elif effective_browser.verdict == BrowserDOMVerdict.BROWSER_ERROR:
+                s_browser = 0.55
+            elif f_match.rule_id == "SIG_GET_DISGUISED_MUTATION" and sig_res.passed:
+                s_browser = 0.80
+            else:
+                s_browser = 0.0
+        else:
+            s_browser = 0.80
+
+        score_bd = compute_composite_score(
+            g_hard=1.0,
+            s_struct=s_struct,
+            s_proto=s_proto,
+            s_browser=s_browser,
+            s_sig=float(sig_res.semantic_score),
+            s_corpus=float(corpus_match.corpus_score),
+            b_cooccur=b_cooccur if sig_res.passed else 0.0,
+            sig_explicitly_rejected=not sig_res.passed,
+        )
+        nf.score_breakdown = score_bd
+        nf.verdict = score_bd.verdict
+
+        kept = score_bd.verdict != ValidationVerdict.REJECTED_FALSE_POSITIVE
+        if not kept:
+            rejected_count += 1
+            gate_rejections[f"STAGE4_REJECT:{f_match.rule_id}"] += 1
+            if not settings.persist_rejected_findings:
+                continue
+
+        formatted_layers = format_carrier_chain(nf, norm_rev)
+        clean_tok, focused_slice, enclosing_post = extract_clean_evidence_for_finding(
+            nf,
+            norm_rev,
+            formatted_carrier_texts=[ly["formatted_text"] for ly in formatted_layers],
+        )
+        record = {
+            "art_idx": item["art_idx"],
+            "art": item["art"],
+            "match": f_match,
+            "sig_res": sig_res,
+            "corpus_match": corpus_match,
+            "score_breakdown": score_bd,
+            "gate_decisions": [gd.model_dump() for gd in nf.gate_decisions],
+            "clean_matched_token": clean_tok,
+            "focused_context_slice": focused_slice,
+            "enclosing_envelope_or_post": enclosing_post,
+            "formatted_decoded_layers": formatted_layers,
+            "kept": kept,
+        }
+        if item["art_idx"] is None:
+            verified_l0.append(record)
+        else:
+            verified_dec.append(record)
+
+    return verified_l0, verified_dec, rejected_count
+
+
 async def _crawl_single_wiki_async(
     *,
     wiki: WikiTarget,
     job: Pass2CrawlJob,
     client: httpx.AsyncClient,
+    browser_pool: BrowserBackend | None,
     config: Pass2JobConfig,
     session: Session,
     repo: WikiSpiderRepository,
@@ -305,13 +697,18 @@ async def _crawl_single_wiki_async(
     base_findings: int = 0,
     fetch_sem: asyncio.Semaphore | None = None,
     progress_totals: dict[str, int] | None = None,
-) -> tuple[int, int, int, bool]:
-    """Crawl one confirmed `WikiTarget` concurrently using its frontier queue."""
+) -> tuple[int, int, int, int, dict[str, int], bool]:
+    """Crawl one confirmed `WikiTarget` using Selenium 4 + CDP (or httpx fallback) + 5-stage inline verification."""
+    from sentinal_wiki_spider.spider.app_fingerprints import (
+        fingerprint_html_surface,
+        has_authentic_wiki_markers,
+    )
+
     wiki_id = int(wiki.id)
     job_id = int(job.id)
     wiki_seeds = _build_wiki_seed_urls(wiki)
     if not wiki_seeds:
-        return 0, 0, 0, False
+        return 0, 0, 0, 0, {}, False
 
     prior_persisted_pages_count = int(
         session.scalar(select(func.count(WikiPage.id)).where(WikiPage.wiki_target_id == wiki_id)) or 0
@@ -337,21 +734,47 @@ async def _crawl_single_wiki_async(
     usable_pages_crawled = 0
     revs_extracted = 0
     findings_created = 0
+    rejected_findings_total = 0
+    gate_rejections: Counter[str] = Counter(wiki.gate_rejection_counts_json or {})
     rate_limited_pages = 0
     error_pages = 0
     page_processing_errors = 0
     touched_profile_ids: set[int] = set()
     retried_urls: set[str] = set()
+    seen_body_sha_urls: dict[str, list[str]] = {}
+    sandbox_cache: dict[str, BrowserVerificationResult] = {}
+    aborted_as_catchall = False
     was_stopped = False
 
     inflight: dict[asyncio.Task[WikiPageSnapshot], FrontierItem] = {}
 
+    async def _fetch_once(url: str) -> WikiPageSnapshot:
+        if browser_pool is not None and not _is_httpx_fastpath_url(url):
+            snap, _bver = await asyncio.to_thread(
+                browser_pool.fetch_and_verify_page,
+                url,
+                wiki_engine=wiki.wiki_engine or "unknown",
+                capture_screenshot=config.capture_screenshots,
+                capture_cdp=config.capture_cdp_har,
+            )
+            return snap
+        snap = await extractor.fetch_snapshot(url)
+        if not _is_httpx_fastpath_url(snap.final_url) and "text/html" in snap.content_type:
+            snap.browser_verification = verify_page_offline_dom(
+                raw_html=snap.raw_html,
+                extracted_post_text=snap.content_text,
+                cleaned_text=snap.visible_text,
+                wiki_engine=wiki.wiki_engine or "unknown",
+                page_url=snap.final_url,
+            )
+        return snap
+
     async def _do_fetch(item: FrontierItem) -> WikiPageSnapshot:
         if host_limiter is not None:
             async with host_limiter.slot(item.url):
-                snap = await extractor.fetch_snapshot(item.url)
+                snap = await _fetch_once(item.url)
         else:
-            snap = await extractor.fetch_snapshot(item.url)
+            snap = await _fetch_once(item.url)
 
         if is_rate_limited_response(snap.http_status, snap.raw_html):
             canon_retry = canonicalize_url(item.url) or item.url
@@ -362,11 +785,11 @@ async def _crawl_single_wiki_async(
                     if wait_s > 0:
                         await asyncio.sleep(wait_s)
                     async with host_limiter.slot(item.url):
-                        snap = await extractor.fetch_snapshot(item.url)
+                        snap = await _fetch_once(item.url)
                 else:
                     delay_s = 0.02 if is_loopback_host(safe_urlsplit(item.url).hostname) else 2.5
                     await asyncio.sleep(delay_s)
-                    snap = await extractor.fetch_snapshot(item.url)
+                    snap = await _fetch_once(item.url)
         return snap
 
     async def _fetch_item(item: FrontierItem) -> WikiPageSnapshot:
@@ -395,12 +818,17 @@ async def _crawl_single_wiki_async(
     def _process_snapshot_in_tx(
         snapshot: WikiPageSnapshot,
         depth: int,
-    ) -> tuple[int, int, set[int], list[tuple[str, dict[str, Any]]], list[tuple[list[str], int, str, int]]]:
+    ) -> tuple[int, int, int, set[int], list[tuple[str, dict[str, Any]]], list[tuple[list[str], int, str, int]], bool]:
         nonlocal wiki, job
         page_revs_delta = 0
         page_findings_delta = 0
+        page_rejected_delta = 0
         page_profile_ids: set[int] = set()
         pending_events: list[tuple[str, dict[str, Any]]] = []
+        abort_wiki_catchall = False
+
+        is_raw_wikitext = bool(_RAW_WIKITEXT_URL_RE.search(snapshot.final_url)) or "text/plain" in snapshot.content_type
+        is_json_api = "api.php" in snapshot.final_url.lower() or "application/json" in snapshot.content_type
 
         engine_hint = wiki.wiki_engine if wiki.wiki_engine not in ("none", "generic_wiki") else None
         adapter = select_wiki_adapter(
@@ -412,20 +840,104 @@ async def _crawl_single_wiki_async(
         if wiki.wiki_engine in ("none", "generic_wiki") and adapter_res.wiki_engine not in ("none", "generic_wiki"):
             wiki.wiki_engine = adapter_res.wiki_engine
 
+        is_json_batch = is_json_api or len(adapter_res.revisions) > 1
+
+        # Gate G5 & G7: Non-wiki application shell & cross-URL catch-all clone guard
+        auth_markers = (
+            []
+            if (is_json_api or is_raw_wikitext)
+            else has_authentic_wiki_markers(
+                html=snapshot.raw_html,
+                url=snapshot.final_url,
+                title=snapshot.title or "",
+            )
+        )
+        app_matches = (
+            []
+            if (is_json_api or is_raw_wikitext)
+            else fingerprint_html_surface(
+                raw_html=snapshot.raw_html,
+                cleaned_text=snapshot.visible_text,
+                page_title=snapshot.title or "",
+                page_url=snapshot.final_url,
+                wiki_url=wiki.candidate_url or "",
+                server_header=str(snapshot.headers.get("server") or snapshot.headers.get("Server") or ""),
+            )
+        )
+        is_authentic_wiki = bool(
+            is_json_api
+            or is_raw_wikitext
+            or bool(auth_markers)
+            or (wiki.protocol_verdict == "CONFIRMED_LIVE_WIKI")
+            or adapter_res.wiki_engine in ("mediawiki", "usemod_prowiki", "oddmuse", "dokuwiki", "pmwiki", "moinmoin")
+        )
+        is_non_wiki_app = bool(app_matches and not is_authentic_wiki)
+
+        if is_non_wiki_app:
+            top_app = app_matches[0]
+            gate_rejections["G5_NON_WIKI_APP_SHELL"] += 1
+            wiki.is_wiki = False
+            wiki.pass1_status = "non_wiki_app_shell"
+            wiki.ai_verdict = "rejected_non_wiki"
+            wiki.protocol_verdict = "FALSE_WIKI_NON_WIKI_APP"
+            wiki.protocol_score = 0.0
+            wiki.detected_app_name = top_app.app_name
+            wiki.detected_app_category = top_app.app_category
+            wiki.detected_app_version = top_app.version
+            wiki.rejection_summary = (
+                f"Pass 2 Gate G5 rejected non-wiki app shell: {top_app.app_name} "
+                f"({top_app.app_category})."
+            )
+            wiki.gate_rejection_counts_json = dict(gate_rejections)
+            session.commit()
+            return 0, 0, 0, set(), [], [], True
+
+        is_catchall_clone = False
+        canonical_clone_of: str | None = None
+        if not is_json_batch and not is_raw_wikitext and snapshot.http_status < 400:
+            urls_for_sha = seen_body_sha_urls.setdefault(snapshot.dom_sha256, [])
+            if snapshot.final_url not in urls_for_sha:
+                urls_for_sha.append(snapshot.final_url)
+            if len(urls_for_sha) >= 3 and not is_authentic_wiki:
+                gate_rejections["G7_CROSS_URL_DUPLICATE_SHA"] += 1
+                wiki.is_wiki = False
+                wiki.pass1_status = "false_wiki_catchall"
+                wiki.ai_verdict = "rejected_non_wiki"
+                wiki.protocol_verdict = "FALSE_WIKI_CATCHALL"
+                wiki.protocol_score = 0.0
+                wiki.rejection_summary = (
+                    f"Pass 2 Gate G7 aborted catch-all host: {len(urls_for_sha)} distinct URLs returned "
+                    f"identical non-wiki HTML (sha256={snapshot.dom_sha256[:12]})."
+                )
+                wiki.gate_rejection_counts_json = dict(gate_rejections)
+                session.commit()
+                return 0, 0, 0, set(), [], [], True
+            if len(urls_for_sha) >= 2 and not is_authentic_wiki:
+                is_catchall_clone = True
+                canonical_clone_of = urls_for_sha[0]
+                gate_rejections["G7_CROSS_URL_DUPLICATE_SHA"] += 1
+
+        # Gate G3: HTTP 404 / error / soft-404 tombstone check
+        if is_json_api or is_raw_wikitext:
+            is_error_or_tombstone = False
+        else:
+            g3_dec = check_g3_http_status_and_tombstone(
+                http_status=snapshot.http_status,
+                title=snapshot.title or "",
+                raw_html=snapshot.raw_html,
+                page_url=snapshot.final_url,
+            )
+            is_error_or_tombstone = not g3_dec.passed
+            if is_error_or_tombstone:
+                gate_rejections[g3_dec.rejection_code or "G3_HTTP_STATUS_AND_TOMBSTONE_GATE"] += 1
+
         mut_probe = inspect_url_and_forms_for_get_mutation(
             url=snapshot.final_url,
             forms=snapshot.forms,
             links=snapshot.discovered_links,
         )
-        if mut_probe.is_get_mutation_candidate:
+        if mut_probe.is_get_mutation_candidate and not is_error_or_tombstone:
             wiki.is_get_mutation_candidate = True
-        forms_blob = _serialize_forms_blob(snapshot)
-        is_json_batch = (
-            "api.php" in snapshot.final_url.lower()
-            or "application/json" in snapshot.content_type
-            or len(adapter_res.revisions) > 1
-        )
-        extras_blob = "" if is_json_batch else _serialize_html_extras_blob(snapshot, forms_blob)
 
         # Group extracted revisions by canonical page URL (important for api.php batch pages)
         revs_by_page: dict[str, list[Any]] = {}
@@ -439,8 +951,32 @@ async def _crawl_single_wiki_async(
             )
             revs_by_page.setdefault(canon_page_url, []).append((rev_kind, rev_rec))
 
+        bver = snapshot.browser_verification
+        b_engine = (
+            "httpx_json_api"
+            if is_json_api
+            else ("httpx_raw_wikitext" if is_raw_wikitext else (bver.browser_engine if bver else "offline_selectolax"))
+        )
+        b_verdict = bver.verdict.value if bver else ("SKIPPED" if (is_json_api or is_raw_wikitext) else "SKIPPED")
+        b_score = float(bver.browser_score) if bver else (0.90 if (is_json_api or is_raw_wikitext) else 0.50)
+        cdp_summary_dict = bver.cdp_network_summary.model_dump() if bver else {}
+        telemetry_dict = bver.runtime_telemetry.model_dump() if bver else {}
+
         for canon_page_url, grouped_revs in revs_by_page.items():
             first_kind, first_rec = grouped_revs[0]
+
+            # If this is a brand-new 404/tombstone page with no prior revisions, skip creating junk rows
+            if is_error_or_tombstone:
+                existing_pg = session.scalar(
+                    select(WikiPage).where(
+                        WikiPage.wiki_target_id == wiki.id,
+                        WikiPage.canonical_url == canon_page_url[:2048],
+                    )
+                )
+                if existing_pg is None:
+                    continue
+
+            page_is_static, _ = is_static_asset_url(snapshot.final_url)
             page_row = repo.upsert_wiki_page(
                 wiki_target_id=wiki.id,
                 pass2_job_id=job.id,
@@ -451,8 +987,25 @@ async def _crawl_single_wiki_async(
                 wiki_engine=adapter_res.wiki_engine,
                 http_status=snapshot.http_status,
                 title=snapshot.title or first_rec.page_slug,
-                is_get_mutation_candidate=mut_probe.is_get_mutation_candidate,
+                is_get_mutation_candidate=mut_probe.is_get_mutation_candidate and not is_error_or_tombstone,
+                wiki_container_selector=snapshot.wiki_container_selector,
+                browser_engine=b_engine,
+                browser_verdict=b_verdict,
+                browser_score=b_score,
+                cdp_network_summary=cdp_summary_dict,
+                runtime_telemetry=telemetry_dict,
+                is_static_asset=page_is_static,
+                is_error_or_tombstone=is_error_or_tombstone,
             )
+
+            if bver is not None and (bver.screenshot_full_bytes or bver.screenshot_element_bytes):
+                full_p, elem_p = _persist_page_screenshots(wiki.id, page_row.id, bver)
+                if full_p:
+                    page_row.screenshot_full_path = full_p
+                    if not wiki.landing_screenshot_path:
+                        wiki.landing_screenshot_path = full_p
+                if elem_p:
+                    page_row.screenshot_element_path = elem_p
 
             page_tq, page_rc, page_ce, page_comp = 0.0, 0.0, 0.0, 0.0
 
@@ -501,11 +1054,14 @@ async def _crawl_single_wiki_async(
                         .limit(1)
                     )
                 prior_same_sha_id = prior_rev_obj.id if prior_rev_obj else None
+                san_a, handle_was_sanitized, _ = sanitize_author_handle(rev_rec.author_handle)
+                sanitized_author = san_a or "(unattributed)"
                 author_upgraded = bool(
                     prior_rev_obj is not None
                     and prior_rev_obj.author_handle.startswith("(")
-                    and rev_rec.author_handle
-                    and not rev_rec.author_handle.startswith("(")
+                    and sanitized_author
+                    and not sanitized_author.startswith("(")
+                    and not handle_was_sanitized
                 )
                 is_incremental_diff = (
                     prev_rev is not None
@@ -516,60 +1072,114 @@ async def _crawl_single_wiki_async(
                     if is_incremental_diff
                     else (diff_res.post_text or norm_body)
                 )
-                eval_surface = "\n".join(
-                    part
-                    for part in (
-                        rev_eval_text,
-                        extras_blob if (not is_incremental_diff or bool(rev_eval_text)) else "",
-                    )
-                    if part
-                )
+
+                # DOM-isolated wiki prose surface ONLY (no raw HTML/script/meta extras_blob!)
+                if is_json_batch or is_raw_wikitext:
+                    isolated_prose = rev_eval_text
+                elif snapshot.isolated_wiki_prose:
+                    isolated_prose = rev_eval_text
+                else:
+                    isolated_prose = ""
+
+                eval_surface = isolated_prose
                 ref_clock = (
                     rev_rec.revision_timestamp
                     if rev_rec.has_authoritative_timestamp and rev_rec.revision_timestamp
                     else datetime.now(UTC)
                 )
                 sig_ctx = {
-                    "author": rev_rec.author_handle,
+                    "author": sanitized_author,
                     "page_slug": rev_rec.page_slug,
                     "reference_time": ref_clock,
                     "http_method": "GET",
-                    "get_mutation_candidate": mut_probe.is_get_mutation_candidate,
+                    "get_mutation_candidate": mut_probe.is_get_mutation_candidate and not is_error_or_tombstone,
                 }
-                findings = evaluate_signatures(
-                    eval_surface,
-                    url=snapshot.final_url,
-                    context=sig_ctx,
-                )
 
-                if repaired_latin1 and not is_incremental_diff:
-                    decode_input = "\n".join(
-                        part for part in (rev_rec.body_text, extras_blob) if part
-                    )
+                # Never evaluate signatures on 404/tombstone pages or non-wiki catch-all clones
+                if is_error_or_tombstone or is_catchall_clone:
+                    raw_l0: list[FindingMatch] = []
+                    decoded_artifacts: list[DecodedArtifact] = []
+                    dec_findings_per_art: list[list[FindingMatch]] = []
+                    verified_l0: list[dict[str, Any]] = []
+                    verified_dec: list[dict[str, Any]] = []
+                    rev_rejected = 0
                 else:
-                    decode_input = eval_surface
-                decoded_artifacts = decode_recursive_payloads(
-                    decode_input,
-                    max_b64_depth=settings.max_base64_depth,
-                    max_unquote_depth=settings.max_url_unquote_depth,
-                )
-                dec_findings_per_art = [
-                    evaluate_signatures(
-                        art.decoded_text,
+                    raw_l0 = evaluate_signatures(
+                        eval_surface,
                         url=snapshot.final_url,
                         context=sig_ctx,
                     )
-                    for art in decoded_artifacts
-                ]
-                all_findings = [*findings, *(df for dfs in dec_findings_per_art for df in dfs)]
+                    decode_input = (
+                        rev_rec.body_text
+                        if (repaired_latin1 and not is_incremental_diff and (isolated_prose or is_json_batch or is_raw_wikitext))
+                        else eval_surface
+                    )
+                    decoded_artifacts = decode_recursive_payloads(
+                        decode_input,
+                        max_b64_depth=settings.max_base64_depth,
+                        max_unquote_depth=settings.max_url_unquote_depth,
+                    )
+                    dec_findings_per_art = [
+                        evaluate_signatures(
+                            art.decoded_text,
+                            url=snapshot.final_url,
+                            context=sig_ctx,
+                        )
+                        for art in decoded_artifacts
+                    ]
+                    verified_l0, verified_dec, rev_rejected = _verify_and_score_revision_candidates(
+                        wiki=wiki,
+                        snapshot=snapshot,
+                        page_slug=rev_rec.page_slug or adapter_res.page_slug,
+                        page_kind=_rkind,
+                        rev_rec=rev_rec,
+                        norm_body=norm_body,
+                        rev_eval_text=rev_eval_text,
+                        isolated_prose=isolated_prose,
+                        is_json_batch=is_json_batch,
+                        is_raw_wikitext=is_raw_wikitext,
+                        is_authentic_wiki=is_authentic_wiki,
+                        is_non_wiki_app=is_non_wiki_app,
+                        raw_l0=raw_l0,
+                        decoded_artifacts=decoded_artifacts,
+                        dec_findings_per_art=dec_findings_per_art,
+                        sandbox_cache=sandbox_cache,
+                        gate_rejections=gate_rejections,
+                    )
+                    page_rejected_delta += rev_rejected
 
+                kept_finding_matches = [
+                    FindingMatch(
+                        rule_id=rec["match"].rule_id,
+                        family=rec["match"].family,
+                        technique_lane=rec["match"].technique_lane,
+                        severity=rec["match"].severity,
+                        confidence_score=rec["score_breakdown"].final_score,
+                        matched_snippet=rec["match"].matched_snippet,
+                        evidence_metadata={
+                            **rec["match"].evidence_metadata,
+                            "validation_verdict": rec["score_breakdown"].verdict.value,
+                        },
+                    )
+                    for rec in (*verified_l0, *verified_dec)
+                    if rec["kept"]
+                ]
                 pop_eval_surface = "\n".join(
-                    part for part in (eval_surface, *(art.decoded_text for art in decoded_artifacts)) if part
+                    part
+                    for part in (
+                        isolated_prose,
+                        *(
+                            art.decoded_text
+                            for art in decoded_artifacts
+                            if not is_url_unquote_only_chain(art.transform_chain)
+                        ),
+                    )
+                    if part
                 )
                 pop_class = score_and_classify_population(
                     pop_eval_surface,
-                    url=snapshot.final_url,
-                    findings=all_findings,
+                    url=snapshot.final_url if kept_finding_matches else "",
+                    findings=kept_finding_matches,
                 )
 
                 page_tq = max(page_tq, pop_class.timed_quiz_score)
@@ -594,17 +1204,26 @@ async def _crawl_single_wiki_async(
                     max_b64_depth=settings.max_base64_depth,
                     enabled=settings.enable_redaction,
                 )
+                red_prose = redact_text_with_audit(
+                    isolated_prose,
+                    whitelist_hashes={raw_sha256},
+                    max_b64_depth=settings.max_base64_depth,
+                    enabled=settings.enable_redaction,
+                )
 
+                # Gate G6: Never create AgentHandleProfile rows for synthetic / non-author tokens
                 profile_id: int | None = prior_rev_obj.author_profile_id if prior_rev_obj else None
-                if prior_same_sha_id is None or author_upgraded:
-                    is_camel, cohort_tag = (
-                        analyze_handle_morphology(rev_rec.author_handle)
-                        if not rev_rec.author_handle.startswith("(")
-                        else (False, None)
-                    )
+                if (
+                    (prior_same_sha_id is None or author_upgraded)
+                    and sanitized_author
+                    and not sanitized_author.startswith("(")
+                    and not handle_was_sanitized
+                    and not is_synthetic_handle(sanitized_author)[0]
+                ):
+                    is_camel, cohort_tag = analyze_handle_morphology(sanitized_author)
                     wiki_label = wiki.hostname or wiki.candidate_url
                     profile = repo.upsert_handle_profile(
-                        handle=rev_rec.author_handle,
+                        handle=sanitized_author,
                         wiki_label=wiki_label,
                         is_camelcase=is_camel,
                         cohort_tag=cohort_tag,
@@ -613,9 +1232,11 @@ async def _crawl_single_wiki_async(
                     )
                     profile_id = profile.id
                     page_profile_ids.add(profile.id)
+                elif handle_was_sanitized and rev_rec.author_handle and not rev_rec.author_handle.startswith("("):
+                    gate_rejections["G6_SYNTHETIC_HANDLE"] += 1
 
                 inferred_clock, drift_h, _ = detect_clock_drift(
-                    diff_res.post_text or norm_body,
+                    isolated_prose or diff_res.post_text,
                     reference_time=ref_clock,
                 )
 
@@ -624,7 +1245,7 @@ async def _crawl_single_wiki_async(
                     sha256_raw=raw_sha256,
                     raw_html_redacted=red_html.redacted_text,
                     cleaned_text_redacted=red_body.redacted_text,
-                    author_handle=rev_rec.author_handle,
+                    author_handle=sanitized_author,
                     author_profile_id=profile_id,
                     sequence_num=rev_rec.sequence_num,
                     external_rev_id=rev_rec.external_rev_id,
@@ -633,6 +1254,10 @@ async def _crawl_single_wiki_async(
                     encoding_repaired_latin1=repaired_latin1,
                     is_deleted_stub=diff_res.is_deleted_stub,
                     is_recreated=rev_rec.was_deleted_and_recreated or diff_res.was_deleted_and_recreated,
+                    isolated_wiki_prose_redacted=red_prose.redacted_text,
+                    is_catchall_clone=is_catchall_clone,
+                    canonical_clone_of=canonical_clone_of,
+                    handle_was_sanitized=handle_was_sanitized,
                     post_data={
                         "diff_kind": diff_res.method,
                         "append_only": diff_res.append_only,
@@ -657,13 +1282,10 @@ async def _crawl_single_wiki_async(
                 if prior_same_sha_id is None:
                     page_revs_delta += 1
                 elif not author_upgraded:
-                    # Already analyzed and persisted this exact revision body + author on this page
                     continue
 
                 existing_rev_rules: set[str] = set()
                 if prior_same_sha_id is not None:
-                    from sentinal_wiki_spider.db.models import WikiFinding
-
                     existing_rev_rules = set(
                         session.scalars(
                             select(WikiFinding.rule_id).where(WikiFinding.revision_id == rev_row.id)
@@ -671,15 +1293,47 @@ async def _crawl_single_wiki_async(
                     )
 
                 finding_whitelist = {raw_sha256, "92b7bd5ff5ba39be55b781a95df6474d"}
-                for f_match in findings:
+                for rec in verified_l0:
+                    f_match = rec["match"]
                     if f_match.rule_id in existing_rev_rules:
                         continue
+                    sig_res = rec["sig_res"]
+                    corpus_match = rec["corpus_match"]
+                    score_bd = rec["score_breakdown"]
                     red_snip = redact_text_with_audit(
                         f_match.matched_snippet,
                         whitelist_hashes=finding_whitelist,
                         max_b64_depth=settings.max_base64_depth,
                         enabled=settings.enable_redaction,
                     )
+                    red_focus = redact_text_with_audit(
+                        rec["focused_context_slice"],
+                        whitelist_hashes=finding_whitelist,
+                        max_b64_depth=settings.max_base64_depth,
+                        enabled=settings.enable_redaction,
+                    )
+                    red_env = redact_text_with_audit(
+                        rec["enclosing_envelope_or_post"],
+                        whitelist_hashes=finding_whitelist,
+                        max_b64_depth=settings.max_base64_depth,
+                        enabled=settings.enable_redaction,
+                    )
+                    red_tok = redact_text_with_audit(
+                        rec["clean_matched_token"],
+                        whitelist_hashes=finding_whitelist,
+                        max_b64_depth=settings.max_base64_depth,
+                        enabled=settings.enable_redaction,
+                    )
+                    ev_meta = {
+                        **f_match.evidence_metadata,
+                        "semantic_artifacts": sig_res.extracted_artifacts,
+                        "corpus_matches": [
+                            *corpus_match.exact_handle_matches[:3],
+                            *corpus_match.exact_page_slug_matches[:3],
+                            *corpus_match.artifact_matches[:5],
+                        ],
+                        "formatted_decoded_layers": rec["formatted_decoded_layers"],
+                    }
                     f_row, created = repo.add_finding(
                         wiki_target_id=wiki.id,
                         page_id=page_row.id,
@@ -688,9 +1342,20 @@ async def _crawl_single_wiki_async(
                         family=f_match.family,
                         technique_lane=f_match.technique_lane,
                         severity=f_match.severity,
-                        confidence_score=f_match.confidence_score,
+                        confidence_score=score_bd.final_score,
+                        raw_confidence_score=f_match.confidence_score,
+                        validation_verdict=score_bd.verdict.value,
+                        score_breakdown=score_bd.model_dump(),
+                        gate_decisions=rec["gate_decisions"],
+                        semantic_status=sig_res.status,
+                        semantic_reason=sig_res.reason,
+                        corpus_score=corpus_match.corpus_score,
+                        corpus_summary=corpus_match.summary,
+                        clean_matched_token=red_tok.redacted_text,
+                        focused_context_slice=red_focus.redacted_text,
+                        enclosing_envelope_or_post=red_env.redacted_text,
                         matched_snippet=red_snip.redacted_text,
-                        evidence_metadata=f_match.evidence_metadata,
+                        evidence_metadata=ev_meta,
                     )
                     if created:
                         page_findings_delta += 1
@@ -706,12 +1371,15 @@ async def _crawl_single_wiki_async(
                                     "family": f_row.family,
                                     "severity": f_row.severity,
                                     "confidence_score": f_row.confidence_score,
-                                    "author_handle": rev_rec.author_handle,
+                                    "validation_verdict": f_row.validation_verdict,
+                                    "author_handle": sanitized_author,
                                 },
                             )
                         )
 
-                for art, dec_findings in zip(decoded_artifacts, dec_findings_per_art, strict=True):
+                # Persist decoded payloads and their verified findings
+                dp_rows_by_idx: dict[int, Any] = {}
+                for art_idx, art in enumerate(decoded_artifacts):
                     red_dec = redact_text_with_audit(
                         art.decoded_text,
                         whitelist_hashes={art.raw_sha256, *finding_whitelist},
@@ -744,49 +1412,97 @@ async def _crawl_single_wiki_async(
                         contains_executable_js=art.contains_executable_js,
                         contains_antibot_harness=art.contains_antibot_harness,
                     )
-                    for df in dec_findings:
-                        red_df_snip = redact_text_with_audit(
-                            df.matched_snippet,
-                            whitelist_hashes={art.raw_sha256, *finding_whitelist},
-                            max_b64_depth=settings.max_base64_depth,
-                            enabled=settings.enable_redaction,
-                        )
-                        f_row, created = repo.add_finding(
-                            wiki_target_id=wiki.id,
-                            page_id=page_row.id,
-                            revision_id=rev_row.id,
-                            payload_id=dp_row.id,
-                            rule_id=df.rule_id,
-                            family=df.family,
-                            technique_lane=df.technique_lane,
-                            severity=df.severity,
-                            confidence_score=df.confidence_score,
-                            matched_snippet=red_df_snip.redacted_text,
-                            evidence_metadata={
-                                **df.evidence_metadata,
-                                "decoded_layer": art.decode_depth,
-                                "transform_chain": art.transform_chain,
-                            },
-                        )
-                        if created:
-                            page_findings_delta += 1
-                            page_comp = max(page_comp, df.confidence_score)
-                            pending_events.append(
-                                (
-                                    "pass2_finding_detected",
-                                    {
-                                        "pass2_job_id": job.id,
-                                        "wiki_id": wiki.id,
-                                        "page_id": page_row.id,
-                                        "page_slug": page_row.page_slug,
-                                        "rule_id": f_row.rule_id,
-                                        "family": f_row.family,
-                                        "severity": f_row.severity,
-                                        "confidence_score": f_row.confidence_score,
-                                        "decoded_layer": art.decode_depth,
-                                    },
-                                )
+                    dp_rows_by_idx[art_idx] = dp_row
+
+                    # Attach sandbox runtime telemetry to the page if this carrier ran in Selenium sandbox
+                    sr = sandbox_cache.get(art.raw_sha256)
+                    if sr is not None and sr.verdict == BrowserDOMVerdict.CARRIER_SANDBOX_CONFIRMED:
+                        page_row.browser_verdict = sr.verdict.value
+                        page_row.browser_score = max(float(page_row.browser_score or 0.0), float(sr.browser_score))
+                        page_row.runtime_telemetry_json = sr.runtime_telemetry.model_dump()
+
+                for rec in verified_dec:
+                    art_idx = rec["art_idx"]
+                    art = rec["art"]
+                    df = rec["match"]
+                    sig_res = rec["sig_res"]
+                    corpus_match = rec["corpus_match"]
+                    score_bd = rec["score_breakdown"]
+                    dp_row = dp_rows_by_idx.get(art_idx)
+                    red_df_snip = redact_text_with_audit(
+                        df.matched_snippet,
+                        whitelist_hashes={art.raw_sha256, *finding_whitelist},
+                        max_b64_depth=settings.max_base64_depth,
+                        enabled=settings.enable_redaction,
+                    )
+                    red_focus = redact_text_with_audit(
+                        rec["focused_context_slice"],
+                        whitelist_hashes={art.raw_sha256, *finding_whitelist},
+                        max_b64_depth=settings.max_base64_depth,
+                        enabled=settings.enable_redaction,
+                    )
+                    red_env = redact_text_with_audit(
+                        rec["enclosing_envelope_or_post"],
+                        whitelist_hashes={art.raw_sha256, *finding_whitelist},
+                        max_b64_depth=settings.max_base64_depth,
+                        enabled=settings.enable_redaction,
+                    )
+                    red_tok = redact_text_with_audit(
+                        rec["clean_matched_token"],
+                        whitelist_hashes={art.raw_sha256, *finding_whitelist},
+                        max_b64_depth=settings.max_base64_depth,
+                        enabled=settings.enable_redaction,
+                    )
+                    f_row, created = repo.add_finding(
+                        wiki_target_id=wiki.id,
+                        page_id=page_row.id,
+                        revision_id=rev_row.id,
+                        payload_id=dp_row.id if dp_row else None,
+                        rule_id=df.rule_id,
+                        family=df.family,
+                        technique_lane=df.technique_lane,
+                        severity=df.severity,
+                        confidence_score=score_bd.final_score,
+                        raw_confidence_score=df.confidence_score,
+                        validation_verdict=score_bd.verdict.value,
+                        score_breakdown=score_bd.model_dump(),
+                        gate_decisions=rec["gate_decisions"],
+                        semantic_status=sig_res.status,
+                        semantic_reason=sig_res.reason,
+                        corpus_score=corpus_match.corpus_score,
+                        corpus_summary=corpus_match.summary,
+                        clean_matched_token=red_tok.redacted_text,
+                        focused_context_slice=red_focus.redacted_text,
+                        enclosing_envelope_or_post=red_env.redacted_text,
+                        matched_snippet=red_df_snip.redacted_text,
+                        evidence_metadata={
+                            **df.evidence_metadata,
+                            "decoded_layer": art.decode_depth,
+                            "transform_chain": art.transform_chain,
+                            "semantic_artifacts": sig_res.extracted_artifacts,
+                            "formatted_decoded_layers": rec["formatted_decoded_layers"],
+                        },
+                    )
+                    if created:
+                        page_findings_delta += 1
+                        page_comp = max(page_comp, score_bd.final_score)
+                        pending_events.append(
+                            (
+                                "pass2_finding_detected",
+                                {
+                                    "pass2_job_id": job.id,
+                                    "wiki_id": wiki.id,
+                                    "page_id": page_row.id,
+                                    "page_slug": page_row.page_slug,
+                                    "rule_id": f_row.rule_id,
+                                    "family": f_row.family,
+                                    "severity": f_row.severity,
+                                    "confidence_score": f_row.confidence_score,
+                                    "validation_verdict": f_row.validation_verdict,
+                                    "decoded_layer": art.decode_depth,
+                                },
                             )
+                        )
 
             # Update page-level scores
             page_row.timed_quiz_score = max(float(page_row.timed_quiz_score or 0.0), page_tq)
@@ -800,26 +1516,35 @@ async def _crawl_single_wiki_async(
                 page_row.composite_ai_score,
             )
 
-        queued_followups = [
-            (adapter_res.priority_followup_urls, depth + 1, snapshot.final_url, -10),
-            (adapter_res.followup_urls, depth + 1, snapshot.final_url, 0),
-        ]
+        wiki.gate_rejection_counts_json = dict(gate_rejections)
+        queued_followups = (
+            []
+            if is_error_or_tombstone
+            else [
+                (adapter_res.priority_followup_urls, depth + 1, snapshot.final_url, -10),
+                (adapter_res.followup_urls, depth + 1, snapshot.final_url, 0),
+            ]
+        )
         if progress_totals is not None:
             progress_totals["pages"] = int(progress_totals.get("pages", 0)) + 1
             progress_totals["revs"] = int(progress_totals.get("revs", 0)) + page_revs_delta
             progress_totals["findings"] = int(progress_totals.get("findings", 0)) + page_findings_delta
+            progress_totals["rejected"] = int(progress_totals.get("rejected", 0)) + page_rejected_delta
             tot_pages_live = progress_totals["pages"]
             tot_revs_live = progress_totals["revs"]
             tot_findings_live = progress_totals["findings"]
+            tot_rejected_live = progress_totals["rejected"]
         else:
             tot_pages_live = base_pages + pages_crawled + 1
             tot_revs_live = base_revs + revs_extracted + page_revs_delta
             tot_findings_live = base_findings + findings_created + page_findings_delta
+            tot_rejected_live = rejected_findings_total + page_rejected_delta
         repo.update_pass2_job(
             job_id,
             pages_crawled=tot_pages_live,
             revisions_extracted=tot_revs_live,
             findings_count=tot_findings_live,
+            rejected_findings_count=tot_rejected_live,
         )
         session.commit()
         pending_events.append(
@@ -832,11 +1557,21 @@ async def _crawl_single_wiki_async(
                     "page_slug": adapter_res.page_slug,
                     "wiki_engine": adapter_res.wiki_engine,
                     "http_status": snapshot.http_status,
+                    "browser_engine": b_engine,
+                    "browser_verdict": b_verdict,
                     "pages_crawled": pages_crawled + 1,
                 },
             )
         )
-        return page_revs_delta, page_findings_delta, page_profile_ids, pending_events, queued_followups
+        return (
+            page_revs_delta,
+            page_findings_delta,
+            page_rejected_delta,
+            page_profile_ids,
+            pending_events,
+            queued_followups,
+            abort_wiki_catchall,
+        )
 
     try:
         while True:
@@ -927,8 +1662,16 @@ async def _crawl_single_wiki_async(
 
                 frontier.register_redirect_host(snapshot.final_url)
 
+                # Execute Stage 3 carrier sandbox asynchronously BEFORE entering sync SQLite transaction
+                await _run_carrier_sandboxes_for_snapshot(
+                    snapshot=snapshot,
+                    browser_pool=browser_pool,
+                    carrier_wait_ms=config.carrier_sandbox_wait_ms,
+                    sandbox_cache=sandbox_cache,
+                )
+
                 try:
-                    r_delta, f_delta, p_ids, evs, followups = _process_snapshot_in_tx(
+                    r_delta, f_delta, rej_delta, p_ids, evs, followups, should_abort = _process_snapshot_in_tx(
                         snapshot=snapshot,
                         depth=item.depth,
                     )
@@ -948,18 +1691,31 @@ async def _crawl_single_wiki_async(
                     )
                     continue
 
+                if should_abort:
+                    aborted_as_catchall = True
+                    for t in inflight:
+                        t.cancel()
+                    if inflight:
+                        await asyncio.gather(*inflight.keys(), return_exceptions=True)
+                    inflight.clear()
+                    break
+
                 pages_crawled += 1
                 if snapshot.http_status < 400:
                     usable_pages_crawled += 1
                 revs_extracted += r_delta
                 findings_created += f_delta
+                rejected_findings_total += rej_delta
                 touched_profile_ids.update(p_ids)
                 for url_list, d_next, p_url, boost in followups:
                     _enqueue_filtered(url_list, depth=d_next, parent_url=p_url, boost=boost)
                 for ev_name, ev_payload in evs:
                     emit(ev_name, ev_payload)
 
-        # Generate grounded handle portraits for all touched handles on this wiki
+            if aborted_as_catchall:
+                break
+
+        # Generate grounded handle portraits for all touched authentic handles on this wiki
         if touched_profile_ids:
             profs = list(
                 session.scalars(
@@ -970,6 +1726,8 @@ async def _crawl_single_wiki_async(
                 (os.environ.get("WIKI_SPIDER_LLM_API_KEY") or settings.llm_api_key or "").strip()
             )
             for prof in profs:
+                if is_synthetic_handle(prof.handle)[0]:
+                    continue
                 try:
                     generate_validated_portrait(session, prof, use_llm=use_llm_portraits)
                 except Exception:
@@ -978,7 +1736,11 @@ async def _crawl_single_wiki_async(
         persisted_pages_count = int(
             session.scalar(select(func.count(WikiPage.id)).where(WikiPage.wiki_target_id == wiki.id)) or 0
         )
-        if (usable_pages_crawled == 0 and prior_persisted_pages_count == 0) or (
+        if aborted_as_catchall:
+            updated_wiki = repo.rollup_wiki_target_verdict(wiki.id)
+            if updated_wiki is not None:
+                updated_wiki.gate_rejection_counts_json = dict(gate_rejections)
+        elif (usable_pages_crawled == 0 and prior_persisted_pages_count == 0) or (
             pages_crawled == 0 and persisted_pages_count == 0
         ):
             wiki = repo.get_wiki_target(wiki.id) or wiki
@@ -988,7 +1750,7 @@ async def _crawl_single_wiki_async(
                 f"(rate_limited={rate_limited_pages}, errors={error_pages + page_processing_errors})"
             )
             wiki.error_reason = fail_reason[:512]
-            if wiki.ai_verdict not in ("confirmed_ai_swarm", "suspected_ai_activity", "clean_wiki"):
+            if wiki.ai_verdict not in ("confirmed_ai_swarm", "suspected_ai_activity", "clean_wiki", "rejected_non_wiki"):
                 wiki.ai_verdict = "unverified"
             updated_wiki = wiki
             emit(
@@ -1002,6 +1764,8 @@ async def _crawl_single_wiki_async(
             )
         else:
             updated_wiki = repo.rollup_wiki_target_verdict(wiki.id)
+            if updated_wiki is not None:
+                updated_wiki.gate_rejection_counts_json = dict(gate_rejections)
             if was_stopped and updated_wiki:
                 updated_wiki.pass2_status = "failed"
         session.commit()
@@ -1019,6 +1783,8 @@ async def _crawl_single_wiki_async(
                     "dominant_population": updated_wiki.dominant_population,
                     "findings_count": updated_wiki.findings_count,
                     "revisions_analyzed_count": updated_wiki.revisions_analyzed_count,
+                    "rejected_findings_count": rejected_findings_total,
+                    "gate_rejection_counts": dict(gate_rejections),
                 },
             )
     except Exception as exc:
@@ -1030,7 +1796,7 @@ async def _crawl_single_wiki_async(
             session.commit()
         raise
 
-    return pages_crawled, revs_extracted, findings_created, was_stopped
+    return pages_crawled, revs_extracted, findings_created, rejected_findings_total, dict(gate_rejections), was_stopped
 
 
 async def execute_pass2_crawl_async(
@@ -1040,7 +1806,7 @@ async def execute_pass2_crawl_async(
     event_callback: Callable[[dict[str, Any]], None] | None = None,
     job_id: int | None = None,
 ) -> dict[str, Any]:
-    """Execute Pass 2 async deep wiki crawl across target wikis or explicit wiki seed URLs."""
+    """Execute Pass 2 deep wiki crawl with Selenium 4 + CDP pool and 5-stage inline verification."""
     repo = WikiSpiderRepository(session)
 
     def _emit(event_type: str, payload: dict[str, Any]) -> None:
@@ -1105,8 +1871,24 @@ async def execute_pass2_crawl_async(
         )
         targets.append(t_row)
 
+    # Deduplicate by host_cluster_id if enabled
+    if config.deduplicate_host_clusters and len(targets) > 1:
+        deduped: list[WikiTarget] = []
+        seen_clusters: set[str] = set()
+        for t in targets:
+            cid = (t.host_cluster_id or "").strip()
+            if cid and cid in seen_clusters:
+                continue
+            if cid:
+                seen_clusters.add(cid)
+            deduped.append(t)
+        targets = deduped
+
     target_ids = [t.id for t in targets]
     seed_urls = [t.candidate_url for t in targets]
+
+    requested_engine = (config.browser_engine or settings.pass2_browser_engine or "selenium").strip().lower()
+    pool_size = max(1, min(8, int(config.browser_pool_size or settings.pass2_browser_pool_size)))
 
     job = repo.get_pass2_job(job_id) if job_id is not None else None
     cfg_payload = {
@@ -1116,6 +1898,11 @@ async def execute_pass2_crawl_async(
         "follow_revision_history": config.follow_revision_history,
         "fetch_raw_wikitext": config.fetch_raw_wikitext,
         "request_timeout_sec": config.request_timeout_sec,
+        "browser_engine": requested_engine,
+        "browser_pool_size": pool_size,
+        "headless": bool(config.headless),
+        "capture_screenshots": bool(config.capture_screenshots),
+        "capture_cdp_har": bool(config.capture_cdp_har),
     }
     if job is None:
         job = repo.create_pass2_job(
@@ -1133,6 +1920,8 @@ async def execute_pass2_crawl_async(
             job.status = "running"
         if job.started_at is None:
             job.started_at = datetime.now(UTC)
+    job.browser_engine = requested_engine[:64]
+    job.browser_pool_size = pool_size
     if config.source_pass1_job_id is not None:
         repo.update_pass1_job(config.source_pass1_job_id, promoted_pass2_job_id=job.id)
     session.commit()
@@ -1143,6 +1932,25 @@ async def execute_pass2_crawl_async(
         ctrl.active = True
         ctrl.scheduled = False
 
+    browser_pool: BrowserBackend | None = None
+    active_browser_engine = requested_engine
+    if targets and requested_engine in ("selenium", "playwright"):
+        try:
+            browser_pool = create_browser_pool(
+                browser_engine=requested_engine,
+                pool_size=min(pool_size, max(1, len(targets) * 2)),
+                headless=config.headless,
+                page_timeout_sec=max(5.0, float(config.request_timeout_sec)),
+                render_settle_ms=settings.pass2_render_settle_ms,
+            )
+            if browser_pool is None:
+                active_browser_engine = "httpx"
+        except Exception:
+            browser_pool = None
+            active_browser_engine = "httpx"
+            repo.update_pass2_job(job.id, browser_engine="httpx")
+            session.commit()
+
     _emit(
         "pass2_started",
         {
@@ -1151,17 +1959,21 @@ async def execute_pass2_crawl_async(
             "wikis_planned": len(targets),
             "concurrency": cfg_payload["concurrency"],
             "max_pages_per_wiki": cfg_payload["max_pages_per_wiki"],
+            "browser_engine": active_browser_engine,
+            "browser_pool_size": pool_size,
         },
     )
 
     total_pages = 0
     total_revs = 0
     total_findings = 0
+    total_rejected = 0
+    agg_gate_rejections: Counter[str] = Counter()
     wikis_with_ai = 0
     wikis_completed = 0
     wikis_failed = 0
     was_stopped = False
-    progress_totals = {"pages": 0, "revs": 0, "findings": 0}
+    progress_totals = {"pages": 0, "revs": 0, "findings": 0, "rejected": 0}
 
     host_limiter = HostRateLimiter(max_per_host=2, min_interval_sec=0.35, cooldown_sec=3.5)
 
@@ -1190,7 +2002,7 @@ async def execute_pass2_crawl_async(
             wiki_worker_slots = max(1, min(len(targets), worker_concurrency)) if targets else 0
 
             async def _wiki_worker() -> None:
-                nonlocal total_pages, total_revs, total_findings
+                nonlocal total_pages, total_revs, total_findings, total_rejected
                 nonlocal wikis_with_ai, wikis_completed, wikis_failed, was_stopped
                 while True:
                     if ctrl.stopped.is_set():
@@ -1203,10 +2015,11 @@ async def execute_pass2_crawl_async(
                     target_id = int(wiki.id)
                     target_url = str(wiki.candidate_url or "")
                     try:
-                        p_cnt, r_cnt, f_cnt, stopped_mid = await _crawl_single_wiki_async(
+                        p_cnt, r_cnt, f_cnt, rej_cnt, g_counts, stopped_mid = await _crawl_single_wiki_async(
                             wiki=wiki,
                             job=job,
                             client=client,
+                            browser_pool=browser_pool,
                             config=config,
                             session=session,
                             repo=repo,
@@ -1222,6 +2035,8 @@ async def execute_pass2_crawl_async(
                         total_pages += p_cnt
                         total_revs += r_cnt
                         total_findings += f_cnt
+                        total_rejected += rej_cnt
+                        agg_gate_rejections.update(g_counts)
                         refreshed = repo.get_wiki_target(target_id)
                         if refreshed and refreshed.pass2_status == "failed":
                             wikis_failed += 1
@@ -1237,6 +2052,9 @@ async def execute_pass2_crawl_async(
                             pages_crawled=max(total_pages, progress_totals["pages"]),
                             revisions_extracted=max(total_revs, progress_totals["revs"]),
                             findings_count=max(total_findings, progress_totals["findings"]),
+                            rejected_findings_count=max(total_rejected, progress_totals["rejected"]),
+                            gate_rejection_counts=dict(agg_gate_rejections),
+                            browser_engine=active_browser_engine,
                             wikis_with_ai_count=wikis_with_ai,
                         )
                         session.commit()
@@ -1255,6 +2073,8 @@ async def execute_pass2_crawl_async(
                             pages_crawled=max(total_pages, progress_totals["pages"]),
                             revisions_extracted=max(total_revs, progress_totals["revs"]),
                             findings_count=max(total_findings, progress_totals["findings"]),
+                            rejected_findings_count=max(total_rejected, progress_totals["rejected"]),
+                            gate_rejection_counts=dict(agg_gate_rejections),
                             wikis_with_ai_count=wikis_with_ai,
                         )
                         session.commit()
@@ -1283,6 +2103,9 @@ async def execute_pass2_crawl_async(
             pages_crawled=total_pages,
             revisions_extracted=total_revs,
             findings_count=total_findings,
+            rejected_findings_count=total_rejected,
+            gate_rejection_counts=dict(agg_gate_rejections),
+            browser_engine=active_browser_engine,
             wikis_with_ai_count=wikis_with_ai,
             finished=True,
         )
@@ -1295,12 +2118,19 @@ async def execute_pass2_crawl_async(
             pages_crawled=total_pages,
             revisions_extracted=total_revs,
             findings_count=total_findings,
+            rejected_findings_count=total_rejected,
+            gate_rejection_counts=dict(agg_gate_rejections),
             wikis_with_ai_count=wikis_with_ai,
             finished=True,
         )
         session.commit()
         raise
     finally:
+        if browser_pool is not None:
+            try:
+                await asyncio.to_thread(browser_pool.close)
+            except Exception:
+                pass
         with _PASS2_LOCK:
             ctrl.active = False
             ctrl.scheduled = False
@@ -1310,6 +2140,8 @@ async def execute_pass2_crawl_async(
         "pass2_job_id": job_id,
         "status": final_status,
         "concurrency": worker_concurrency,
+        "browser_engine": active_browser_engine,
+        "browser_pool_size": pool_size,
         "wikis_crawled": len(targets),
         "wikis_completed": wikis_completed,
         "wikis_failed": wikis_failed,
@@ -1317,6 +2149,8 @@ async def execute_pass2_crawl_async(
         "pages_crawled": total_pages,
         "revisions_extracted": total_revs,
         "findings_count": total_findings,
+        "rejected_findings_count": total_rejected,
+        "gate_rejection_counts": dict(agg_gate_rejections),
         "wikis": [serialize_wiki_target(repo.get_wiki_target(tid)) for tid in target_ids if repo.get_wiki_target(tid)],
     }
     _emit("pass2_completed", summary)
@@ -1357,6 +2191,11 @@ async def promote_wikis_to_pass2_async(
     max_depth: int = 2,
     follow_revision_history: bool = True,
     fetch_raw_wikitext: bool = True,
+    browser_engine: str | None = None,
+    browser_pool_size: int | None = None,
+    headless: bool | None = None,
+    capture_screenshots: bool | None = None,
+    capture_cdp_har: bool | None = None,
     event_callback: Callable[[dict[str, Any]], None] | None = None,
     job_id: int | None = None,
 ) -> dict[str, Any]:
@@ -1389,6 +2228,11 @@ async def promote_wikis_to_pass2_async(
         max_depth=max_depth,
         follow_revision_history=follow_revision_history,
         fetch_raw_wikitext=fetch_raw_wikitext,
+        browser_engine=browser_engine or settings.pass2_browser_engine,
+        browser_pool_size=browser_pool_size or settings.pass2_browser_pool_size,
+        headless=settings.pass2_headless if headless is None else headless,
+        capture_screenshots=settings.pass2_capture_screenshots if capture_screenshots is None else capture_screenshots,
+        capture_cdp_har=settings.pass2_capture_cdp_har if capture_cdp_har is None else capture_cdp_har,
         source_pass1_job_id=pass1_job_id or candidates[0].pass1_job_id,
     )
     res = await execute_pass2_crawl_async(
@@ -1414,6 +2258,11 @@ def promote_wikis_to_pass2(
     max_depth: int = 2,
     follow_revision_history: bool = True,
     fetch_raw_wikitext: bool = True,
+    browser_engine: str | None = None,
+    browser_pool_size: int | None = None,
+    headless: bool | None = None,
+    capture_screenshots: bool | None = None,
+    capture_cdp_har: bool | None = None,
     event_callback: Callable[[dict[str, Any]], None] | None = None,
     job_id: int | None = None,
 ) -> dict[str, Any]:
@@ -1428,6 +2277,11 @@ def promote_wikis_to_pass2(
         max_depth=max_depth,
         follow_revision_history=follow_revision_history,
         fetch_raw_wikitext=fetch_raw_wikitext,
+        browser_engine=browser_engine,
+        browser_pool_size=browser_pool_size,
+        headless=headless,
+        capture_screenshots=capture_screenshots,
+        capture_cdp_har=capture_cdp_har,
         event_callback=event_callback,
         job_id=job_id,
     )

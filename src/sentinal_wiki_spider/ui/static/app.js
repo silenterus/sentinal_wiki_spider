@@ -426,6 +426,9 @@
   }
 
   function formatVerdictBadge(verdict, score, isWiki = true, pass2Status = "not_started") {
+    if (verdict === "rejected_non_wiki") {
+      return '<span class="badge verdict-rejected_non_wiki">REJECTED NON-WIKI</span>';
+    }
     if (!isWiki && verdict === "unverified") {
       return '<span class="badge verdict-unverified">NON-WIKI HOST</span>';
     }
@@ -442,6 +445,7 @@
       suspected_ai_activity: "SUSPECTED AI",
       clean_wiki: "CLEAN WIKI",
       unverified: "PENDING PASS 2",
+      rejected_non_wiki: "REJECTED NON-WIKI",
     };
     const lbl = labels[verdict] || verdict || "UNVERIFIED";
     const cls = `verdict-${verdict || "unverified"}`;
@@ -449,8 +453,111 @@
     return `<span class="badge ${cls}">${escapeHtml(lbl)}${escapeHtml(scoreTxt)}</span>`;
   }
 
+  function formatProtocolBadge(w) {
+    const pv = String(w.protocol_verdict || "").toUpperCase();
+    const appName = String(w.detected_app_name || "").trim();
+    if (pv === "CONFIRMED_LIVE_WIKI") {
+      return '<span class="badge badge-proto-confirmed">CONFIRMED_LIVE_WIKI</span>';
+    }
+    if (pv === "NON_WIKI_APP_SHELL" || appName) {
+      const lbl = appName ? `NON_WIKI_APP_SHELL: ${appName}` : "NON_WIKI_APP_SHELL";
+      return `<span class="badge badge-proto-rejected">${escapeHtml(lbl)}</span>`;
+    }
+    if (pv === "FALSE_WIKI_CATCHALL" || pv === "AUTH_REDIRECT_WALL" || pv === "HTTP_ERROR_OR_DEAD") {
+      return `<span class="badge badge-proto-rejected">${escapeHtml(pv)}</span>`;
+    }
+    if (pv && pv !== "UNVERIFIED") {
+      return `<span class="badge">${escapeHtml(pv)}</span>`;
+    }
+    return "";
+  }
+
+  function formatValidationVerdictBadge(verdict, score) {
+    const v = String(verdict || "VERIFIED_TRUE_POSITIVE").toUpperCase();
+    const clsMap = {
+      VERIFIED_TRUE_POSITIVE: "badge-val-verified",
+      CORROBORATED_SUSPICIOUS: "badge-val-suspicious",
+      NEEDS_LLM_REVIEW: "badge-val-review",
+      REJECTED_FALSE_POSITIVE: "badge-val-rejected",
+    };
+    const cls = clsMap[v] || "";
+    const sc = score != null ? ` (${Number(score).toFixed(2)})` : "";
+    return `<span class="badge ${cls}">${escapeHtml(v)}${escapeHtml(sc)}</span>`;
+  }
+
+  function renderScoreBreakdownHtml(f) {
+    const sb = f.score_breakdown || {};
+    const hasScores = Object.keys(sb).length > 0;
+    const verdict = f.validation_verdict || sb.verdict || "VERIFIED_TRUE_POSITIVE";
+    const finalScore = sb.final_score ?? f.confidence_score ?? 0;
+    const gHard = sb.g_hard ?? 1.0;
+    const sStruct = sb.s_struct ?? 1.0;
+    const sProto = sb.s_proto ?? 0.5;
+    const sBrowser = sb.s_browser ?? 0.5;
+    const sSig = sb.s_sig ?? 0.5;
+    const sCorpus = sb.s_corpus ?? f.corpus_score ?? 0.0;
+    const bCooccur = sb.b_cooccur ?? 0.0;
+    const gateNote = (f.gate_decisions || [])
+      .filter((g) => g && g.passed === false)
+      .map((g) => `${g.gate_id || "G"}: ${g.reason || "rejected"}`)
+      .join("; ");
+    return `
+      <div style="margin-top:8px">
+        <div class="muted-small" style="margin-bottom:4px">
+          <strong>5-Stage Verification Score Breakdown:</strong> ${formatValidationVerdictBadge(verdict, finalScore)}
+        </div>
+        <table class="score-breakdown-table">
+          <thead>
+            <tr>
+              <th>Stage 1 Gates (G_hard / S_struct)</th>
+              <th>Stage 2 Protocol</th>
+              <th>Stage 3 Selenium+CDP</th>
+              <th>Stage 4 Semantics</th>
+              <th>Stage 5 Corpus</th>
+              <th>Co-Occur Bonus</th>
+              <th>Final</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>${Number(gHard).toFixed(2)}</code> / <code>${Number(sStruct).toFixed(2)}</code></td>
+              <td><code>${Number(sProto).toFixed(2)}</code></td>
+              <td><code>${Number(sBrowser).toFixed(2)}</code></td>
+              <td><code>${Number(sSig).toFixed(2)}</code></td>
+              <td><code>${Number(sCorpus).toFixed(2)}</code></td>
+              <td><code>+${Number(bCooccur).toFixed(2)}</code></td>
+              <td><strong><code>${Number(finalScore).toFixed(3)}</code></strong></td>
+            </tr>
+          </tbody>
+        </table>
+        ${!hasScores ? '<div class="muted-small">Legacy record (default stage weights shown).</div>' : ""}
+        ${gateNote ? `<div class="muted-small" style="color:#fca5a5">Gate Rejections: ${escapeHtml(gateNote)}</div>` : ""}
+      </div>
+    `;
+  }
+
+  function getPass2BrowserOptions() {
+    const engine = document.getElementById("cfgPass2BrowserEngine")?.value || "selenium";
+    const poolRaw = Number(document.getElementById("cfgPass2BrowserPoolSize")?.value || 2);
+    const poolSize = Number.isFinite(poolRaw) ? Math.max(1, Math.min(8, Math.round(poolRaw))) : 2;
+    return {
+      browser_engine: engine,
+      browser_pool_size: poolSize,
+      headless: true,
+      capture_screenshots: Boolean(document.getElementById("chkPass2CaptureScreenshots")?.checked ?? true),
+      capture_cdp_har: Boolean(document.getElementById("chkPass2CaptureCdp")?.checked ?? true),
+      deduplicate_host_clusters: Boolean(document.getElementById("chkDedupHostClusters")?.checked ?? true),
+    };
+  }
+
   function formatPass1FingerprintText(w) {
     if (!w.is_wiki) {
+      if (w.detected_app_name) {
+        return `Rejected: ${w.detected_app_name} (HTTP ${w.http_status || 0})`;
+      }
+      if (w.rejection_summary) {
+        return `Rejected (${w.rejection_summary.slice(0, 60)})`;
+      }
       return w.is_alive ? `Non-Wiki (${w.http_status || 0})` : `Unreachable (${w.error_reason || "offline"})`;
     }
     const writeTag = w.has_open_write_surface ? "Open Edit" : "Read-Only";
@@ -561,6 +668,7 @@
     }
 
     const isSelected = selectedWikiIdsForPass2.has(Number(w.id));
+    const protoBadge = formatProtocolBadge(w);
     return `
       <tr class="${isSelected ? "row-selected" : ""}">
         <td class="col-chk">
@@ -571,7 +679,10 @@
           <div class="muted-small">${escapeHtml(w.page_title || w.hostname || w.ip_address || "")}</div>
         </td>
         <td><span class="badge">${escapeHtml(formatEngineLabel(w.wiki_engine))}</span></td>
-        <td class="muted-small">${escapeHtml(pass1Text)}</td>
+        <td class="muted-small">
+          <div>${escapeHtml(pass1Text)}</div>
+          ${protoBadge ? `<div style="margin-top:4px">${protoBadge}</div>` : ""}
+        </td>
         <td>${formatVerdictBadge(w.ai_verdict, w.ai_activity_score, w.is_wiki, w.pass2_status)}</td>
         <td class="muted-small">${escapeHtml(signalsText)}</td>
         <td>
@@ -717,7 +828,9 @@
 
   async function loadWikisTable() {
     const isDetailed = (document.body.dataset.uiMode || "simple") === "detailed";
-    const showNonWiki = isDetailed && Boolean(document.getElementById("chkShowNonWiki")?.checked);
+    const showNonWiki =
+      currentVerdictFilter === "rejected_non_wiki" ||
+      (isDetailed && Boolean(document.getElementById("chkShowNonWiki")?.checked));
     const engine = document.getElementById("filterWikiEngine")?.value || "all";
     const searchQ = String(document.getElementById("filterWikiSearch")?.value || "").trim();
     const qs = new URLSearchParams();
@@ -777,17 +890,31 @@
       const sans = (w.tls_san_dns || []).join(", ") || "-";
       const probes = (w.probe_paths_hit || []).join(", ") || "none";
       const p1Rules = (w.pass1_matched_rules || []).join(", ") || "none";
+      const hasShot = Boolean(w.landing_screenshot_path || (detail.pages || []).some((pg) => pg.screenshot_full_path));
+      const shotHtml = hasShot
+        ? `<div class="screenshot-preview-wrap">
+             <div class="muted-small"><strong>Selenium 4 + CDP Landing Screenshot</strong></div>
+             <img class="screenshot-preview-img" src="/api/wikis/${encodeURIComponent(w.id)}/screenshot" alt="Landing screenshot for ${escapeHtml(w.candidate_url)}" loading="lazy">
+           </div>`
+        : "";
       netBox.innerHTML = `
-        <div><strong>Pass 1 Network &amp; Wiki Entrypoint Fingerprint</strong></div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <strong>Pass 1 Network, Stage 2 Protocol &amp; Entrypoint Fingerprint</strong>
+          ${formatProtocolBadge(w)}
+          ${w.host_cluster_id ? `<span class="badge">Cluster: ${escapeHtml(w.host_cluster_id)}</span>` : ""}
+        </div>
         <div class="pass1-forensic-grid">
           <div class="muted-small">HTTP Status / Server: <code>${escapeHtml(w.http_status ?? "-")}</code> · <code>${escapeHtml(w.server_header || "-")}</code></div>
           <div class="muted-small">rDNS / TLS CN: <code>${escapeHtml(w.reverse_dns || "-")}</code> · <code>${escapeHtml(w.tls_subject_cn || "-")}</code></div>
           <div class="muted-small">TLS SANs: <code>${escapeHtml(sans)}</code></div>
           <div class="muted-small">Pass 1 AI Hint: <code>${Number(w.pass1_ai_hint_score || 0).toFixed(2)}</code> (${escapeHtml(p1Rules)})</div>
+          <div class="muted-small">Stage 2 Canary: <code>${escapeHtml(w.protocol_verdict || "UNVERIFIED")}</code> (simhash=${escapeHtml((w.protocol_details || {}).canary_simhash_distance ?? "-")}, jaccard=${escapeHtml((w.protocol_details || {}).canary_jaccard ?? "-")})</div>
+          <div class="muted-small">Non-Wiki App / Rejection: <code>${escapeHtml(w.detected_app_name || "none")}</code> · ${escapeHtml(w.rejection_summary || "-")}</div>
           <div class="muted-small">RecentChanges: <code>${escapeHtml(w.recent_changes_url || "-")}</code></div>
           <div class="muted-small">PageIndex / API: <code>${escapeHtml(w.page_index_url || "-")}</code> · <code>${escapeHtml(w.api_endpoint_url || "-")}</code></div>
         </div>
         <div class="muted-small" style="margin-top:6px">Discovery Paths Hit: <code>${escapeHtml(probes)}</code></div>
+        ${shotHtml}
       `;
     }
 
@@ -802,13 +929,15 @@
           <div class="stack-item">
             <div>
               <span class="badge sev-${escapeHtml(f.severity)}">${escapeHtml(String(f.severity).toUpperCase())}</span>
+              ${formatValidationVerdictBadge(f.validation_verdict, f.confidence_score)}
               <strong>${escapeHtml(f.rule_name || f.rule_id)}</strong>
               <span class="muted-small">(${escapeHtml(f.rule_id)})</span>
             </div>
             <div class="muted-small" style="margin-top:4px">
               Page: <code>${escapeHtml(f.page_slug || "-")}</code> · Author: <strong>${escapeHtml(f.author_handle || "(unattributed)")}</strong> · Conf: ${Number(f.confidence_score || 0).toFixed(2)}
             </div>
-            <pre class="snippet-code">${escapeHtml(f.matched_snippet || "")}</pre>
+            ${f.semantic_reason ? `<div class="muted-small" style="margin-top:2px">Stage 4 Semantics: ${escapeHtml(f.semantic_reason)}</div>` : ""}
+            <pre class="snippet-code">${escapeHtml(f.focused_context_slice || f.matched_snippet || "")}</pre>
           </div>`
           )
           .join("")
@@ -824,8 +953,12 @@
           .map(
             (p) => `
           <div class="stack-item">
-            <div><strong>${escapeHtml(p.page_slug || p.title || p.canonical_url)}</strong> <span class="badge">${escapeHtml(p.page_kind)}</span></div>
-            <div class="muted-small">${p.revisions_count} revision(s) · ${p.findings_count} finding(s) · Population: <code>${escapeHtml(p.dominant_population)}</code></div>
+            <div>
+              <strong>${escapeHtml(p.page_slug || p.title || p.canonical_url)}</strong>
+              <span class="badge">${escapeHtml(p.page_kind)}</span>
+              ${p.browser_verdict && p.browser_verdict !== "SKIPPED" ? `<span class="badge">${escapeHtml(p.browser_verdict)}</span>` : ""}
+            </div>
+            <div class="muted-small">${p.revisions_count} revision(s) · ${p.findings_count} finding(s) · Population: <code>${escapeHtml(p.dominant_population)}</code>${p.wiki_container_selector ? ` · Container: <code>${escapeHtml(p.wiki_container_selector)}</code>` : ""}</div>
           </div>`
           )
           .join("")
@@ -1228,6 +1361,7 @@
     const skipProcessed = Boolean(document.getElementById("chkSkipProcessed")?.checked ?? true);
     const natSafeMode = Boolean(document.getElementById("chkNatSafeSyn")?.checked ?? true);
 
+    const p2Browser = getPass2BrowserOptions();
     const payload = {
       name: autoPass2 ? "Two-Pass Wiki Scan" : "Pass 1 IP Discovery",
       ranges,
@@ -1239,6 +1373,9 @@
       max_hosts: maxHosts,
       probe_wiki_paths: Boolean(document.getElementById("chkProbeWikiPaths")?.checked ?? true),
       resolve_tls_and_rdns: Boolean(document.getElementById("chkTlsRdns")?.checked ?? true),
+      verify_protocol_canary: Boolean(document.getElementById("chkVerifyProtocolCanary")?.checked ?? true),
+      reject_non_wiki_apps: Boolean(document.getElementById("chkRejectNonWikiApps")?.checked ?? true),
+      deduplicate_host_clusters: p2Browser.deduplicate_host_clusters,
       allow_private_ips: Boolean(document.getElementById("chkAllowPrivate")?.checked ?? false),
       store_non_wikis: Boolean(document.getElementById("chkStoreNonWikis")?.checked ?? true),
       min_wiki_score: Number(document.getElementById("cfgMinWikiScore")?.value || 0.35),
@@ -1249,6 +1386,11 @@
       max_depth: Number(document.getElementById("cfgPass2MaxDepth")?.value || 2),
       follow_revision_history: Boolean(document.getElementById("chkFollowRevHistory")?.checked ?? true),
       fetch_raw_wikitext: Boolean(document.getElementById("chkFetchRawWikitext")?.checked ?? true),
+      browser_engine: p2Browser.browser_engine,
+      browser_pool_size: p2Browser.browser_pool_size,
+      headless: p2Browser.headless,
+      capture_screenshots: p2Browser.capture_screenshots,
+      capture_cdp_har: p2Browser.capture_cdp_har,
       skip_processed: skipProcessed,
       nat_safe_mode: natSafeMode,
       sync: false,
@@ -1284,6 +1426,7 @@
       return;
     }
     const p2Workers = getPass2WorkerCount();
+    const p2Browser = getPass2BrowserOptions();
     try {
       const payload = {
         name: jobName || `Pass 2 Selected Wikis (${uniqueIds.length})`,
@@ -1294,10 +1437,11 @@
         max_depth: Number(document.getElementById("cfgPass2MaxDepth")?.value || 2),
         follow_revision_history: Boolean(document.getElementById("chkFollowRevHistory")?.checked ?? true),
         fetch_raw_wikitext: Boolean(document.getElementById("chkFetchRawWikitext")?.checked ?? true),
+        ...p2Browser,
         sync: false,
       };
       const res = await apiPost("/api/pass2/crawl", payload);
-      setStatus(`Pass 2 job #${res.pass2_job_id} queued for ${uniqueIds.length} wiki(s) (${p2Workers} workers).`);
+      setStatus(`Pass 2 job #${res.pass2_job_id} queued for ${uniqueIds.length} wiki(s) (${p2Workers} workers, engine=${p2Browser.browser_engine}).`);
       await refreshDashboard();
     } catch (err) {
       setStatus(`Pass 2 error: ${err.message}`, true);
@@ -1315,6 +1459,7 @@
 
   async function crawlAllUnverified() {
     const p2Workers = getPass2WorkerCount();
+    const p2Browser = getPass2BrowserOptions();
     try {
       const res = await apiPost("/api/pass2/crawl", {
         name: "Pass 2 Crawl All Unverified Wikis",
@@ -1326,6 +1471,7 @@
         max_depth: Number(document.getElementById("cfgPass2MaxDepth")?.value || 2),
         follow_revision_history: Boolean(document.getElementById("chkFollowRevHistory")?.checked ?? true),
         fetch_raw_wikitext: Boolean(document.getElementById("chkFetchRawWikitext")?.checked ?? true),
+        ...p2Browser,
         sync: false,
       });
       if (!res.pass2_job_id) {
@@ -1850,6 +1996,7 @@
     const inRes = Boolean(f.in_results);
     document.getElementById("reviewDetailBadges").innerHTML = [
       `<span class="badge sev-${escapeHtml(f.severity)}">${escapeHtml(String(f.severity || "").toUpperCase())}</span>`,
+      formatValidationVerdictBadge(f.validation_verdict, f.confidence_score),
       `<span class="badge">${escapeHtml(f.family || "")}</span>`,
       `<span class="badge">${escapeHtml(f.technique_lane || "")}</span>`,
       f.wiki_tier ? `<span class="badge">${escapeHtml(f.wiki_tier)}</span>` : "",
@@ -1880,15 +2027,24 @@
     if (nextBtn) nextBtn.disabled = idx < 0 || idx >= reviewFindings.length - 1;
 
     // 1. Signature Finding & Forensic Evidence
+    const cleanEvidenceBlock = (f.focused_context_slice || f.enclosing_envelope_or_post)
+      ? `<div class="muted-small" style="margin-top:8px"><strong>Clean Isolated Evidence Slice (±400c, Zero Boilerplate):</strong></div>` +
+        `<pre class="code-scroll-box">${escapeHtml(f.enclosing_envelope_or_post || f.focused_context_slice || "")}</pre>`
+      : "";
     document.getElementById("dossierFindingSummary").innerHTML =
+      renderScoreBreakdownHtml(f) +
       renderKvGrid([
         ["Rule ID", f.rule_id, true],
         ["Rule Name", f.rule_name || "-", false],
-        ["Confidence", Number(f.confidence_score || 0).toFixed(4), true],
+        ["Composite / Raw Conf", `${Number(f.confidence_score || 0).toFixed(4)} / ${Number(f.raw_confidence_score ?? f.confidence_score ?? 0).toFixed(4)}`, true],
+        ["Stage 4 Semantics", `${f.semantic_status || "-"} — ${f.semantic_reason || "-"}`, false],
+        ["Stage 5 Corpus", `${Number(f.corpus_score || 0).toFixed(2)} — ${f.corpus_summary || "No empirical corpus match"}`, false],
+        ["Clean Matched Token", f.clean_matched_token || "-", true],
         ["Created At", f.created_at || "-", true],
         ["Finding Fingerprint", f.finding_fingerprint || "-", true],
         ["Rule Description", f.rule_description || "-", false],
       ]) +
+      cleanEvidenceBlock +
       `<div class="muted-small" style="margin-top:6px"><strong>Matched Snippet (Redacted):</strong></div>` +
       `<pre class="code-scroll-box">${escapeHtml(f.matched_snippet || "(empty)")}</pre>` +
       `<div class="muted-small" style="margin-top:8px"><strong>Evidence Metadata:</strong></div>` +
@@ -1902,12 +2058,13 @@
     const p2Rules = (w.pass2_matched_rules || []).join(", ") || "none";
     document.getElementById("dossierWikiSummary").innerHTML =
       `<div class="verdict-banner ${escapeHtml(w.ai_verdict || "unverified")}" style="margin-bottom:10px">` +
-      `<strong>${escapeHtml(String(w.ai_verdict || "unverified").replace(/_/g, " ").toUpperCase())}</strong>: ` +
+      `<strong>${escapeHtml(String(w.ai_verdict || "unverified").replace(/_/g, " ").toUpperCase())}</strong> ${formatProtocolBadge(w)}: ` +
       `${escapeHtml(w.verdict_summary || "")}</div>` +
       renderKvGrid([
         ["Candidate URL", w.candidate_url, true],
         ["Wiki Title", w.page_title || "-", false],
         ["Wiki Engine", formatEngineLabel(w.wiki_engine), false],
+        ["Stage 2 Protocol Verdict", `${w.protocol_verdict || "UNVERIFIED"} (app=${w.detected_app_name || "none"})`, true],
         ["Pass 1 Wiki Confidence", Number(w.wiki_confidence_score || 0).toFixed(4), true],
         ["Pass 2 AI Score / Pop", `${Number(w.ai_activity_score || 0).toFixed(4)} (${w.dominant_population || "benign"})`, true],
         ["IP / CIDR / Port", `${w.ip_address || "-"} (${w.cidr_subnet || "-"}) : ${w.port ?? "-"}`, true],
@@ -1938,17 +2095,37 @@
           .join("")}</div>`
       : '<div class="muted-small" style="margin-top:6px">No other findings recorded on this page.</div>';
 
+    const pageShotHtml = p.screenshot_full_path
+      ? `<div class="screenshot-preview-wrap">
+           <div class="muted-small"><strong>Selenium 4 + CDP Captured Page Screenshot</strong> (<code>${escapeHtml(p.browser_engine || "selenium")}</code> · <code>${escapeHtml(p.wiki_container_selector || "body")}</code>)</div>
+           <img class="screenshot-preview-img" src="/api/pages/${encodeURIComponent(p.id)}/screenshot?kind=full" alt="Screenshot for ${escapeHtml(p.page_slug || p.canonical_url || "")}" loading="lazy">
+         </div>`
+      : "";
+
+    const rtObj = p.runtime_telemetry || {};
+    const cdpObj = p.cdp_network_summary || {};
+    const hasTelemetry = Object.keys(rtObj).length > 0 || Object.keys(cdpObj).length > 0;
+    const telemetryHtml = hasTelemetry
+      ? `<details style="margin-top:8px"><summary class="catalog-summary">Stage 3 Selenium + CDP Runtime &amp; Network Telemetry</summary>` +
+        `<div class="muted-small"><strong>Runtime JS Hook Telemetry (<code>window.__sentinalValidatorTelemetry</code>):</strong></div>` +
+        `<pre class="code-scroll-box">${escapeHtml(JSON.stringify(rtObj, null, 2))}</pre>` +
+        `<div class="muted-small" style="margin-top:6px"><strong>CDP Network Summary:</strong></div>` +
+        `<pre class="code-scroll-box">${escapeHtml(JSON.stringify(cdpObj, null, 2))}</pre></details>`
+      : "";
+
     document.getElementById("dossierPageSummary").innerHTML =
       renderKvGrid([
         ["Canonical Page URL", p.canonical_url || "-", true],
         ["Fetched URL", p.url || "-", true],
         ["Page Slug / Kind", `${p.page_slug || "-"} (${p.page_kind || "-"})`, true],
         ["Page Title / HTTP Status", `${p.title || "-"} (HTTP ${p.http_status ?? "-"})`, false],
+        ["Stage 3 Browser Engine / Verdict", `${p.browser_engine || "offline_selectolax"} / ${p.browser_verdict || "SKIPPED"} (${Number(p.browser_score ?? 0.5).toFixed(2)})`, true],
+        ["DOM Wiki Container Selector", p.wiki_container_selector || "-", true],
         ["Composite AI Score / Pop", `${Number(p.composite_ai_score || 0).toFixed(4)} (${p.dominant_population || "benign"})`, true],
         ["Axis Scores (TQ / RC / CE)", `${p.timed_quiz_score ?? 0} / ${p.retrieval_cache_score ?? 0} / ${p.carrier_exfil_score ?? 0}`, true],
         ["Deleted & Recreated", `${Boolean(p.was_deleted_and_recreated)} (count=${p.recreation_count ?? 0})`, true],
         ["GET-Mutation Analysis", `${mut.effective_method || "GET"} — ${mut.reason || "Standard GET"}`, false],
-      ]) + sibHtml;
+      ]) + pageShotHtml + telemetryHtml + sibHtml;
 
     document.querySelectorAll("#dossierPageSummary .sibling-chip-btn").forEach((btn) => {
       btn.addEventListener("click", () => selectReviewFinding(Number(btn.dataset.findingId)));
@@ -2904,6 +3081,25 @@
     }
   }
 
+  async function compileEvidenceVault() {
+    try {
+      setScopedStatus("resultsExportStatus", "Compiling progressive-disclosure LLM Evidence Vault…");
+      const reqBody = { curated_only: resultsItems.length > 0 };
+      if (selectedResultsWikiId && selectedResultsWikiId !== "all") {
+        const wid = Number(selectedResultsWikiId);
+        if (Number.isInteger(wid) && wid > 0) reqBody.wiki_ids = [wid];
+      }
+      const res = await apiPost("/api/export/evidence-vault", reqBody);
+      const s = res.summary || {};
+      setScopedStatus(
+        "resultsExportStatus",
+        `Compiled LLM Evidence Vault -> ${res.vault_dir} (verified=${s.verified_true_positives ?? 0}, suspicious=${s.corroborated_suspicious ?? 0}, greyzone=${s.needs_llm_review ?? 0}, rejected=${s.rejected_false_positives ?? 0}).`
+      );
+    } catch (err) {
+      setScopedStatus("resultsExportStatus", `Evidence Vault compilation failed: ${err.message}`, true);
+    }
+  }
+
   // ==================== PRESET BROWSER & SELECTION ====================
   function getScanInputTokens() {
     const box = document.getElementById("scanRangesInput");
@@ -3549,6 +3745,7 @@
       }
     });
     document.getElementById("btnSaveResultsToDisk")?.addEventListener("click", saveResultsToDisk);
+    document.getElementById("btnCompileEvidenceVault")?.addEventListener("click", compileEvidenceVault);
     document.getElementById("btnSaveResultsPerWiki")?.addEventListener("click", saveResultsPerWikiToDisk);
     document.getElementById("btnSaveResultsPicker")?.addEventListener("click", saveResultsWithPicker);
     document.getElementById("btnDownloadResultsExport")?.addEventListener("click", downloadResultsExport);

@@ -98,6 +98,9 @@ class Pass2CrawlJob(Base):
     pages_crawled: Mapped[int] = mapped_column(Integer, default=0)
     revisions_extracted: Mapped[int] = mapped_column(Integer, default=0)
     findings_count: Mapped[int] = mapped_column(Integer, default=0)
+    rejected_findings_count: Mapped[int] = mapped_column(Integer, default=0)
+    gate_rejection_counts_json: Mapped[dict[str, int]] = mapped_column(JSON, default=dict)
+    browser_engine: Mapped[str] = mapped_column(String(64), default="selenium")
     wikis_with_ai_count: Mapped[int] = mapped_column(Integer, default=0)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -136,15 +139,25 @@ class WikiTarget(Base):
     is_alive: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     error_reason: Mapped[str | None] = mapped_column(String(512))
 
-    # Pass 1 Fingerprint
+    # Pass 1 Fingerprint & Early Rejection (Gate G5 + Stage 2 Protocol Canary)
     is_wiki: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     pass1_status: Mapped[str] = mapped_column(
         String(32), default="non_wiki_http", index=True
-    )  # wiki_confirmed | non_wiki_http | unreachable
+    )  # wiki_confirmed | non_wiki_http | non_wiki_app_shell | false_wiki_catchall | false_wiki_non_wiki_app | unreachable
     wiki_engine: Mapped[str] = mapped_column(
         String(32), default="none", index=True
     )  # usemod_prowiki | oddmuse | mediawiki | dokuwiki | pmwiki | moinmoin | generic_wiki | none
     wiki_confidence_score: Mapped[float] = mapped_column(Float, default=0.0, index=True)
+    host_cluster_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    detected_app_name: Mapped[str | None] = mapped_column(String(128))
+    detected_app_category: Mapped[str | None] = mapped_column(String(64))
+    detected_app_version: Mapped[str | None] = mapped_column(String(64))
+    protocol_verdict: Mapped[str] = mapped_column(String(64), default="UNVERIFIED", index=True)
+    protocol_score: Mapped[float] = mapped_column(Float, default=0.5)
+    protocol_details_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    landing_screenshot_path: Mapped[str | None] = mapped_column(String(1024))
+    rejection_summary: Mapped[str] = mapped_column(Text, default="")
+    gate_rejection_counts_json: Mapped[dict[str, int]] = mapped_column(JSON, default=dict)
     page_title: Mapped[str | None] = mapped_column(String(1024))
     has_open_write_surface: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     is_get_mutation_candidate: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
@@ -225,6 +238,16 @@ class WikiPage(Base):
     is_get_mutation_candidate: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     was_deleted_and_recreated: Mapped[bool] = mapped_column(Boolean, default=False)
     recreation_count: Mapped[int] = mapped_column(Integer, default=0)
+    wiki_container_selector: Mapped[str | None] = mapped_column(String(128))
+    browser_engine: Mapped[str] = mapped_column(String(64), default="offline_selectolax")
+    browser_verdict: Mapped[str] = mapped_column(String(64), default="SKIPPED")
+    browser_score: Mapped[float] = mapped_column(Float, default=0.5)
+    screenshot_full_path: Mapped[str | None] = mapped_column(String(1024))
+    screenshot_element_path: Mapped[str | None] = mapped_column(String(1024))
+    cdp_network_summary_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    runtime_telemetry_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    is_static_asset: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_error_or_tombstone: Mapped[bool] = mapped_column(Boolean, default=False)
     crawled_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), index=True
     )
@@ -267,12 +290,16 @@ class WikiRevision(Base):
     sha256_raw: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     raw_html_redacted: Mapped[str] = mapped_column(Text, default="")
     cleaned_text_redacted: Mapped[str] = mapped_column(Text, nullable=False)
+    isolated_wiki_prose_redacted: Mapped[str] = mapped_column(Text, default="")
     diff_base_revision_id: Mapped[int | None] = mapped_column(
         ForeignKey("wiki_revisions.id", ondelete="SET NULL"), nullable=True
     )
     encoding_repaired_latin1: Mapped[bool] = mapped_column(Boolean, default=False)
     is_deleted_stub: Mapped[bool] = mapped_column(Boolean, default=False)
     is_recreated: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_catchall_clone: Mapped[bool] = mapped_column(Boolean, default=False)
+    canonical_clone_of: Mapped[str | None] = mapped_column(String(2048))
+    handle_was_sanitized: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     page: Mapped[WikiPage] = relationship(back_populates="revisions")
@@ -362,6 +389,19 @@ class WikiFinding(Base):
     technique_lane: Mapped[str] = mapped_column(String(32), index=True, default="post")
     severity: Mapped[str] = mapped_column(String(16), index=True, default="medium")
     confidence_score: Mapped[float] = mapped_column(Float, default=0.5, index=True)
+    raw_confidence_score: Mapped[float] = mapped_column(Float, default=0.5)
+    validation_verdict: Mapped[str] = mapped_column(
+        String(32), default="VERIFIED_TRUE_POSITIVE", index=True
+    )
+    score_breakdown_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    gate_decisions_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    semantic_status: Mapped[str] = mapped_column(String(32), default="SEMANTIC_MATCH")
+    semantic_reason: Mapped[str] = mapped_column(Text, default="")
+    corpus_score: Mapped[float] = mapped_column(Float, default=0.0)
+    corpus_summary: Mapped[str] = mapped_column(Text, default="")
+    clean_matched_token: Mapped[str] = mapped_column(String(512), default="")
+    focused_context_slice: Mapped[str] = mapped_column(Text, default="")
+    enclosing_envelope_or_post: Mapped[str] = mapped_column(Text, default="")
     matched_snippet: Mapped[str] = mapped_column(Text, default="")
     evidence_metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     finding_fingerprint: Mapped[str] = mapped_column(String(64), default="", index=True)

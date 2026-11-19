@@ -208,6 +208,10 @@ def analyze_handle_morphology(handle: str) -> tuple[bool, str | None]:
     """Return `(is_camelcase_swarm_pattern, cohort_tag)` for an author handle or page slug."""
     if not handle:
         return False, None
+    from sentinal_wiki_spider.forensics.handle_sanitizer import is_synthetic_handle
+
+    if is_synthetic_handle(handle)[0]:
+        return False, None
     is_camel = bool(CAMELCASE_HANDLE_OR_SLUG_RE.search(handle)) or (
         len(handle) >= 10
         and any(c.isupper() for c in handle[1:])
@@ -963,3 +967,11 @@ def evaluate_signatures(
                 )
 
     return findings
+
+
+SIGNATURE_RULE_MAP: dict[str, SignatureRule] = {r.rule_id: r for r in SIGNATURE_RULES}
+
+
+def get_signature_rule(rule_id: str) -> SignatureRule | None:
+    """Lookup a SignatureRule definition by its SIG_* identifier."""
+    return SIGNATURE_RULE_MAP.get(rule_id)
