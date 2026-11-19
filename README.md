@@ -206,7 +206,7 @@ Pass 2 renders HTML wiki pages through `SeleniumCDPWorkerPool` (with `hybrid`, `
 
 `execute_pass2_crawl_async()` crawls promoted `WikiTarget` records (or explicit `seed_urls`), converges multi-revision URLs onto one canonical `WikiPage` (`_canonical_wiki_page_url`), runs the forensic pipeline per isolated revision diff, persists `RedactionAudit`, `DecodedPayload`, `WikiFinding`, and `AgentHandleProfile` rows, refreshes downstream diffs when revisions arrive out of order (`refresh_page_revision_diffs`), and computes the site-level `WikiTarget.ai_verdict` (`rollup_wiki_target_verdict`):
 
-- **`confirmed_ai_swarm`**: `>= 1` `VERIFIED_TRUE_POSITIVE` finding (`S_final >= 0.80`), OR `>= 2` `CORROBORATED_SUSPICIOUS` findings across distinct technique lanes with `ai_activity_score >= 0.65`, OR `>= 1` active `high`/`critical` finding.
+- **`confirmed_ai_swarm`**: `>= 1` `VERIFIED_TRUE_POSITIVE` finding (`S_final >= 0.80`), OR `>= 2` `CORROBORATED_SUSPICIOUS` findings across distinct technique lanes with `ai_activity_score >= 0.65`.
 - **`suspected_ai_activity`**: `>= 1` active `CORROBORATED_SUSPICIOUS` or `NEEDS_LLM_REVIEW` finding (`0.25 <= S_final < 0.80`).
 - **`clean_wiki`**: Verified wiki target with `0` active findings after Pass 2 crawl.
 - **`rejected_non_wiki`**: Target ruled out by Gate `G5` non-wiki application fingerprinter, Stage 2 differential canary (`FALSE_WIKI_CATCHALL`), or Gate `G7` catch-all clone short-circuit.

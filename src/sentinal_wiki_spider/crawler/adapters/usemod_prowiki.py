@@ -29,6 +29,20 @@ AUTHOR_LINE_RE = re.compile(
 )
 
 
+def get_isolated_signoff_surface(snapshot: WikiPageSnapshot) -> str:
+    """Return isolated wiki prose for signoff extraction (never raw HTML visible_text/script chrome)."""
+    if snapshot.isolated_wiki_prose:
+        return snapshot.isolated_wiki_prose
+    raw_head = (snapshot.raw_html or "")[:1024].lstrip().lower()
+    is_html = (
+        "html" in (snapshot.content_type or "").lower()
+        or raw_head.startswith(("<!doctype", "<html", "<head", "<body", "<div", "<script"))
+    )
+    if is_html:
+        return ""
+    return snapshot.content_text or ""
+
+
 def extract_sanitized_signoff_author(text: str, *, fallback: str = "(unattributed)") -> str:
     """Extract the last valid non-synthetic `-- Handle` signoff from isolated wiki prose."""
     if not text:
@@ -166,7 +180,7 @@ class UseModProWikiAdapter(BaseWikiAdapter):
         rev_m = REVISION_PARAM_RE.search(snapshot.final_url)
         seq_num = int(rev_m.group(1)) if rev_m else None
 
-        prose_surface = snapshot.isolated_wiki_prose or snapshot.content_text or snapshot.visible_text
+        prose_surface = get_isolated_signoff_surface(snapshot)
         raw_author = q_dict.get("author") or q_dict.get("username") or ""
         author = "(unattributed)"
         if raw_author:

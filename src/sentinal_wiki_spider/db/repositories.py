@@ -1060,7 +1060,7 @@ class WikiSpiderRepository:
             else:
                 ai_score = round(min(0.62, max(0.32, max_conf * 0.72)), 4)
 
-            if verified_tp or (len(corroborated) >= 2 and len(corroborated_lanes) >= 2 and ai_score >= 0.65) or ai_score >= 0.65 or has_high_or_crit:
+            if verified_tp or (len(corroborated) >= 2 and len(corroborated_lanes) >= 2 and ai_score >= 0.65):
                 verdict = "confirmed_ai_swarm"
             elif ai_score >= 0.25 or active_findings:
                 verdict = "suspected_ai_activity"

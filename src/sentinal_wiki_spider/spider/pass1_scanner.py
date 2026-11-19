@@ -33,8 +33,11 @@ from sentinal_wiki_spider.crawler.pass2_orchestrator import promote_wikis_to_pas
 from sentinal_wiki_spider.db.models import Pass1Job, WikiTarget
 from sentinal_wiki_spider.db.repositories import Pass1ProcessedTracker, WikiSpiderRepository
 from sentinal_wiki_spider.forensics.noise_gates import (
+    ERROR_HTTP_STATUSES,
     LOGIN_AUTH_PATH_RE,
+    OAUTH_REDIRECT_HOST_RE,
     SOFT_404_TOMBSTONE_RE,
+    is_login_or_oauth_redirect_url,
 )
 from sentinal_wiki_spider.forensics.redactor import redact_text_with_audit
 from sentinal_wiki_spider.spider.app_fingerprints import (
@@ -133,15 +136,15 @@ def _is_valid_wiki_probe_response(
     reject_non_wiki_apps: bool = True,
 ) -> bool:
     status = int(resp.status_code)
-    if status >= 400:
+    if status >= 400 or status in ERROR_HTTP_STATUSES:
         return False
     body_text = resp.text or ""
     if is_rate_limited_response(status, body_text):
         return False
-    # Gate G4: Reject login / SSO redirect destinations (HTTP 30x, <meta refresh>, or JS location.href)
+    # Gate G4: Reject login / SSO / OAuth redirect destinations (HTTP 30x, <meta refresh>, or JS location.href)
     final_url = str(resp.url)
     final_path = safe_urlsplit(final_url).path or ""
-    if LOGIN_AUTH_PATH_RE.search(final_path):
+    if LOGIN_AUTH_PATH_RE.search(final_path) or is_login_or_oauth_redirect_url(final_url)[0]:
         return False
     head_slice = body_text[:8192]
     for redir_re in (_META_REFRESH_URL_RE, _JS_LOCATION_REDIRECT_RE):
@@ -149,7 +152,11 @@ def _is_valid_wiki_probe_response(
         if m_redir:
             redir_target = m_redir.group(1).strip()
             redir_path = safe_urlsplit(redir_target).path or redir_target
-            if LOGIN_AUTH_PATH_RE.search(redir_path):
+            if (
+                LOGIN_AUTH_PATH_RE.search(redir_path)
+                or OAUTH_REDIRECT_HOST_RE.search(redir_target)
+                or is_login_or_oauth_redirect_url(redir_target)[0]
+            ):
                 return False
     if "api.php" in subpath.lower():
         return _is_valid_api_probe_response(resp)
@@ -1000,7 +1007,7 @@ async def _probe_single_endpoint(
         pri_vhost = hostname or (hosts[0] if hosts else "")
         pri_url = endpoint.seed_url or f"{_build_base_url(eff_scheme, pri_vhost or None)}/"
         req_url = endpoint.seed_url or f"{_build_base_url(eff_scheme, hostname or None)}/"
-        hdrs: dict[str, str] = {"User-Agent": "SentinalWikiSpider/0.1"}
+        hdrs: dict[str, str] = {"User-Agent": "SentinalWikiSpider/0.2"}
         default_p = 443 if eff_scheme == "https" else 80
         if pri_vhost and not hostname and not endpoint.seed_url:
             hdrs["Host"] = pri_vhost if endpoint.port == default_p else f"{pri_vhost}:{endpoint.port}"
@@ -1127,6 +1134,7 @@ async def _probe_single_endpoint(
             discovered_urls.append(joined)
 
     # 4. Probe WIKI_DISCOVERY_PATHS (scoped when seed_url targets an explicit subpath)
+    cached_probe_responses: dict[str, httpx.Response] = {}
     if config.probe_wiki_paths:
         seed_path = safe_urlsplit(endpoint.seed_url).path.rstrip("/") if endpoint.seed_url else ""
         seed_scope_prefix = ""
@@ -1207,6 +1215,9 @@ async def _probe_single_endpoint(
                 root_body_norm=root_body_norm,
                 reject_non_wiki_apps=config.reject_non_wiki_apps,
             ):
+                cached_probe_responses[p_req] = p_resp
+                cached_probe_responses[p_display] = p_resp
+                cached_probe_responses[subpath] = p_resp
                 probe_paths_hit.append(subpath)
                 if p_display not in discovered_urls:
                     discovered_urls.append(p_display)
@@ -1333,6 +1344,7 @@ async def _probe_single_endpoint(
             recent_changes_url=fp.recent_changes_url,
             api_endpoint_url=fp.api_endpoint_url,
             entry_response=best_resp if (fp.recent_changes_url or candidate_url) == best_url else None,
+            cached_responses=cached_probe_responses or None,
             request_origin=base_req if (primary_vhost and not hostname and not endpoint.seed_url) else None,
         )
         protocol_verdict = proto_res.verdict.value
@@ -1690,6 +1702,7 @@ async def execute_pass1_scan_async(
             heapq.heappush(ahead_heap, seq_idx)
 
     tracker = Pass1ProcessedTracker(session)
+    subnet_sha_clusters: dict[tuple[str, str], str] = {}
 
     def _record_probe_outcome(res: dict[str, Any] | None) -> None:
         nonlocal endpoints_probed, live_hosts_found, wikis_confirmed
@@ -1701,6 +1714,28 @@ async def execute_pass1_scan_async(
         is_wiki_flag = bool(res.get("is_wiki"))
         if not config.store_non_wikis and not is_wiki_flag:
             return
+        # Secondary host cluster consolidation (§5.4): unify targets on the same /24 returning identical root sha256
+        res_cidr = str(res.get("cidr_subnet") or "")
+        res_cid = str(res.get("host_cluster_id") or "")
+        if res_cidr and res_cid and ":" in res_cid:
+            sha_part = res_cid.rsplit(":", 1)[-1]
+            snip_len = len(str(res.get("response_snippet_redacted") or ""))
+            if len(sha_part) == 16 and snip_len >= 64:
+                key = (res_cidr, sha_part)
+                existing_cid = subnet_sha_clusters.get(key)
+                if existing_cid is None:
+                    db_match = session.scalar(
+                        select(WikiTarget.host_cluster_id)
+                        .where(
+                            WikiTarget.cidr_subnet == res_cidr,
+                            WikiTarget.host_cluster_id.like(f"%:{sha_part}"),
+                        )
+                        .limit(1)
+                    )
+                    existing_cid = str(db_match) if db_match else res_cid
+                    subnet_sha_clusters[key] = existing_cid
+                if existing_cid and existing_cid != res_cid:
+                    res = {**res, "host_cluster_id": existing_cid}
         row = repo.upsert_wiki_target(pass1_job_id=active_job_id, **res)
         row_id = int(row.id)
         if len(discovered_target_ids) < 10_000:

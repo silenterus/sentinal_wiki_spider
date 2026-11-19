@@ -13,7 +13,10 @@ from sentinal_wiki_spider.crawler.adapters.base import (
     infer_wiki_page_kind,
     resolve_cgi_wiki_page_slug,
 )
-from sentinal_wiki_spider.crawler.adapters.usemod_prowiki import extract_sanitized_signoff_author
+from sentinal_wiki_spider.crawler.adapters.usemod_prowiki import (
+    extract_sanitized_signoff_author,
+    get_isolated_signoff_surface,
+)
 from sentinal_wiki_spider.crawler.extractor import WikiPageSnapshot
 from sentinal_wiki_spider.crawler.frontier import safe_urljoin, safe_urlsplit
 from sentinal_wiki_spider.forensics.handle_sanitizer import sanitize_author_handle
@@ -56,7 +59,7 @@ class DokuPmMoinWikiAdapter(BaseWikiAdapter):
         rev_str = q_dict.get("rev") or q_dict.get("revision") or q_dict.get("version") or ""
         seq_num = int(rev_str) if rev_str.isdigit() else None
 
-        prose_surface = snapshot.isolated_wiki_prose or snapshot.content_text or snapshot.visible_text
+        prose_surface = get_isolated_signoff_surface(snapshot)
         raw_author = q_dict.get("author") or q_dict.get("user") or ""
         author = "(wiki-editor)"
         if raw_author:

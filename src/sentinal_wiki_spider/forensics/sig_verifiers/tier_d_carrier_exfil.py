@@ -451,7 +451,7 @@ def _is_external_exfil_destination(arg_expr: str, target_hosts: set[str], *, in_
             return False, "same_origin_relative_path"
         if url_val.startswith(("http://", "https://", "//")):
             norm = f"https:{url_val}" if url_val.startswith("//") else url_val
-            host = (urlsplit(norm).hostname or "").lower().lstrip("www.")
+            host = (urlsplit(norm).hostname or "").lower().removeprefix("www.")
             if not host or host in target_hosts:
                 return False, "same_origin_url"
             return True, f"cross_origin_url:{host}"
@@ -481,7 +481,7 @@ def verify_sig_send_beacon_no_cors_leak(ctx: VerificationContext) -> SigVerifica
         )
 
     target_hosts = {
-        h.lower().lstrip("www.")
+        h.lower().removeprefix("www.")
         for h in (
             ctx.target.hostname,
             urlsplit(ctx.target.wiki_url).hostname or "",

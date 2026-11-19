@@ -14,7 +14,10 @@ from sentinal_wiki_spider.crawler.adapters.base import (
     infer_wiki_page_kind,
     parse_timestamp_text,
 )
-from sentinal_wiki_spider.crawler.adapters.usemod_prowiki import extract_sanitized_signoff_author
+from sentinal_wiki_spider.crawler.adapters.usemod_prowiki import (
+    extract_sanitized_signoff_author,
+    get_isolated_signoff_surface,
+)
 from sentinal_wiki_spider.crawler.extractor import WikiPageSnapshot
 from sentinal_wiki_spider.crawler.frontier import safe_urlsplit
 from sentinal_wiki_spider.forensics.handle_sanitizer import sanitize_author_handle
@@ -213,18 +216,19 @@ class MediaWikiAdapter(BaseWikiAdapter):
             body_for_diff = (
                 snapshot.isolated_wiki_prose or snapshot.content_text or snapshot.visible_text or snapshot.combined_text
             )
+            signoff_surface = get_isolated_signoff_surface(snapshot)
             raw_author = q_dict.get("user") or mw_user or ""
             author = "(mediawiki-editor)"
             if raw_author:
                 san, _, _ = sanitize_author_handle(raw_author)
                 author = san or "(mediawiki-editor)"
             if author == "(mediawiki-editor)":
-                m_attr = re.search(r"(?:Author|Editor|User):\s*([A-Za-z0-9_.-]{2,40})", body_for_diff)
+                m_attr = re.search(r"(?:Author|Editor|User):\s*([A-Za-z0-9_.-]{2,40})", signoff_surface)
                 if m_attr:
                     san, _, _ = sanitize_author_handle(m_attr.group(1))
                     author = san or "(mediawiki-editor)"
                 if author == "(mediawiki-editor)":
-                    author = extract_sanitized_signoff_author(body_for_diff, fallback="(mediawiki-editor)")
+                    author = extract_sanitized_signoff_author(signoff_surface, fallback="(mediawiki-editor)")
             revisions = [
                 ExtractedRevisionRecord(
                     page_slug=page_slug,

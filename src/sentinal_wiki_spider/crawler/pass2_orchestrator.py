@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import os
@@ -62,6 +63,7 @@ from sentinal_wiki_spider.forensics.decoder import (
 from sentinal_wiki_spider.forensics.diff_engine import extract_post_from_revision
 from sentinal_wiki_spider.forensics.handle_sanitizer import is_synthetic_handle, sanitize_author_handle
 from sentinal_wiki_spider.forensics.noise_gates import (
+    ERROR_HTTP_STATUSES,
     check_g3_http_status_and_tombstone,
     is_static_asset_url,
     is_url_unquote_only_chain,
@@ -383,6 +385,16 @@ def _extract_json_batch_revision_texts(raw_text: str) -> list[str]:
     return texts
 
 
+_B64_BLOB_HINT_RE = re.compile(r"[A-Za-z0-9+/_-]{48,}={0,2}")
+_INLINE_TIER_D_SANDBOX_RE = re.compile(
+    r"(?:XMLHttpRequest\.prototype\.(?:open|send)|window\.fetch\s*=|navigator\.sendBeacon\s*\(|"
+    r"window\.(?:umx|__fycb|__baxia__)\b|baxiaCommon\.js|awsc\.js|sg-wum\.alibaba\.com/w/wu\.json|"
+    r"width\s*:\s*2px\s*;\s*height\s*:\s*2px|uqpopup|iframeprobe)",
+    re.IGNORECASE,
+)
+_INLINE_SCRIPT_BLOCK_RE = re.compile(r"<script\b[^>]*>([\s\S]{10,16000}?)</script>", re.IGNORECASE)
+
+
 async def _run_carrier_sandboxes_for_snapshot(
     *,
     snapshot: WikiPageSnapshot,
@@ -390,7 +402,7 @@ async def _run_carrier_sandboxes_for_snapshot(
     carrier_wait_ms: int,
     sandbox_cache: dict[str, BrowserVerificationResult],
 ) -> None:
-    """Execute any decoded JS/HTML carrier payloads in the network-intercepted Selenium sandbox."""
+    """Execute any decoded or inline Tier-D JS/HTML carrier payloads in the network-intercepted Selenium sandbox."""
     if browser_pool is None:
         return
     surfaces: list[str] = []
@@ -406,36 +418,75 @@ async def _run_carrier_sandboxes_for_snapshot(
         "base64",
         "httpbin.org",
         "httpbun.com",
+        "pie.dev",
+        "nghttp2.org",
         "atob(",
+        "buffer.from(",
         "data:text/html",
         "data:application/javascript",
         "data:text/javascript",
     )
+    ran_decoded_sandbox = False
     for text_surface in surfaces:
         low_surface = text_surface.lower()
-        if not any(tok in low_surface for tok in carrier_hints):
-            continue
-        artifacts = decode_recursive_payloads(
-            text_surface,
-            max_b64_depth=settings.max_base64_depth,
-            max_unquote_depth=settings.max_url_unquote_depth,
-        )
-        for art in artifacts:
-            if is_url_unquote_only_chain(art.transform_chain):
+        if any(tok in low_surface for tok in carrier_hints) or _B64_BLOB_HINT_RE.search(text_surface):
+            artifacts = decode_recursive_payloads(
+                text_surface,
+                max_b64_depth=settings.max_base64_depth,
+                max_unquote_depth=settings.max_url_unquote_depth,
+            )
+            for art in artifacts:
+                if is_url_unquote_only_chain(art.transform_chain):
+                    continue
+                is_known_carrier = any(m in (art.transform_chain or "").lower() for m in _CARRIER_CHAIN_MARKERS)
+                if not (art.contains_executable_js or art.contains_antibot_harness or is_known_carrier):
+                    continue
+                if art.raw_sha256 in sandbox_cache:
+                    ran_decoded_sandbox = True
+                    continue
+                try:
+                    s_res = await asyncio.to_thread(
+                        browser_pool.execute_carrier_sandbox,
+                        art.decoded_text,
+                        wait_ms=carrier_wait_ms,
+                        capture_screenshot=False,
+                    )
+                    sandbox_cache[art.raw_sha256] = s_res
+                    ran_decoded_sandbox = True
+                except Exception:
+                    continue
+
+    # §7.4: Also sandbox inline Tier-D JS/HTML snippets in wiki prose when no Base64 carrier already ran
+    inline_key = f"inline:{snapshot.dom_sha256}"
+    if not ran_decoded_sandbox and inline_key not in sandbox_cache:
+        for text_surface in surfaces:
+            if not _INLINE_TIER_D_SANDBOX_RE.search(text_surface):
                 continue
-            is_known_carrier = any(m in (art.transform_chain or "").lower() for m in _CARRIER_CHAIN_MARKERS)
-            if not (art.contains_executable_js or art.contains_antibot_harness or is_known_carrier):
+            scripts = _INLINE_SCRIPT_BLOCK_RE.findall(text_surface)
+            candidate_js = "\n".join(scripts).strip() if scripts else text_surface.strip()
+            if not candidate_js or len(candidate_js) > 32000:
+                candidate_js = candidate_js[:32000]
+            if not re.search(
+                r"(?:XMLHttpRequest|fetch\s*\(|sendBeacon|window\.open|createElement|window\.(?:umx|__fycb|__baxia__))",
+                candidate_js,
+                re.IGNORECASE,
+            ):
                 continue
-            if art.raw_sha256 in sandbox_cache:
-                continue
+            payload_key = f"inline_sha:{hashlib.sha256(candidate_js.encode('utf-8', errors='replace')).hexdigest()}"
+            cached = sandbox_cache.get(payload_key)
+            if cached is not None:
+                sandbox_cache[inline_key] = cached
+                break
             try:
                 s_res = await asyncio.to_thread(
                     browser_pool.execute_carrier_sandbox,
-                    art.decoded_text,
+                    candidate_js,
                     wait_ms=carrier_wait_ms,
                     capture_screenshot=False,
                 )
-                sandbox_cache[art.raw_sha256] = s_res
+                sandbox_cache[payload_key] = s_res
+                sandbox_cache[inline_key] = s_res
+                break
             except Exception:
                 continue
 
@@ -562,8 +613,8 @@ def _verify_and_score_revision_candidates(
     ]
     decoded_carrier_texts = [txt for _ch, txt in decoded_carrier_layers]
 
-    # Pick strongest sandbox result for this revision (if any carrier ran in Selenium sandbox)
-    rev_sandbox_res: BrowserVerificationResult | None = None
+    # Pick strongest sandbox result for this revision (if any decoded or inline carrier ran in Selenium sandbox)
+    rev_sandbox_res: BrowserVerificationResult | None = sandbox_cache.get(f"inline:{snapshot.dom_sha256}")
     for art in decoded_artifacts:
         sr = sandbox_cache.get(art.raw_sha256)
         if sr is not None:
@@ -951,7 +1002,7 @@ async def _crawl_single_wiki_async(
             or (wiki.protocol_verdict == "CONFIRMED_LIVE_WIKI")
             or adapter_res.wiki_engine in ("mediawiki", "usemod_prowiki", "oddmuse", "dokuwiki", "pmwiki", "moinmoin")
         )
-        is_non_wiki_app = bool(app_matches and not is_authentic_wiki)
+        is_non_wiki_app = bool(app_matches and app_matches[0].confidence >= 0.70 and not is_authentic_wiki)
 
         if is_non_wiki_app:
             top_app = app_matches[0]
@@ -1750,6 +1801,8 @@ async def _crawl_single_wiki_async(
                     snapshot.raw_html,
                 ):
                     error_pages += 1
+                    if snapshot.http_status in ERROR_HTTP_STATUSES or snapshot.http_status >= 500:
+                        gate_rejections["G3_HTTP_STATUS_AND_TOMBSTONE_GATE"] += 1
                     emit(
                         "pass2_page_error",
                         {
@@ -1903,6 +1956,8 @@ async def _crawl_single_wiki_async(
                 f"(rate_limited={rate_limited_pages}, errors={error_pages + page_processing_errors})"
             )
             wiki.error_reason = fail_reason[:512]
+            if gate_rejections:
+                wiki.gate_rejection_counts_json = dict(gate_rejections)
             if wiki.ai_verdict not in ("confirmed_ai_swarm", "suspected_ai_activity", "clean_wiki", "rejected_non_wiki"):
                 wiki.ai_verdict = "unverified"
             updated_wiki = wiki
@@ -2024,7 +2079,8 @@ async def execute_pass2_crawl_async(
         )
         targets.append(t_row)
 
-    # Deduplicate by host_cluster_id if enabled (preferring HTTPS + hostname over HTTP/bare IP)
+    # Deduplicate by host_cluster_id if enabled (preferring HTTPS + hostname over HTTP/bare IP) & link alias targets
+    cluster_aliases_by_primary: dict[int, list[int]] = {}
     if config.deduplicate_host_clusters and len(targets) > 1:
         ordered_targets = sorted(
             targets,
@@ -2036,13 +2092,21 @@ async def execute_pass2_crawl_async(
             ),
         )
         deduped: list[WikiTarget] = []
-        seen_clusters: set[str] = set()
+        primary_by_cluster: dict[str, WikiTarget] = {}
         for t in ordered_targets:
             cid = (t.host_cluster_id or "").strip()
-            if cid and cid in seen_clusters:
+            if cid and cid in primary_by_cluster:
+                primary = primary_by_cluster[cid]
+                cluster_aliases_by_primary.setdefault(int(primary.id), []).append(int(t.id))
+                p_det = dict(t.protocol_details_json or {})
+                p_det["canonical_cluster_target_id"] = int(primary.id)
+                p_det["canonical_cluster_url"] = str(primary.candidate_url or "")
+                t.protocol_details_json = p_det
+                if t.pass2_status not in ("completed", "rejected_catchall"):
+                    t.pass2_status = "clustered_alias"
                 continue
             if cid:
-                seen_clusters.add(cid)
+                primary_by_cluster[cid] = t
             deduped.append(t)
         targets = deduped
 
@@ -2199,6 +2263,15 @@ async def execute_pass2_crawl_async(
                         total_rejected += rej_cnt
                         agg_gate_rejections.update(g_counts)
                         refreshed = repo.get_wiki_target(target_id)
+                        if refreshed is not None and target_id in cluster_aliases_by_primary:
+                            for alias_id in cluster_aliases_by_primary[target_id]:
+                                alias_row = repo.get_wiki_target(alias_id)
+                                if alias_row is not None and alias_row.pass2_status == "clustered_alias":
+                                    alias_row.ai_verdict = refreshed.ai_verdict
+                                    alias_row.ai_activity_score = refreshed.ai_activity_score
+                                    alias_row.dominant_population = refreshed.dominant_population
+                                    alias_row.pass2_matched_rules_json = list(refreshed.pass2_matched_rules_json or [])
+                                    alias_row.last_crawled_at = refreshed.last_crawled_at
                         if refreshed and refreshed.pass2_status == "failed":
                             wikis_failed += 1
                         else:

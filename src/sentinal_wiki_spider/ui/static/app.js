@@ -473,18 +473,24 @@
     return (
       `<div style="margin-top:8px"><div class="muted-small"><strong>Beautified Decoded JS / HTML Carriers (${valid.length}):</strong></div>` +
       valid
-        .map(
-          (ly) => `
+        .map((ly, idx) => {
+          const layerNum = ly.layer_index ?? ly.layer_num ?? (idx + 1);
+          const lang = ly.extension || ly.language || "txt";
+          const isBeautified = Boolean(ly.beautified || lang === "js" || lang === "html");
+          const urls = Array.isArray(ly.extracted_urls) ? ly.extracted_urls : [];
+          return `
           <div class="stack-item payload-tree-item" style="margin-top:6px">
             <div>
-              <span class="badge">Layer ${escapeHtml(ly.layer_num ?? 1)}</span>
+              <span class="badge">Layer ${escapeHtml(layerNum)}</span>
               <code>${escapeHtml(ly.transform_chain || "base64")}</code>
-              <span class="badge">${escapeHtml(ly.language || "js")}</span>
-              ${ly.beautified ? '<span class="badge badge-proto-confirmed">BEAUTIFIED</span>' : ""}
+              <span class="badge">${escapeHtml(lang)}</span>
+              ${ly.filename ? `<span class="muted-small"><code>${escapeHtml(ly.filename)}</code></span>` : ""}
+              ${isBeautified ? '<span class="badge badge-proto-confirmed">BEAUTIFIED</span>' : ""}
             </div>
+            ${urls.length ? `<div class="muted-small" style="margin-top:3px">Extracted URLs: ${escapeHtml(urls.slice(0, 6).join(", "))}</div>` : ""}
             <pre class="code-scroll-box">${escapeHtml(ly.formatted_text || "")}</pre>
-          </div>`
-        )
+          </div>`;
+        })
         .join("") +
       `</div>`
     );
@@ -496,8 +502,11 @@
     if (pv === "CONFIRMED_LIVE_WIKI") {
       return '<span class="badge badge-proto-confirmed">CONFIRMED_LIVE_WIKI</span>';
     }
-    if (pv === "NON_WIKI_APP_SHELL" || appName) {
-      const lbl = appName ? `NON_WIKI_APP_SHELL: ${appName}` : "NON_WIKI_APP_SHELL";
+    if (pv === "LIKELY_WIKI_PARTIAL") {
+      return '<span class="badge badge-val-suspicious">LIKELY_WIKI_PARTIAL</span>';
+    }
+    if (pv === "NON_WIKI_APP_SHELL" || pv === "FALSE_WIKI_NON_WIKI_APP" || appName) {
+      const lbl = appName ? `NON_WIKI_APP_SHELL: ${appName}` : pv || "NON_WIKI_APP_SHELL";
       return `<span class="badge badge-proto-rejected">${escapeHtml(lbl)}</span>`;
     }
     if (pv === "FALSE_WIKI_CATCHALL" || pv === "AUTH_REDIRECT_WALL" || pv === "HTTP_ERROR_OR_DEAD") {
@@ -949,7 +958,7 @@
           <div class="muted-small">rDNS / TLS CN: <code>${escapeHtml(w.reverse_dns || "-")}</code> · <code>${escapeHtml(w.tls_subject_cn || "-")}</code></div>
           <div class="muted-small">TLS SANs: <code>${escapeHtml(sans)}</code></div>
           <div class="muted-small">Pass 1 AI Hint: <code>${Number(w.pass1_ai_hint_score || 0).toFixed(2)}</code> (${escapeHtml(p1Rules)})</div>
-          <div class="muted-small">Stage 2 Canary: <code>${escapeHtml(w.protocol_verdict || "UNVERIFIED")}</code> (simhash=${escapeHtml((w.protocol_details || {}).canary_simhash_distance ?? "-")}, jaccard=${escapeHtml((w.protocol_details || {}).canary_jaccard ?? "-")})</div>
+          <div class="muted-small">Stage 2 Canary: <code>${escapeHtml(w.protocol_verdict || "UNVERIFIED")}</code> (simhash=${escapeHtml((w.protocol_details || {}).canary_simhash_distance ?? "-")}, jaccard=${escapeHtml((w.protocol_details || {}).canary_jaccard_similarity ?? (w.protocol_details || {}).canary_jaccard ?? "-")})</div>
           <div class="muted-small">Non-Wiki App / Rejection: <code>${escapeHtml(w.detected_app_name || "none")}</code> · ${escapeHtml(w.rejection_summary || "-")}</div>
           <div class="muted-small">RecentChanges: <code>${escapeHtml(w.recent_changes_url || "-")}</code></div>
           <div class="muted-small">PageIndex / API: <code>${escapeHtml(w.page_index_url || "-")}</code> · <code>${escapeHtml(w.api_endpoint_url || "-")}</code></div>
@@ -980,7 +989,7 @@
             </div>
             ${f.semantic_reason ? `<div class="muted-small" style="margin-top:2px">Stage 4 Semantics: ${escapeHtml(f.semantic_reason)}</div>` : ""}
             <pre class="snippet-code">${escapeHtml(f.enclosing_envelope_or_post || f.focused_context_slice || f.matched_snippet || "")}</pre>
-            <div class="detailed-only">${renderScoreBreakdownHtml(f)}</div>
+            <div class="detailed-only">${renderScoreBreakdownHtml(f)}${formatFormattedCarriersHtml((f.evidence_metadata || {}).formatted_decoded_layers)}</div>
           </div>`
           )
           .join("")

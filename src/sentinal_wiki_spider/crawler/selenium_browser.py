@@ -254,8 +254,39 @@ class SeleniumCDPWorkerPool(BrowserBackend):
         self._closed = False
         self._browser_kind: str = "chrome"
 
-    def _create_driver(self) -> Any:
+    @staticmethod
+    def _launch_chrome_driver(opts: Any) -> Any:
         from selenium import webdriver
+        from selenium.webdriver.chrome.service import Service as ChromeService
+
+        try:
+            return webdriver.Chrome(options=opts)
+        except Exception as primary_exc:
+            try:
+                from webdriver_manager.chrome import ChromeDriverManager
+
+                driver_path = ChromeDriverManager().install()
+                return webdriver.Chrome(service=ChromeService(executable_path=driver_path), options=opts)
+            except Exception:
+                raise primary_exc from None
+
+    @staticmethod
+    def _launch_edge_driver(opts: Any) -> Any:
+        from selenium import webdriver
+        from selenium.webdriver.edge.service import Service as EdgeService
+
+        try:
+            return webdriver.Edge(options=opts)
+        except Exception as primary_exc:
+            try:
+                from webdriver_manager.microsoft import EdgeChromiumDriverManager
+
+                driver_path = EdgeChromiumDriverManager().install()
+                return webdriver.Edge(service=EdgeService(executable_path=driver_path), options=opts)
+            except Exception:
+                raise primary_exc from None
+
+    def _create_driver(self) -> Any:
         from selenium.webdriver.chrome.options import Options as ChromeOptions
         from selenium.webdriver.edge.options import Options as EdgeOptions
 
@@ -281,7 +312,7 @@ class SeleniumCDPWorkerPool(BrowserBackend):
             if binary:
                 opts.binary_location = binary
             opts.set_capability("goog:loggingPrefs", {"performance": "ALL", "browser": "ALL"})
-            driver = webdriver.Chrome(options=opts)
+            driver = self._launch_chrome_driver(opts)
         else:
             opts = EdgeOptions()
             for a in common_args:
@@ -289,7 +320,7 @@ class SeleniumCDPWorkerPool(BrowserBackend):
             if binary:
                 opts.binary_location = binary
             opts.set_capability("ms:loggingPrefs", {"performance": "ALL", "browser": "ALL"})
-            driver = webdriver.Edge(options=opts)
+            driver = self._launch_edge_driver(opts)
 
         driver.set_page_load_timeout(self.page_timeout_sec)
         driver.set_script_timeout(self.page_timeout_sec)

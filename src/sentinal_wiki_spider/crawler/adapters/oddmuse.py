@@ -16,6 +16,7 @@ from sentinal_wiki_spider.crawler.adapters.base import (
 from sentinal_wiki_spider.crawler.adapters.usemod_prowiki import (
     collect_cgi_wiki_followups,
     extract_sanitized_signoff_author,
+    get_isolated_signoff_surface,
 )
 from sentinal_wiki_spider.crawler.extractor import WikiPageSnapshot
 from sentinal_wiki_spider.crawler.frontier import safe_urlsplit
@@ -47,7 +48,7 @@ class OddmuseAdapter(BaseWikiAdapter):
         rev_m = ODDMUSE_REV_RE.search(snapshot.final_url)
         seq_num = int(rev_m.group(1)) if rev_m else None
 
-        prose_surface = snapshot.isolated_wiki_prose or snapshot.content_text or snapshot.visible_text
+        prose_surface = get_isolated_signoff_surface(snapshot)
         raw_author = q_dict.get("username") or q_dict.get("author") or ""
         author = "(oddmuse-editor)"
         if raw_author:

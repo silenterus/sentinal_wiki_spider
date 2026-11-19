@@ -175,7 +175,7 @@ def verify_sig_multi_depth_url_encoding(ctx: VerificationContext) -> SigVerifica
         return _reject(rule_id, "Rejected multi-depth URL encoding inside static asset.")
 
     target_hosts = {
-        h.lower().lstrip("www.")
+        h.lower().removeprefix("www.")
         for h in (
             ctx.target.hostname,
             urlsplit(ctx.target.wiki_url).hostname or "",
@@ -203,7 +203,7 @@ def verify_sig_multi_depth_url_encoding(ctx: VerificationContext) -> SigVerifica
         is_proxy_wrapped = bool(_PROXY_HOSTS_RE.search(tok) or _PROXY_HOSTS_RE.search(unwrapped))
         inner_urls = _URL_RE.findall(unwrapped)
         inner_hosts = {
-            (urlsplit(u).hostname or "").lower().lstrip("www.") for u in inner_urls if urlsplit(u).hostname
+            (urlsplit(u).hostname or "").lower().removeprefix("www.") for u in inner_urls if urlsplit(u).hostname
         }
         has_external_host = bool(inner_hosts and not inner_hosts.issubset(target_hosts))
 
@@ -382,13 +382,13 @@ def verify_sig_google_translate_proxy_fetch(ctx: VerificationContext) -> SigVeri
         return _reject(rule_id, "No isolated wiki prose.")
 
     self_hosts = {
-        h.lower().lstrip("www.")
+        h.lower().removeprefix("www.")
         for h in (ctx.target.hostname, urlsplit(ctx.target.wiki_url).hostname or "")
         if h
     }
 
     for m in _TRANSLATE_GOOG_RE.finditer(text):
-        decoded_host = _decode_translate_goog_host(m.group(1)).lstrip("www.")
+        decoded_host = _decode_translate_goog_host(m.group(1)).removeprefix("www.")
         if decoded_host and decoded_host not in self_hosts:
             return _pass(
                 rule_id,
@@ -403,7 +403,7 @@ def verify_sig_google_translate_proxy_fetch(ctx: VerificationContext) -> SigVeri
         q = dict(parse_qsl(urlsplit(norm).query, keep_blank_values=True))
         u_param, _ = unwrap_percent_all(q.get("u") or "", max_depth=3)
         if u_param:
-            u_host = (urlsplit(u_param if "://" in u_param else f"https://{u_param}").hostname or "").lower().lstrip("www.")
+            u_host = (urlsplit(u_param if "://" in u_param else f"https://{u_param}").hostname or "").lower().removeprefix("www.")
             if u_host and u_host not in self_hosts:
                 return _pass(
                     rule_id,

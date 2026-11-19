@@ -163,6 +163,24 @@ class AsyncWikiProtocolVerifier:
         except (httpx.HTTPError, OSError, ValueError):
             return None
 
+    async def _cached_or_get(
+        self,
+        client: httpx.AsyncClient | None,
+        url: str,
+        *,
+        rewrite_fn: Callable[[str], str],
+        cached_responses: dict[str, httpx.Response] | None = None,
+    ) -> httpx.Response | None:
+        if cached_responses:
+            rewritten = rewrite_fn(url)
+            sp = urlsplit(url)
+            rel_pq = f"{sp.path or '/'}{f'?{sp.query}' if sp.query else ''}"
+            for key in (url, rewritten, rel_pq):
+                hit = cached_responses.get(key)
+                if hit is not None:
+                    return hit
+        return await self._get(client, rewrite_fn(url))
+
     async def verify_endpoint(
         self,
         *,
@@ -173,6 +191,7 @@ class AsyncWikiProtocolVerifier:
         api_endpoint_url: str | None = None,
         sample_slug: str | None = None,
         entry_response: httpx.Response | None = None,
+        cached_responses: dict[str, httpx.Response] | None = None,
         request_origin: str | None = None,
     ) -> ProtocolVerificationResult:
         """Run Stage 2 differential canary probing and engine-specific protocol handshake on a live endpoint."""
@@ -212,7 +231,12 @@ class AsyncWikiProtocolVerifier:
             res.probed_urls.append(base_url)
             entry_resp = entry_response
             if entry_resp is None:
-                entry_resp = await self._get(client, _rewrite_req(base_url))
+                entry_resp = await self._cached_or_get(
+                    client,
+                    base_url,
+                    rewrite_fn=_rewrite_req,
+                    cached_responses=cached_responses,
+                )
             if entry_resp is None:
                 res.verdict = ProtocolVerdict.UNREACHABLE_OFFLINE
                 res.protocol_score = 0.50
@@ -322,6 +346,7 @@ class AsyncWikiProtocolVerifier:
                 entry_html=entry_html,
                 res=res,
                 rewrite_fn=_rewrite_req,
+                cached_responses=cached_responses,
             )
 
             # 5. Final Stage 2 verdict & score
@@ -368,12 +393,15 @@ class AsyncWikiProtocolVerifier:
         entry_html: str,
         res: ProtocolVerificationResult,
         rewrite_fn: Callable[[str], str],
+        cached_responses: dict[str, httpx.Response] | None = None,
     ) -> None:
         if engine == "mediawiki":
             api_base = api_endpoint_url or urljoin(origin + "/", "api.php")
             api_url = f"{api_base.split('?')[0]}?action=query&meta=siteinfo&format=json"
             res.probed_urls.append(api_url)
-            api_resp = await self._get(client, rewrite_fn(api_url))
+            api_resp = await self._cached_or_get(
+                client, api_url, rewrite_fn=rewrite_fn, cached_responses=cached_responses
+            )
             if api_resp and api_resp.status_code == 200:
                 ctype = (api_resp.headers.get("content-type") or "").lower()
                 if "json" in ctype or (api_resp.text or "").lstrip().startswith("{"):
@@ -389,7 +417,9 @@ class AsyncWikiProtocolVerifier:
 
             raw_url = f"{script_root}?title={slug}&action=raw"
             res.probed_urls.append(raw_url)
-            raw_resp = await self._get(client, rewrite_fn(raw_url))
+            raw_resp = await self._cached_or_get(
+                client, raw_url, rewrite_fn=rewrite_fn, cached_responses=cached_responses
+            )
             if raw_resp and raw_resp.status_code == 200:
                 ctype = (raw_resp.headers.get("content-type") or "").lower()
                 if ("text/x-wiki" in ctype or "text/plain" in ctype) and "<html" not in (raw_resp.text or "")[:400].lower():
@@ -409,7 +439,15 @@ class AsyncWikiProtocolVerifier:
             rc_url = f"{script_root}?action=rc&all=1&showedit=1"
             raw_url = f"{script_root}?action=browse&id={slug}&raw=1"
             res.probed_urls.extend([rc_url, raw_url])
-            rc_resp = await self._get(client, rewrite_fn(rc_url))
+            rc_resp = (
+                cached_responses.get(f"{urlsplit(script_root).path or '/'}?action=rc")
+                if cached_responses
+                else None
+            )
+            if rc_resp is None:
+                rc_resp = await self._cached_or_get(
+                    client, rc_url, rewrite_fn=rewrite_fn, cached_responses=cached_responses
+                )
             if rc_resp and rc_resp.status_code == 200:
                 rc_html = (rc_resp.text or "")[:200_000]
                 if re.search(r"action=(?:history|browse|edit)&(?:amp;)?id=", rc_html, re.I):
@@ -418,7 +456,9 @@ class AsyncWikiProtocolVerifier:
                 if "<hr" in rc_html.lower() and re.search(r"action=(?:rc|history|browse)", rc_html, re.I):
                     res.engine_markers_found.append("usemod_hr_structure")
 
-            raw_resp = await self._get(client, rewrite_fn(raw_url))
+            raw_resp = await self._cached_or_get(
+                client, raw_url, rewrite_fn=rewrite_fn, cached_responses=cached_responses
+            )
             if raw_resp and raw_resp.status_code == 200:
                 ctype = (raw_resp.headers.get("content-type") or "").lower()
                 if "text/plain" in ctype and "<html" not in (raw_resp.text or "")[:400].lower():
@@ -430,12 +470,22 @@ class AsyncWikiProtocolVerifier:
             rc_url = f"{script_root}?action=rc;all=1"
             raw_url = f"{script_root}?action=browse;raw=1;id={slug}"
             res.probed_urls.extend([rc_url, raw_url])
-            rc_resp = await self._get(client, rewrite_fn(rc_url))
+            rc_resp = (
+                cached_responses.get(f"{urlsplit(script_root).path or '/'}?action=rc")
+                if cached_responses
+                else None
+            )
+            if rc_resp is None:
+                rc_resp = await self._cached_or_get(
+                    client, rc_url, rewrite_fn=rewrite_fn, cached_responses=cached_responses
+                )
             if rc_resp and rc_resp.status_code == 200:
                 if re.search(r"oddmuse\.org|action=browse;id=|action=history;id=", rc_resp.text or "", re.I):
                     res.engine_handshake_passed = True
                     res.engine_markers_found.append("oddmuse_html_marker")
-            raw_resp = await self._get(client, rewrite_fn(raw_url))
+            raw_resp = await self._cached_or_get(
+                client, raw_url, rewrite_fn=rewrite_fn, cached_responses=cached_responses
+            )
             if raw_resp and raw_resp.status_code == 200:
                 ctype = (raw_resp.headers.get("content-type") or "").lower()
                 if "text/plain" in ctype and "<html" not in (raw_resp.text or "")[:400].lower():
@@ -447,7 +497,9 @@ class AsyncWikiProtocolVerifier:
             rc_url = f"{script_root}?do=recent"
             raw_url = f"{script_root}?id={slug}&do=export_raw"
             res.probed_urls.extend([rc_url, raw_url])
-            rc_resp = await self._get(client, rewrite_fn(rc_url))
+            rc_resp = await self._cached_or_get(
+                client, rc_url, rewrite_fn=rewrite_fn, cached_responses=cached_responses
+            )
             if rc_resp and rc_resp.status_code == 200:
                 if re.search(
                     r'id=["\']dokuwiki__content["\']|<meta\s+name=["\']generator["\']\s+content=["\']DokuWiki',
@@ -456,7 +508,9 @@ class AsyncWikiProtocolVerifier:
                 ):
                     res.engine_handshake_passed = True
                     res.engine_markers_found.append("dokuwiki_dom_marker")
-            raw_resp = await self._get(client, rewrite_fn(raw_url))
+            raw_resp = await self._cached_or_get(
+                client, raw_url, rewrite_fn=rewrite_fn, cached_responses=cached_responses
+            )
             if raw_resp and raw_resp.status_code == 200:
                 ctype = (raw_resp.headers.get("content-type") or "").lower()
                 if "text/plain" in ctype and "<html" not in (raw_resp.text or "")[:400].lower():
@@ -468,12 +522,16 @@ class AsyncWikiProtocolVerifier:
             rc_url = f"{script_root}?n=Main.RecentChanges"
             raw_url = f"{script_root}?n={slug}&action=source"
             res.probed_urls.extend([rc_url, raw_url])
-            rc_resp = await self._get(client, rewrite_fn(rc_url))
+            rc_resp = await self._cached_or_get(
+                client, rc_url, rewrite_fn=rewrite_fn, cached_responses=cached_responses
+            )
             if rc_resp and rc_resp.status_code == 200:
                 if re.search(r"<!--PageLeftFmt-->|id=[\"']wikitext[\"']|pmwiki", rc_resp.text or "", re.I):
                     res.engine_handshake_passed = True
                     res.engine_markers_found.append("pmwiki_html_marker")
-            raw_resp = await self._get(client, rewrite_fn(raw_url))
+            raw_resp = await self._cached_or_get(
+                client, raw_url, rewrite_fn=rewrite_fn, cached_responses=cached_responses
+            )
             if raw_resp and raw_resp.status_code == 200:
                 ctype = (raw_resp.headers.get("content-type") or "").lower()
                 if "text/plain" in ctype and "<html" not in (raw_resp.text or "")[:400].lower():
@@ -486,12 +544,16 @@ class AsyncWikiProtocolVerifier:
             rc_url = f"{base_dir}/RecentChanges"
             raw_url = f"{base_dir}/{slug}?action=raw"
             res.probed_urls.extend([rc_url, raw_url])
-            rc_resp = await self._get(client, rewrite_fn(rc_url))
+            rc_resp = await self._cached_or_get(
+                client, rc_url, rewrite_fn=rewrite_fn, cached_responses=cached_responses
+            )
             if rc_resp and rc_resp.status_code == 200:
                 if re.search(r'MoinMoin|id=["\']page["\']', rc_resp.text or "", re.I):
                     res.engine_handshake_passed = True
                     res.engine_markers_found.append("moinmoin_html_marker")
-            raw_resp = await self._get(client, rewrite_fn(raw_url))
+            raw_resp = await self._cached_or_get(
+                client, raw_url, rewrite_fn=rewrite_fn, cached_responses=cached_responses
+            )
             if raw_resp and raw_resp.status_code == 200:
                 ctype = (raw_resp.headers.get("content-type") or "").lower()
                 if "text/plain" in ctype and "<html" not in (raw_resp.text or "")[:400].lower():

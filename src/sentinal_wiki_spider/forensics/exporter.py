@@ -287,6 +287,8 @@ def export_findings_sarif(
                     "technique_lane": f.get("technique_lane"),
                     "severity": sev,
                     "confidence_score": f.get("confidence_score"),
+                    "validation_verdict": f.get("validation_verdict", "VERIFIED_TRUE_POSITIVE"),
+                    "semantic_status": f.get("semantic_status", ""),
                 },
                 "locations": [
                     {
