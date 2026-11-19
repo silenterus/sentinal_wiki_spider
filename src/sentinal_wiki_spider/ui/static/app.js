@@ -386,7 +386,9 @@
       const totalTargets = Math.max(1, (latestP2.wiki_target_ids || []).length);
       const isTerminal = latestP2.status === "completed" || latestP2.status === "failed" || latestP2.status === "stopped";
       const pct = isTerminal ? 100 : Math.min(95, Math.round((latestP2.pages_crawled / Math.max(1, totalTargets * 5)) * 100));
-      p2El.textContent = `Pass 2 (Wiki AI Crawl) [${latestP2.status}]: ${totalTargets} Wiki(s) · ${latestP2.pages_crawled} Pages · ${latestP2.revisions_extracted} Revs — ${latestP2.wikis_with_ai_count} w/ AI Activity`;
+      const rejCnt = Number(latestP2.rejected_findings_count || 0);
+      const rejLabel = rejCnt > 0 ? ` · ${rejCnt} FPs Filtered` : "";
+      p2El.textContent = `Pass 2 (Wiki AI Crawl) [${latestP2.status}]: ${totalTargets} Wiki(s) · ${latestP2.pages_crawled} Pages · ${latestP2.revisions_extracted} Revs${rejLabel} — ${latestP2.wikis_with_ai_count} w/ AI Activity`;
       p2Bar.style.width = `${pct}%`;
     }
 
@@ -451,6 +453,41 @@
     const cls = `verdict-${verdict || "unverified"}`;
     const scoreTxt = verdict === "unverified" ? "" : ` (${Number(score || 0).toFixed(2)})`;
     return `<span class="badge ${cls}">${escapeHtml(lbl)}${escapeHtml(scoreTxt)}</span>`;
+  }
+
+  function formatGateRejectionPills(gateCounts) {
+    const entries = Object.entries(gateCounts || {}).filter(([, v]) => Number(v) > 0);
+    if (!entries.length) return "";
+    const total = entries.reduce((acc, [, v]) => acc + Number(v), 0);
+    const shortList = entries
+      .slice(0, 3)
+      .map(([k, v]) => `<span class="badge badge-gate-reject" title="${escapeHtml(k)}: ${v}">${escapeHtml(k.split(":")[0])}: ${v}</span>`)
+      .join(" ");
+    const more = entries.length > 3 ? ` <span class="badge badge-gate-reject">+${entries.length - 3}</span>` : "";
+    return `<div class="gate-pills-row" title="Total gate/semantic rejections: ${total}">${shortList}${more}</div>`;
+  }
+
+  function formatFormattedCarriersHtml(layers) {
+    const valid = (layers || []).filter((ly) => ly && ly.formatted_text);
+    if (!valid.length) return "";
+    return (
+      `<div style="margin-top:8px"><div class="muted-small"><strong>Beautified Decoded JS / HTML Carriers (${valid.length}):</strong></div>` +
+      valid
+        .map(
+          (ly) => `
+          <div class="stack-item payload-tree-item" style="margin-top:6px">
+            <div>
+              <span class="badge">Layer ${escapeHtml(ly.layer_num ?? 1)}</span>
+              <code>${escapeHtml(ly.transform_chain || "base64")}</code>
+              <span class="badge">${escapeHtml(ly.language || "js")}</span>
+              ${ly.beautified ? '<span class="badge badge-proto-confirmed">BEAUTIFIED</span>' : ""}
+            </div>
+            <pre class="code-scroll-box">${escapeHtml(ly.formatted_text || "")}</pre>
+          </div>`
+        )
+        .join("") +
+      `</div>`
+    );
   }
 
   function formatProtocolBadge(w) {
@@ -669,6 +706,7 @@
 
     const isSelected = selectedWikiIdsForPass2.has(Number(w.id));
     const protoBadge = formatProtocolBadge(w);
+    const gatePills = formatGateRejectionPills(w.gate_rejection_counts);
     return `
       <tr class="${isSelected ? "row-selected" : ""}">
         <td class="col-chk">
@@ -684,7 +722,10 @@
           ${protoBadge ? `<div style="margin-top:4px">${protoBadge}</div>` : ""}
         </td>
         <td>${formatVerdictBadge(w.ai_verdict, w.ai_activity_score, w.is_wiki, w.pass2_status)}</td>
-        <td class="muted-small">${escapeHtml(signalsText)}</td>
+        <td class="muted-small">
+          <div>${escapeHtml(signalsText)}</div>
+          ${gatePills}
+        </td>
         <td>
           <div class="btn-row">
             <button type="button" class="btn btn-sm btn-inspect-wiki" data-wiki-id="${w.id}">Inspect</button>
@@ -914,11 +955,12 @@
           <div class="muted-small">PageIndex / API: <code>${escapeHtml(w.page_index_url || "-")}</code> · <code>${escapeHtml(w.api_endpoint_url || "-")}</code></div>
         </div>
         <div class="muted-small" style="margin-top:6px">Discovery Paths Hit: <code>${escapeHtml(probes)}</code></div>
+        ${formatGateRejectionPills(w.gate_rejection_counts)}
         ${shotHtml}
       `;
     }
 
-    // Simple Mode: Matched AI Signatures List
+    // Simple Mode + Detailed 5-Stage Breakdown: Matched AI Signatures List
     const sigEl = document.getElementById("drawerSignaturesList");
     const findings = detail.findings || [];
     const p1Hints = w.pass1_matched_rules || [];
@@ -937,7 +979,8 @@
               Page: <code>${escapeHtml(f.page_slug || "-")}</code> · Author: <strong>${escapeHtml(f.author_handle || "(unattributed)")}</strong> · Conf: ${Number(f.confidence_score || 0).toFixed(2)}
             </div>
             ${f.semantic_reason ? `<div class="muted-small" style="margin-top:2px">Stage 4 Semantics: ${escapeHtml(f.semantic_reason)}</div>` : ""}
-            <pre class="snippet-code">${escapeHtml(f.focused_context_slice || f.matched_snippet || "")}</pre>
+            <pre class="snippet-code">${escapeHtml(f.enclosing_envelope_or_post || f.focused_context_slice || f.matched_snippet || "")}</pre>
+            <div class="detailed-only">${renderScoreBreakdownHtml(f)}</div>
           </div>`
           )
           .join("")
@@ -945,13 +988,29 @@
           ? `<div class="stack-item muted-small">Pass 1 early hint signals detected (<code>${escapeHtml(p1Hints.join(", "))}</code>). Run Pass 2 to extract full revision evidence.</div>`
           : '<div class="stack-item muted-small">No AI signature matches recorded on this wiki.</div>');
 
-    // Simple Mode: Affected Wiki Pages List
+    // Simple Mode + Detailed Visual/CDP Telemetry: Affected Wiki Pages List
     const pagesEl = document.getElementById("drawerPagesList");
     const pages = detail.pages || [];
     pagesEl.innerHTML = pages.length
       ? pages
           .map(
-            (p) => `
+            (p) => {
+              const hasPgShot = Boolean(p.screenshot_full_path);
+              const rt = p.runtime_telemetry || {};
+              const cdp = p.cdp_network_summary || {};
+              const hasTel = Object.keys(rt).length > 0 || Object.keys(cdp).length > 0;
+              const detHtml =
+                hasPgShot || hasTel
+                  ? `<details class="detailed-only" style="margin-top:6px"><summary class="catalog-summary">Visual Screenshot &amp; CDP Runtime Telemetry</summary>` +
+                    (hasPgShot
+                      ? `<img class="screenshot-preview-img" src="/api/pages/${encodeURIComponent(p.id)}/screenshot?kind=full" alt="Screenshot for ${escapeHtml(p.page_slug || "")}" loading="lazy">`
+                      : "") +
+                    (hasTel
+                      ? `<pre class="snippet-code">${escapeHtml(JSON.stringify({ runtime_telemetry: rt, cdp_network_summary: cdp }, null, 2))}</pre>`
+                      : "") +
+                    `</details>`
+                  : "";
+              return `
           <div class="stack-item">
             <div>
               <strong>${escapeHtml(p.page_slug || p.title || p.canonical_url)}</strong>
@@ -959,7 +1018,9 @@
               ${p.browser_verdict && p.browser_verdict !== "SKIPPED" ? `<span class="badge">${escapeHtml(p.browser_verdict)}</span>` : ""}
             </div>
             <div class="muted-small">${p.revisions_count} revision(s) · ${p.findings_count} finding(s) · Population: <code>${escapeHtml(p.dominant_population)}</code>${p.wiki_container_selector ? ` · Container: <code>${escapeHtml(p.wiki_container_selector)}</code>` : ""}</div>
-          </div>`
+            ${detHtml}
+          </div>`;
+            }
           )
           .join("")
       : '<div class="stack-item muted-small">No pages crawled yet. Run Pass 2 to inspect wiki pages.</div>';
@@ -1163,8 +1224,16 @@
       }${keysHtml}${reasonHtml}${mutSnippetsHtml}</div>`;
 
     const payloads = detail.decoded_payloads || [];
-    document.getElementById("tabDecodedList").innerHTML = payloads.length
-      ? payloads
+    const beautifiedAll = [];
+    for (const f of detail.findings || []) {
+      const fls = (f.evidence_metadata || {}).formatted_decoded_layers || [];
+      for (const ly of fls) {
+        if (ly && ly.formatted_text) beautifiedAll.push(ly);
+      }
+    }
+    const beautifiedBlock = formatFormattedCarriersHtml(beautifiedAll);
+    document.getElementById("tabDecodedList").innerHTML = (payloads.length || beautifiedAll.length)
+      ? beautifiedBlock + payloads
           .map((dp) => {
             const indentPx = Math.min(4, Math.max(0, Number(dp.decode_depth || 1) - 1)) * 18;
             return `
@@ -2205,8 +2274,9 @@
         seenDpIds.add(dp.id);
       }
     }
-    document.getElementById("dossierDecodedPayloads").innerHTML = combinedPayloads.length
-      ? combinedPayloads
+    const formattedCarriersHtml = formatFormattedCarriersHtml((f.evidence_metadata || {}).formatted_decoded_layers);
+    document.getElementById("dossierDecodedPayloads").innerHTML = (combinedPayloads.length || formattedCarriersHtml)
+      ? formattedCarriersHtml + combinedPayloads
           .map(
             (dp) => `
           <div class="stack-item payload-tree-item" style="margin-bottom:8px">

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
 import os
 import re
 import threading
@@ -43,6 +44,7 @@ from sentinal_wiki_spider.crawler.selenium_browser import (
 )
 from sentinal_wiki_spider.db.models import (
     AgentHandleProfile,
+    DecodedPayload,
     Pass2CrawlJob,
     WikiFinding,
     WikiPage,
@@ -347,6 +349,40 @@ def _build_wiki_seed_urls(wiki: WikiTarget) -> list[str]:
     return seeds
 
 
+_CARRIER_CHAIN_MARKERS = ("httpbin_carrier_b64", "data_uri_b64", "js_atob_b64")
+
+
+def _extract_json_batch_revision_texts(raw_text: str) -> list[str]:
+    """Extract revision body strings from MediaWiki `api.php?format=json` payloads for carrier sandboxing."""
+    if not raw_text or not raw_text.lstrip().startswith("{"):
+        return []
+    try:
+        payload = json.loads(raw_text)
+    except Exception:
+        return []
+    pages_obj = (payload.get("query") or {}).get("pages")
+    if not isinstance(pages_obj, dict):
+        return []
+    texts: list[str] = []
+    for pdata in pages_obj.values():
+        if not isinstance(pdata, dict):
+            continue
+        for rev in pdata.get("revisions") or []:
+            if not isinstance(rev, dict):
+                continue
+            slots = rev.get("slots")
+            body = ""
+            if isinstance(slots, dict):
+                main_slot = slots.get("main")
+                if isinstance(main_slot, dict):
+                    body = str(main_slot.get("*") or main_slot.get("content") or "")
+            if not body:
+                body = str(rev.get("*") or rev.get("content") or "")
+            if body:
+                texts.append(body)
+    return texts
+
+
 async def _run_carrier_sandboxes_for_snapshot(
     *,
     snapshot: WikiPageSnapshot,
@@ -357,36 +393,51 @@ async def _run_carrier_sandboxes_for_snapshot(
     """Execute any decoded JS/HTML carrier payloads in the network-intercepted Selenium sandbox."""
     if browser_pool is None:
         return
-    text_surface = snapshot.isolated_wiki_prose or snapshot.content_text
-    if not text_surface:
+    surfaces: list[str] = []
+    if "api.php" in (snapshot.final_url or "").lower() or "application/json" in (snapshot.content_type or "").lower():
+        surfaces.extend(_extract_json_batch_revision_texts(snapshot.raw_html))
+    primary_surface = snapshot.isolated_wiki_prose or snapshot.content_text
+    if primary_surface:
+        surfaces.append(primary_surface)
+    if not surfaces:
         return
-    if not any(
-        tok in text_surface.lower()
-        for tok in ("base64", "httpbin.org", "httpbun.com", "atob(", "data:text/html", "data:application/javascript")
-    ):
-        return
-    artifacts = decode_recursive_payloads(
-        text_surface,
-        max_b64_depth=settings.max_base64_depth,
-        max_unquote_depth=settings.max_url_unquote_depth,
+
+    carrier_hints = (
+        "base64",
+        "httpbin.org",
+        "httpbun.com",
+        "atob(",
+        "data:text/html",
+        "data:application/javascript",
+        "data:text/javascript",
     )
-    for art in artifacts:
-        if is_url_unquote_only_chain(art.transform_chain):
+    for text_surface in surfaces:
+        low_surface = text_surface.lower()
+        if not any(tok in low_surface for tok in carrier_hints):
             continue
-        if not (art.contains_executable_js or art.contains_antibot_harness):
-            continue
-        if art.raw_sha256 in sandbox_cache:
-            continue
-        try:
-            s_res = await asyncio.to_thread(
-                browser_pool.execute_carrier_sandbox,
-                art.decoded_text,
-                wait_ms=carrier_wait_ms,
-                capture_screenshot=False,
-            )
-            sandbox_cache[art.raw_sha256] = s_res
-        except Exception:
-            continue
+        artifacts = decode_recursive_payloads(
+            text_surface,
+            max_b64_depth=settings.max_base64_depth,
+            max_unquote_depth=settings.max_url_unquote_depth,
+        )
+        for art in artifacts:
+            if is_url_unquote_only_chain(art.transform_chain):
+                continue
+            is_known_carrier = any(m in (art.transform_chain or "").lower() for m in _CARRIER_CHAIN_MARKERS)
+            if not (art.contains_executable_js or art.contains_antibot_harness or is_known_carrier):
+                continue
+            if art.raw_sha256 in sandbox_cache:
+                continue
+            try:
+                s_res = await asyncio.to_thread(
+                    browser_pool.execute_carrier_sandbox,
+                    art.decoded_text,
+                    wait_ms=carrier_wait_ms,
+                    capture_screenshot=False,
+                )
+                sandbox_cache[art.raw_sha256] = s_res
+            except Exception:
+                continue
 
 
 def _verify_and_score_revision_candidates(
@@ -474,20 +525,30 @@ def _verify_and_score_revision_candidates(
         decoded_payloads=dp_records,
     )
 
-    # Gate G1: Collapse url_unquote-only echoes that duplicate layer-0 rule_ids
+    # Gate G1: Collapse url_unquote-only echoes that duplicate layer-0 rule_ids into layer-0 metadata
     l0_rule_ids = {f.rule_id for f in raw_l0}
     candidates: list[tuple[int | None, FindingMatch, DecodedArtifact | None]] = [
         (None, f, None) for f in raw_l0
     ]
+    collapsed_chains_by_rule: dict[str, list[str]] = {}
     g1_rejected = 0
     for art_idx, (art, df_list) in enumerate(zip(decoded_artifacts, dec_findings_per_art, strict=True)):
         is_unquote_only = is_url_unquote_only_chain(art.transform_chain)
         for df in df_list:
             if is_unquote_only and df.rule_id in l0_rule_ids:
                 g1_rejected += 1
-                gate_rejections["G1_DECODER_ECHO"] += 1
+                gate_rejections["G1_DECODER_ECHO_DEDUP"] += 1
+                chains = collapsed_chains_by_rule.setdefault(df.rule_id, [])
+                if art.transform_chain and art.transform_chain not in chains:
+                    chains.append(art.transform_chain)
                 continue
             candidates.append((art_idx, df, art))
+    for _, f_l0, _ in candidates:
+        if f_l0.rule_id in collapsed_chains_by_rule:
+            f_l0.evidence_metadata = {
+                **(f_l0.evidence_metadata or {}),
+                "collapsed_echo_chains": list(collapsed_chains_by_rule[f_l0.rule_id]),
+            }
 
     if not candidates:
         return [], [], g1_rejected
@@ -619,9 +680,11 @@ def _verify_and_score_revision_candidates(
             # Structured MediaWiki api.php JSON or raw plaintext wikitext has zero HTML chrome
             s_browser = 0.90
         elif effective_browser is not None:
-            if effective_browser.verdict == BrowserDOMVerdict.DOM_PROSE_CONFIRMED:
-                s_browser = float(effective_browser.browser_score)
-            elif effective_browser.verdict == BrowserDOMVerdict.OFFLINE_DOM_ISOLATED:
+            if effective_browser.verdict in (
+                BrowserDOMVerdict.DOM_PROSE_CONFIRMED,
+                BrowserDOMVerdict.OFFLINE_DOM_PROSE_CONFIRMED,
+                BrowserDOMVerdict.CARRIER_SANDBOX_CONFIRMED,
+            ):
                 s_browser = float(effective_browser.browser_score)
             elif effective_browser.verdict == BrowserDOMVerdict.BROWSER_ERROR:
                 s_browser = 0.55
@@ -743,28 +806,35 @@ async def _crawl_single_wiki_async(
     retried_urls: set[str] = set()
     seen_body_sha_urls: dict[str, list[str]] = {}
     sandbox_cache: dict[str, BrowserVerificationResult] = {}
+    verified_render_urls: set[str] = set()
     aborted_as_catchall = False
     was_stopped = False
 
     inflight: dict[asyncio.Task[WikiPageSnapshot], FrontierItem] = {}
 
     async def _fetch_once(url: str) -> WikiPageSnapshot:
+        wiki_eng = wiki.wiki_engine or "unknown"
         if browser_pool is not None and not _is_httpx_fastpath_url(url):
             snap, _bver = await asyncio.to_thread(
                 browser_pool.fetch_and_verify_page,
                 url,
-                wiki_engine=wiki.wiki_engine or "unknown",
+                wiki_engine=wiki_eng,
                 capture_screenshot=config.capture_screenshots,
                 capture_cdp=config.capture_cdp_har,
             )
             return snap
-        snap = await extractor.fetch_snapshot(url)
-        if not _is_httpx_fastpath_url(snap.final_url) and "text/html" in snap.content_type:
+        snap = await extractor.fetch_snapshot(url, wiki_engine=wiki_eng)
+        is_html_resp = (
+            "text/html" in snap.content_type
+            or "xhtml" in snap.content_type
+            or "<html" in (snap.raw_html or "")[:512].lower()
+        )
+        if not _is_httpx_fastpath_url(snap.final_url) and is_html_resp:
             snap.browser_verification = verify_page_offline_dom(
                 raw_html=snap.raw_html,
                 extracted_post_text=snap.content_text,
                 cleaned_text=snap.visible_text,
-                wiki_engine=wiki.wiki_engine or "unknown",
+                wiki_engine=wiki_eng,
                 page_url=snap.final_url,
             )
         return snap
@@ -818,7 +888,16 @@ async def _crawl_single_wiki_async(
     def _process_snapshot_in_tx(
         snapshot: WikiPageSnapshot,
         depth: int,
-    ) -> tuple[int, int, int, set[int], list[tuple[str, dict[str, Any]]], list[tuple[list[str], int, str, int]], bool]:
+    ) -> tuple[
+        int,
+        int,
+        int,
+        set[int],
+        list[tuple[str, dict[str, Any]]],
+        list[tuple[list[str], int, str, int]],
+        bool,
+        list[tuple[int, str]],
+    ]:
         nonlocal wiki, job
         page_revs_delta = 0
         page_findings_delta = 0
@@ -826,6 +905,7 @@ async def _crawl_single_wiki_async(
         page_profile_ids: set[int] = set()
         pending_events: list[tuple[str, dict[str, Any]]] = []
         abort_wiki_catchall = False
+        api_render_verify_targets: list[tuple[int, str]] = []
 
         is_raw_wikitext = bool(_RAW_WIKITEXT_URL_RE.search(snapshot.final_url)) or "text/plain" in snapshot.content_type
         is_json_api = "api.php" in snapshot.final_url.lower() or "application/json" in snapshot.content_type
@@ -875,9 +955,10 @@ async def _crawl_single_wiki_async(
 
         if is_non_wiki_app:
             top_app = app_matches[0]
-            gate_rejections["G5_NON_WIKI_APP_SHELL"] += 1
+            gate_rejections["G5_NON_WIKI_APP_FINGERPRINT"] += 1
             wiki.is_wiki = False
             wiki.pass1_status = "non_wiki_app_shell"
+            wiki.pass2_status = "rejected_catchall"
             wiki.ai_verdict = "rejected_non_wiki"
             wiki.protocol_verdict = "FALSE_WIKI_NON_WIKI_APP"
             wiki.protocol_score = 0.0
@@ -890,7 +971,7 @@ async def _crawl_single_wiki_async(
             )
             wiki.gate_rejection_counts_json = dict(gate_rejections)
             session.commit()
-            return 0, 0, 0, set(), [], [], True
+            return 0, 0, 0, set(), [], [], True, []
 
         is_catchall_clone = False
         canonical_clone_of: str | None = None
@@ -899,9 +980,10 @@ async def _crawl_single_wiki_async(
             if snapshot.final_url not in urls_for_sha:
                 urls_for_sha.append(snapshot.final_url)
             if len(urls_for_sha) >= 3 and not is_authentic_wiki:
-                gate_rejections["G7_CROSS_URL_DUPLICATE_SHA"] += 1
+                gate_rejections["G7_REVISION_CONTENT_DEDUP"] += 1
                 wiki.is_wiki = False
                 wiki.pass1_status = "false_wiki_catchall"
+                wiki.pass2_status = "rejected_catchall"
                 wiki.ai_verdict = "rejected_non_wiki"
                 wiki.protocol_verdict = "FALSE_WIKI_CATCHALL"
                 wiki.protocol_score = 0.0
@@ -911,11 +993,11 @@ async def _crawl_single_wiki_async(
                 )
                 wiki.gate_rejection_counts_json = dict(gate_rejections)
                 session.commit()
-                return 0, 0, 0, set(), [], [], True
+                return 0, 0, 0, set(), [], [], True, []
             if len(urls_for_sha) >= 2 and not is_authentic_wiki:
                 is_catchall_clone = True
                 canonical_clone_of = urls_for_sha[0]
-                gate_rejections["G7_CROSS_URL_DUPLICATE_SHA"] += 1
+                gate_rejections["G7_REVISION_CONTENT_DEDUP"] += 1
 
         # Gate G3: HTTP 404 / error / soft-404 tombstone check
         if is_json_api or is_raw_wikitext:
@@ -1233,7 +1315,7 @@ async def _crawl_single_wiki_async(
                     profile_id = profile.id
                     page_profile_ids.add(profile.id)
                 elif handle_was_sanitized and rev_rec.author_handle and not rev_rec.author_handle.startswith("("):
-                    gate_rejections["G6_SYNTHETIC_HANDLE"] += 1
+                    gate_rejections["G6_SYNTHETIC_HANDLE_SANITIZER"] += 1
 
                 inferred_clock, drift_h, _ = detect_clock_drift(
                     isolated_prose or diff_res.post_text,
@@ -1516,6 +1598,24 @@ async def _crawl_single_wiki_async(
                 page_row.composite_ai_score,
             )
 
+            # Section 7.1(3): When api.php JSON / raw wikitext batch contains a Tier D trigger or carrier,
+            # schedule Selenium verify_page() on the rendered article URL for visual/DOM corroboration.
+            if (is_json_api or is_raw_wikitext) and not _is_httpx_fastpath_url(canon_page_url):
+                has_tier_d = any(
+                    f_row.rule_id in TIER_D_SANDBOX_RULES
+                    for f_row in session.scalars(
+                        select(WikiFinding).where(WikiFinding.page_id == page_row.id)
+                    ).all()
+                )
+                has_carrier_dp = any(
+                    dp_row.contains_executable_js or dp_row.contains_antibot_harness
+                    for dp_row in session.scalars(
+                        select(DecodedPayload).where(DecodedPayload.page_id == page_row.id)
+                    ).all()
+                )
+                if has_tier_d or has_carrier_dp:
+                    api_render_verify_targets.append((page_row.id, canon_page_url))
+
         wiki.gate_rejection_counts_json = dict(gate_rejections)
         queued_followups = (
             []
@@ -1571,6 +1671,7 @@ async def _crawl_single_wiki_async(
             pending_events,
             queued_followups,
             abort_wiki_catchall,
+            api_render_verify_targets,
         )
 
     try:
@@ -1671,7 +1772,16 @@ async def _crawl_single_wiki_async(
                 )
 
                 try:
-                    r_delta, f_delta, rej_delta, p_ids, evs, followups, should_abort = _process_snapshot_in_tx(
+                    (
+                        r_delta,
+                        f_delta,
+                        rej_delta,
+                        p_ids,
+                        evs,
+                        followups,
+                        should_abort,
+                        api_render_targets,
+                    ) = _process_snapshot_in_tx(
                         snapshot=snapshot,
                         depth=item.depth,
                     )
@@ -1690,6 +1800,46 @@ async def _crawl_single_wiki_async(
                         },
                     )
                     continue
+
+                if browser_pool is not None and api_render_targets:
+                    for pg_id, render_url in api_render_targets:
+                        if render_url in verified_render_urls:
+                            continue
+                        verified_render_urls.add(render_url)
+                        try:
+                            rv_bver = await asyncio.to_thread(
+                                browser_pool.verify_page,
+                                render_url,
+                                wiki_engine=wiki.wiki_engine or "mediawiki",
+                                capture_screenshot=config.capture_screenshots,
+                                capture_cdp=config.capture_cdp_har,
+                            )
+                            pg_obj = session.get(WikiPage, pg_id)
+                            if pg_obj is not None and rv_bver is not None:
+                                shot_f, shot_e = _persist_page_screenshots(wiki.id, pg_obj.id, rv_bver)
+                                if shot_f and not pg_obj.screenshot_full_path:
+                                    pg_obj.screenshot_full_path = shot_f
+                                if shot_e and not pg_obj.screenshot_element_path:
+                                    pg_obj.screenshot_element_path = shot_e
+                                if shot_f and not wiki.landing_screenshot_path:
+                                    wiki.landing_screenshot_path = shot_f
+                                pg_obj.browser_engine = rv_bver.browser_engine
+                                if pg_obj.browser_verdict in (None, "", "SKIPPED"):
+                                    pg_obj.browser_verdict = rv_bver.verdict.value
+                                pg_obj.browser_score = max(
+                                    float(pg_obj.browser_score or 0.0), float(rv_bver.browser_score)
+                                )
+                                if rv_bver.wiki_container_selector and not pg_obj.wiki_container_selector:
+                                    pg_obj.wiki_container_selector = rv_bver.wiki_container_selector
+                                if rv_bver.cdp_network_summary:
+                                    pg_obj.cdp_network_summary_json = rv_bver.cdp_network_summary.model_dump()
+                                if rv_bver.runtime_telemetry and not pg_obj.runtime_telemetry_json:
+                                    pg_obj.runtime_telemetry_json = rv_bver.runtime_telemetry.model_dump()
+                                session.commit()
+                        except Exception:
+                            session.rollback()
+                            wiki = repo.get_wiki_target(wiki_id) or wiki
+                            job = repo.get_pass2_job(job_id) or job
 
                 if should_abort:
                     aborted_as_catchall = True
@@ -1739,6 +1889,9 @@ async def _crawl_single_wiki_async(
         if aborted_as_catchall:
             updated_wiki = repo.rollup_wiki_target_verdict(wiki.id)
             if updated_wiki is not None:
+                updated_wiki.pass2_status = "rejected_catchall"
+                updated_wiki.is_wiki = False
+                updated_wiki.ai_verdict = "rejected_non_wiki"
                 updated_wiki.gate_rejection_counts_json = dict(gate_rejections)
         elif (usable_pages_crawled == 0 and prior_persisted_pages_count == 0) or (
             pages_crawled == 0 and persisted_pages_count == 0
@@ -1871,11 +2024,20 @@ async def execute_pass2_crawl_async(
         )
         targets.append(t_row)
 
-    # Deduplicate by host_cluster_id if enabled
+    # Deduplicate by host_cluster_id if enabled (preferring HTTPS + hostname over HTTP/bare IP)
     if config.deduplicate_host_clusters and len(targets) > 1:
+        ordered_targets = sorted(
+            targets,
+            key=lambda w: (
+                0 if (w.scheme or "").lower() == "https" else 1,
+                0 if (w.hostname and w.hostname != w.ip_address) else 1,
+                -(w.wiki_confidence_score or 0.0),
+                w.id,
+            ),
+        )
         deduped: list[WikiTarget] = []
         seen_clusters: set[str] = set()
-        for t in targets:
+        for t in ordered_targets:
             cid = (t.host_cluster_id or "").strip()
             if cid and cid in seen_clusters:
                 continue
@@ -1921,7 +2083,6 @@ async def execute_pass2_crawl_async(
         if job.started_at is None:
             job.started_at = datetime.now(UTC)
     job.browser_engine = requested_engine[:64]
-    job.browser_pool_size = pool_size
     if config.source_pass1_job_id is not None:
         repo.update_pass1_job(config.source_pass1_job_id, promoted_pass2_job_id=job.id)
     session.commit()
@@ -1934,7 +2095,7 @@ async def execute_pass2_crawl_async(
 
     browser_pool: BrowserBackend | None = None
     active_browser_engine = requested_engine
-    if targets and requested_engine in ("selenium", "playwright"):
+    if targets and requested_engine in ("selenium", "hybrid", "playwright"):
         try:
             browser_pool = create_browser_pool(
                 browser_engine=requested_engine,
@@ -2196,6 +2357,7 @@ async def promote_wikis_to_pass2_async(
     headless: bool | None = None,
     capture_screenshots: bool | None = None,
     capture_cdp_har: bool | None = None,
+    deduplicate_host_clusters: bool | None = None,
     event_callback: Callable[[dict[str, Any]], None] | None = None,
     job_id: int | None = None,
 ) -> dict[str, Any]:
@@ -2233,6 +2395,11 @@ async def promote_wikis_to_pass2_async(
         headless=settings.pass2_headless if headless is None else headless,
         capture_screenshots=settings.pass2_capture_screenshots if capture_screenshots is None else capture_screenshots,
         capture_cdp_har=settings.pass2_capture_cdp_har if capture_cdp_har is None else capture_cdp_har,
+        deduplicate_host_clusters=(
+            settings.deduplicate_host_clusters
+            if deduplicate_host_clusters is None
+            else deduplicate_host_clusters
+        ),
         source_pass1_job_id=pass1_job_id or candidates[0].pass1_job_id,
     )
     res = await execute_pass2_crawl_async(
@@ -2263,6 +2430,7 @@ def promote_wikis_to_pass2(
     headless: bool | None = None,
     capture_screenshots: bool | None = None,
     capture_cdp_har: bool | None = None,
+    deduplicate_host_clusters: bool | None = None,
     event_callback: Callable[[dict[str, Any]], None] | None = None,
     job_id: int | None = None,
 ) -> dict[str, Any]:
@@ -2282,6 +2450,7 @@ def promote_wikis_to_pass2(
         headless=headless,
         capture_screenshots=capture_screenshots,
         capture_cdp_har=capture_cdp_har,
+        deduplicate_host_clusters=deduplicate_host_clusters,
         event_callback=event_callback,
         job_id=job_id,
     )

@@ -84,6 +84,14 @@ _WIKI_BODY_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 _HTML_TITLE_RE = re.compile(r"<title[^>]*>([\s\S]{0,200}?)</title>", re.IGNORECASE)
+_META_REFRESH_URL_RE = re.compile(
+    r"""<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*content\s*=\s*["'][^"']*url\s*=\s*([^"';\s>]+)""",
+    re.IGNORECASE,
+)
+_JS_LOCATION_REDIRECT_RE = re.compile(
+    r"""(?:window\.)?location(?:\.href|\.replace|\.assign)?\s*(?:=|\()\s*["']([^"']{2,512})["']""",
+    re.IGNORECASE,
+)
 _MAX_SNIPPET_BYTES = 65536
 
 
@@ -130,20 +138,33 @@ def _is_valid_wiki_probe_response(
     body_text = resp.text or ""
     if is_rate_limited_response(status, body_text):
         return False
-    # Gate G4: Reject login / SSO redirect destinations (e.g. Plesk login_up.php, PrestaShop /login)
+    # Gate G4: Reject login / SSO redirect destinations (HTTP 30x, <meta refresh>, or JS location.href)
     final_url = str(resp.url)
     final_path = safe_urlsplit(final_url).path or ""
     if LOGIN_AUTH_PATH_RE.search(final_path):
         return False
+    head_slice = body_text[:8192]
+    for redir_re in (_META_REFRESH_URL_RE, _JS_LOCATION_REDIRECT_RE):
+        m_redir = redir_re.search(head_slice)
+        if m_redir:
+            redir_target = m_redir.group(1).strip()
+            redir_path = safe_urlsplit(redir_target).path or redir_target
+            if LOGIN_AUTH_PATH_RE.search(redir_path):
+                return False
     if "api.php" in subpath.lower():
         return _is_valid_api_probe_response(resp)
     if root_status < 400 and not root_is_wiki and _normalize_body_ws(body_text) == root_body_norm:
         return False
 
     # Gate G3: Reject soft-404 tombstone titles unless authentic wiki markers exist
-    m_title = _HTML_TITLE_RE.search(body_text[:4096])
+    m_title = _HTML_TITLE_RE.search(head_slice)
     title_str = m_title.group(1).strip() if m_title else ""
-    sanitized_body = strip_self_echoed_probe_tokens(body_text)
+    sanitized_body = strip_self_echoed_probe_tokens(
+        body_text,
+        subpath=subpath,
+        final_url=final_url,
+        strip_probe_fragments=True,
+    )
     auth_markers = has_authentic_wiki_markers(html=sanitized_body, url=final_url, title=title_str)
     if title_str and SOFT_404_TOMBSTONE_RE.search(title_str) and not auth_markers:
         return False
@@ -2114,9 +2135,10 @@ async def execute_pass1_scan_async(
             cluster_rows = repo.get_wiki_targets_by_ids(promotion_wiki_ids)
             deduped_ids: list[int] = []
             seen_clusters: set[str] = set()
-            # Prefer hostname over raw IP when deduplicating same-cluster aliases
+            # Prefer HTTPS + hostname over HTTP / raw IP when deduplicating same-cluster aliases
             cluster_rows.sort(
                 key=lambda w: (
+                    0 if (w.scheme or "").lower() == "https" else 1,
                     0 if (w.hostname and w.hostname != w.ip_address) else 1,
                     -(w.wiki_confidence_score or 0.0),
                     w.id,
@@ -2146,6 +2168,7 @@ async def execute_pass1_scan_async(
                 headless=config.pass2_headless,
                 capture_screenshots=config.pass2_capture_screenshots,
                 capture_cdp_har=config.pass2_capture_cdp_har,
+                deduplicate_host_clusters=config.deduplicate_host_clusters,
                 event_callback=event_callback,
             )
             promoted_pass2_job_id = pass2_summary.get("pass2_job_id")

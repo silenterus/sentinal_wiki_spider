@@ -83,19 +83,20 @@ EXPORT_FIELD_CATALOG: list[dict[str, Any]] = [
     {"key": "raw_html", "label": "Raw Captured HTML / Wikitext", "group": "Revision & Content", "default": False, "description": "Full redacted raw HTTP response captured by crawler."},
     # Decoded & Handle
     {"key": "decoded_payloads", "label": "Decoded Payload Layers", "group": "Decoded & Handle", "default": True, "description": "Recursively unwrapped Base64 / URL payload layers (echoes stripped)."},
+    {"key": "formatted_decoded_layers", "label": "Beautified Decoded Carriers", "group": "Decoded & Handle", "default": True, "description": "Stage 6 de-minified / jsbeautifier formatted Base64/JS carrier payload layers."},
     {"key": "handle_role", "label": "Handle Role Classification", "group": "Decoded & Handle", "default": True, "description": "Inferred forensic role for the author handle."},
     {"key": "handle_cohort_tag", "label": "Handle Cohort Tag", "group": "Decoded & Handle", "default": False, "description": "Detected swarm cohort tag (e.g. Jun18, shmq-*)."},
     {"key": "handle_portrait", "label": "Handle Portrait Markdown", "group": "Decoded & Handle", "default": False, "description": "Citation-validated handle activity portrait."},
     # Validation & Zero-Noise Evidence (v0.2.0)
     {"key": "validation_verdict", "label": "Validation Verdict", "group": "Validation", "default": True, "description": "4-tier composite verdict (VERIFIED_TRUE_POSITIVE, CORROBORATED_SUSPICIOUS, NEEDS_LLM_REVIEW, REJECTED_FALSE_POSITIVE)."},
-    {"key": "score_breakdown", "label": "Composite Score Breakdown", "group": "Validation", "default": False, "description": "Section 11 multi-stage score breakdown (G_hard, S_struct, S_proto, S_browser, S_sig, S_corpus, B_cooccur)."},
+    {"key": "score_breakdown", "label": "Composite Score Breakdown", "group": "Validation", "default": True, "description": "Section 11 multi-stage score breakdown (G_hard, S_struct, S_proto, S_browser, S_sig, S_corpus, B_cooccur)."},
     {"key": "semantic_status", "label": "Stage 4 Semantic Status", "group": "Validation", "default": True, "description": "Per-rule Stage 4 semantic verifier outcome (SEMANTIC_MATCH, SEMANTIC_PARTIAL, SEMANTIC_REJECTED)."},
     {"key": "semantic_reason", "label": "Stage 4 Semantic Reason", "group": "Validation", "default": True, "description": "Human-readable forensic explanation from the Stage 4 semantic verifier."},
     {"key": "corpus_score", "label": "Stage 5 Corpus Score", "group": "Validation", "default": True, "description": "Empirical incident corpus cross-correlation score against sources/."},
-    {"key": "corpus_summary", "label": "Stage 5 Corpus Summary", "group": "Validation", "default": False, "description": "Matched handles, pages, sequences, or artifacts from sources/."},
+    {"key": "corpus_summary", "label": "Stage 5 Corpus Summary", "group": "Validation", "default": True, "description": "Matched handles, pages, sequences, or artifacts from sources/."},
     {"key": "clean_matched_token", "label": "Clean Matched Token", "group": "Validation", "default": True, "description": "Exact minimal matched forensic token (zero HTML chrome)."},
     {"key": "focused_context_slice", "label": "Focused Context Slice (±400c)", "group": "Validation", "default": True, "description": "Boilerplate-stripped ±400-character isolated wiki prose window around the match."},
-    {"key": "enclosing_envelope_or_post", "label": "Enclosing Envelope / Post", "group": "Validation", "default": False, "description": "Complete clean <<<START_MESSAGE>>> envelope or signed post containing the match."},
+    {"key": "enclosing_envelope_or_post", "label": "Enclosing Envelope / Post", "group": "Validation", "default": True, "description": "Complete clean <<<START_MESSAGE>>> envelope or signed post containing the match."},
     {"key": "isolated_wiki_prose", "label": "Isolated Wiki Prose", "group": "Validation", "default": False, "description": "DOM-isolated wiki prose stripped of HTML navigation chrome and script bundles."},
     {"key": "protocol_verdict", "label": "Stage 2 Protocol Verdict", "group": "Validation", "default": True, "description": "Pass 1 differential canary & engine handshake verdict."},
     {"key": "detected_app_name", "label": "Detected Non-Wiki App", "group": "Validation", "default": False, "description": "Identified non-wiki application shell (if any) from Gate G5."},
@@ -152,6 +153,7 @@ EXPORT_PRESETS: dict[str, list[str]] = {
         "focused_context_slice",
         "enclosing_envelope_or_post",
         "decoded_payloads",
+        "formatted_decoded_layers",
         "screenshot_full_path",
         "priority_tag",
         "reviewer_note",
@@ -668,7 +670,18 @@ def _render_custom_markdown(
         lines.extend(["## Notes", "", report_notes.strip(), ""])
 
     groups = _group_curated_pairs(raw_sorted, projected, group_by)
-    long_keys = {"matched_snippet", "extracted_post_text", "cleaned_text", "raw_html", "evidence_metadata", "decoded_payloads", "handle_portrait"}
+    long_keys = {
+        "matched_snippet",
+        "extracted_post_text",
+        "cleaned_text",
+        "raw_html",
+        "evidence_metadata",
+        "decoded_payloads",
+        "formatted_decoded_layers",
+        "handle_portrait",
+        "focused_context_slice",
+        "enclosing_envelope_or_post",
+    }
     for g_label, entries in groups:
         if g_label:
             lines.extend([f"## {g_label} ({len(entries)})", ""])

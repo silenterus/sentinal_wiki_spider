@@ -1078,7 +1078,8 @@ class WikiSpiderRepository:
         else:
             dom_pop = resolve_dominant_population(tq_max, rc_max, ce_max, ai_score)
 
-        wiki.pass2_status = "completed"
+        if wiki.pass2_status != "rejected_catchall":
+            wiki.pass2_status = "completed"
         wiki.error_reason = None
         wiki.ai_verdict = verdict
         wiki.ai_activity_score = ai_score
@@ -2665,6 +2666,9 @@ class WikiSpiderRepository:
                 _serialize_decoded_payload(dp, page_slug=p.page_slug if p else "")
                 for dp in dps
             ],
+            "formatted_decoded_layers": list(
+                (f.evidence_metadata_json or {}).get("formatted_decoded_layers") or []
+            ),
             "handle_role": prof.role_classification if prof else None,
             "handle_cohort_tag": prof.cohort_tag if prof else None,
             "handle_portrait": prof.validated_portrait_md if prof else None,

@@ -915,8 +915,20 @@ def evaluate_signatures(
     text: str,
     url: str = "",
     context: dict[str, Any] | None = None,
+    *,
+    verify_semantics: bool = False,
+    isolated_prose: str | None = None,
+    decoded_carrier_layers: list[tuple[str, str]] | None = None,
+    is_authentic_wiki: bool = True,
+    is_non_wiki_app: bool = False,
+    is_static_asset: bool = False,
 ) -> list[FindingMatch]:
-    """Evaluate all 38 signature rules across the 5 rule families against text, URL, and context."""
+    """Evaluate all 38 signature rules across the 5 rule families against text, URL, and context.
+
+    When `verify_semantics=True`, each candidate hit is filtered inline through the Stage 4
+    per-rule semantic verifiers (`forensics/sig_verifiers/`) so false positives are dropped
+    immediately and `semantic_status`/`semantic_reason`/`semantic_artifacts` are attached.
+    """
     ctx = context or {}
     combined_search_target = f"{url}\n{text}" if url else text
     findings: list[FindingMatch] = []
@@ -966,7 +978,96 @@ def evaluate_signatures(
                     )
                 )
 
-    return findings
+    if not verify_semantics or not findings:
+        return findings
+
+    from sentinal_wiki_spider.forensics.handle_sanitizer import sanitize_author_handle
+    from sentinal_wiki_spider.forensics.sig_verifiers import (
+        VerificationContext,
+        verify_finding_semantics,
+    )
+    from sentinal_wiki_spider.validation_models import (
+        ExportedFindingRecord,
+        NormalizedFinding,
+        NormalizedPage,
+        NormalizedRevision,
+        NormalizedTarget,
+    )
+
+    eff_prose = isolated_prose if isolated_prose is not None else text
+    raw_author = str(ctx.get("author") or "(unattributed)")
+    san_author, was_san, _ = sanitize_author_handle(raw_author)
+    eff_author = san_author or "(unattributed)"
+    page_slug = str(ctx.get("page_slug") or "")
+    host = urlsplit(url).hostname or "" if url else ""
+    all_rule_ids = {f.rule_id for f in findings}
+    norm_target = NormalizedTarget(
+        target_slug=host or "inline-target",
+        wiki_url=url,
+        wiki_engine="generic_wiki" if is_authentic_wiki else "none",
+        hostname=host,
+    )
+    norm_page = NormalizedPage(
+        page_key="inline-p1",
+        page_url=url,
+        page_slug=page_slug,
+        is_static_asset=is_static_asset,
+    )
+    norm_rev = NormalizedRevision(
+        revision_key="inline-r1",
+        author_handle=raw_author,
+        sanitized_author_handle=eff_author,
+        isolated_wiki_prose=eff_prose,
+        extracted_post_text=eff_prose,
+        cleaned_text=text,
+    )
+
+    verified: list[FindingMatch] = []
+    for idx_f, f in enumerate(findings):
+        nf = NormalizedFinding(
+            uid=f"inline-{idx_f}",
+            raw=ExportedFindingRecord(
+                rule_id=f.rule_id,
+                family=f.family,
+                technique_lane=f.technique_lane,
+                severity=f.severity,
+                confidence_score=float(f.confidence_score),
+                matched_snippet=f.matched_snippet,
+                evidence_metadata=dict(f.evidence_metadata or {}),
+                wiki_url=url,
+                page_url=url,
+                page_slug=page_slug,
+                author_handle=raw_author,
+            ),
+            sanitized_author_handle=eff_author,
+            handle_was_sanitized=was_san,
+        )
+        vctx = VerificationContext(
+            target=norm_target,
+            page=norm_page,
+            revision=norm_rev,
+            finding=nf,
+            isolated_prose=eff_prose,
+            decoded_carrier_layers=list(decoded_carrier_layers or []),
+            forms=list(ctx.get("forms") or []),
+            all_page_rule_ids=all_rule_ids,
+            is_authentic_wiki=is_authentic_wiki,
+            is_non_wiki_app=is_non_wiki_app,
+            is_static_asset=is_static_asset,
+        )
+        sig_res = verify_finding_semantics(vctx)
+        if not sig_res.passed:
+            continue
+        f.evidence_metadata = {
+            **(f.evidence_metadata or {}),
+            "semantic_status": sig_res.status,
+            "semantic_score": float(sig_res.semantic_score),
+            "semantic_reason": sig_res.reason,
+            "semantic_artifacts": dict(sig_res.extracted_artifacts or {}),
+        }
+        verified.append(f)
+
+    return verified
 
 
 SIGNATURE_RULE_MAP: dict[str, SignatureRule] = {r.rule_id: r for r in SIGNATURE_RULES}

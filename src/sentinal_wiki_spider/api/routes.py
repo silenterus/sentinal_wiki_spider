@@ -16,6 +16,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
 from sentinal_wiki_spider.config import settings
+from sentinal_wiki_spider.crawler.cdp_instrumentation import extract_forms_from_html
 from sentinal_wiki_spider.crawler.mutation_probe import inspect_url_and_forms_for_get_mutation
 from sentinal_wiki_spider.crawler.pass2_orchestrator import (
     Pass2JobConfig,
@@ -24,6 +25,7 @@ from sentinal_wiki_spider.crawler.pass2_orchestrator import (
     resume_pass2_job,
     stop_pass2_job,
 )
+from sentinal_wiki_spider.crawler.selenium_browser import verify_page_offline_dom
 from sentinal_wiki_spider.db.engine import export_sqlite_snapshot_bytes, get_session
 from sentinal_wiki_spider.db.repositories import (
     WikiSpiderRepository,
@@ -51,7 +53,12 @@ from sentinal_wiki_spider.forensics.exporter import (
     wiki_export_slug,
 )
 from sentinal_wiki_spider.forensics.handle_sanitizer import is_synthetic_handle, sanitize_author_handle
-from sentinal_wiki_spider.forensics.noise_gates import is_static_asset_url, is_url_unquote_only_chain
+from sentinal_wiki_spider.forensics.noise_gates import (
+    check_g3_http_status_and_tombstone,
+    check_g4_url_self_echo,
+    is_static_asset_url,
+    is_url_unquote_only_chain,
+)
 from sentinal_wiki_spider.forensics.noise_stripper import extract_clean_evidence_for_finding
 from sentinal_wiki_spider.forensics.payload_formatter import format_carrier_chain
 from sentinal_wiki_spider.forensics.portrait_summarizer import summarize_handle_cohort_metrics
@@ -66,6 +73,10 @@ from sentinal_wiki_spider.forensics.signatures import (
     evaluate_signatures,
 )
 from sentinal_wiki_spider.forensics.vault_compiler import compile_vault_from_db
+from sentinal_wiki_spider.spider.app_fingerprints import (
+    fingerprint_html_surface,
+    has_authentic_wiki_markers,
+)
 from sentinal_wiki_spider.spider.pass1_scanner import (
     Pass1JobConfig,
     build_pass1_config_from_job,
@@ -88,8 +99,10 @@ from sentinal_wiki_spider.spider.ranges import (
     plan_target_specifications,
 )
 from sentinal_wiki_spider.validation_models import (
+    BrowserDOMVerdict,
     DecodedPayloadRecord,
     ExportedFindingRecord,
+    GateDecision,
     NormalizedFinding,
     NormalizedPage,
     NormalizedRevision,
@@ -425,12 +438,20 @@ def api_pass1_scan(req: Pass1ScanRequest) -> dict[str, Any]:
                 "max_hosts": req.max_hosts,
                 "store_non_wikis": req.store_non_wikis,
                 "min_wiki_confidence": req.min_wiki_score,
+                "verify_protocol_canary": req.verify_protocol_canary,
+                "reject_non_wiki_apps": req.reject_non_wiki_apps,
+                "deduplicate_host_clusters": req.deduplicate_host_clusters,
                 "auto_pass2": req.auto_pass2,
                 "pass2_concurrency": p2_workers,
                 "pass2_max_pages_per_wiki": req.max_pages_per_wiki,
                 "pass2_max_depth": req.max_depth,
                 "follow_revision_history": req.follow_revision_history,
                 "fetch_raw_wikitext": req.fetch_raw_wikitext,
+                "pass2_browser_engine": req.browser_engine,
+                "pass2_browser_pool_size": req.browser_pool_size,
+                "pass2_headless": req.headless,
+                "pass2_capture_screenshots": req.capture_screenshots,
+                "pass2_capture_cdp_har": req.capture_cdp_har,
                 "skip_processed": req.skip_processed,
                 "nat_safe_mode": req.nat_safe_mode,
                 "rejected_targets": rejected_targets[:100],
@@ -883,6 +904,8 @@ def api_rules() -> dict[str, Any]:
 
 @router.post("/inspect-payload")
 def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
+    from urllib.parse import urlsplit
+
     effective_text = req.text if req.text else (req.body_text or "")
     norm_text, repaired, raw_sha = normalize_encoding(effective_text)
     red = redact_text_with_audit(
@@ -890,35 +913,83 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
         max_b64_depth=settings.max_base64_depth,
         enabled=settings.enable_redaction,
     )
+
+    is_html_doc = bool(re.search(r"<\s*(?:!doctype|html|head|body|div)\b", norm_text[:2048], re.I))
+    extracted_forms = extract_forms_from_html(norm_text) if is_html_doc else []
+    m_title = re.search(r"<title[^>]*>([\s\S]{0,200}?)</title>", norm_text[:8192], re.I) if is_html_doc else None
+    page_title = m_title.group(1).strip() if m_title else ""
+
+    is_static, static_reason = is_static_asset_url(req.url)
+    auth_markers = (
+        has_authentic_wiki_markers(html=norm_text, url=req.url, title=page_title) if is_html_doc else []
+    )
+    app_matches = (
+        fingerprint_html_surface(raw_html=norm_text, page_title=page_title, page_url=req.url, wiki_url=req.url)
+        if is_html_doc
+        else []
+    )
+    is_non_wiki_app = bool(is_html_doc and app_matches and app_matches[0].confidence >= 0.70 and not auth_markers)
+    is_authentic_wiki = (not is_static) and (not is_non_wiki_app)
+
+    g3_decision = (
+        check_g3_http_status_and_tombstone(
+            http_status=200,
+            title=page_title,
+            raw_html=norm_text,
+            page_url=req.url,
+        )
+        if is_html_doc
+        else GateDecision(gate_id="G3_HTTP_STATUS_AND_TOMBSTONE_GATE", passed=True, reason="Plain-text probe.")
+    )
+
+    dom_res = (
+        verify_page_offline_dom(
+            raw_html=norm_text,
+            extracted_post_text="",
+            cleaned_text="",
+            wiki_engine="unknown",
+            page_url=req.url,
+            is_non_wiki_app=is_non_wiki_app,
+        )
+        if is_html_doc
+        else None
+    )
+    isolated_prose = (dom_res.isolated_wiki_prose if dom_res is not None else norm_text) or ""
+    eval_surface = isolated_prose if (is_html_doc and isolated_prose) else ("" if is_non_wiki_app else norm_text)
+
     decoded = decode_recursive_payloads(
-        norm_text,
+        eval_surface or norm_text,
         max_b64_depth=settings.max_base64_depth,
         max_unquote_depth=settings.max_url_unquote_depth,
     )
     mut_probe = inspect_url_and_forms_for_get_mutation(
         url=req.url,
-        links=extract_urls_from_text(norm_text),
+        forms=extracted_forms,
+        links=extract_urls_from_text(eval_surface or norm_text),
     )
     ctx = {
         "author": req.author_handle,
         "http_method": "GET",
+        "forms": extracted_forms,
         "get_mutation_candidate": mut_probe.is_get_mutation_candidate,
     }
-    findings = evaluate_signatures(norm_text, url=req.url, context=ctx)
+    findings = evaluate_signatures(eval_surface, url=req.url, context=ctx) if eval_surface else []
     seen_rules = {f.rule_id for f in findings}
     for art in decoded:
+        if is_url_unquote_only_chain(art.transform_chain):
+            continue
         for df in evaluate_signatures(art.decoded_text, url=req.url, context=ctx):
             if df.rule_id not in seen_rules:
                 seen_rules.add(df.rule_id)
                 findings.append(df)
 
     pop_eval_surface = "\n".join(
-        part for part in (norm_text, *(art.decoded_text for art in decoded)) if part
+        part for part in (eval_surface, *(art.decoded_text for art in decoded)) if part
     )
     pop_class = score_and_classify_population(pop_eval_surface, url=req.url, findings=findings)
     is_camel, cohort = analyze_handle_morphology(req.author_handle)
-    clock_dt, drift_h, clock_raw = detect_clock_drift(norm_text)
-    envelopes = extract_prompt_envelopes(norm_text)
+    clock_dt, drift_h, clock_raw = detect_clock_drift(eval_surface or norm_text)
+    envelopes = extract_prompt_envelopes(eval_surface or norm_text)
 
     whitelist_hashes = {raw_sha, "92b7bd5ff5ba39be55b781a95df6474d"}
     redacted_layers: list[dict[str, Any]] = []
@@ -943,16 +1014,31 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
     correlator = get_cached_correlator()
     san_h, handle_sanitized, _ = sanitize_author_handle(req.author_handle)
     eff_handle = san_h or "(unattributed)"
-    is_static, _ = is_static_asset_url(req.url)
-    norm_target = NormalizedTarget(target_slug="dry-run-probe", wiki_url=req.url, wiki_engine="generic_wiki")
-    norm_page = NormalizedPage(page_key="probe-p1", page_url=req.url, page_slug="DryRunProbe", is_static_asset=is_static)
+    probe_host = (urlsplit(req.url).hostname or "").lower()
+    target_hosts = {probe_host} if probe_host else set()
+    norm_target = NormalizedTarget(
+        target_slug="dry-run-probe",
+        wiki_url=req.url,
+        wiki_engine="none" if is_non_wiki_app else "generic_wiki",
+        hostname=probe_host,
+    )
+    norm_page = NormalizedPage(
+        page_key="probe-p1",
+        page_url=req.url,
+        page_slug="DryRunProbe",
+        page_title=page_title,
+        is_static_asset=is_static,
+        is_error_or_tombstone=not g3_decision.passed,
+        browser_result=dom_res,
+    )
     norm_rev = NormalizedRevision(
         revision_key="probe-r1",
         author_handle=req.author_handle,
         sanitized_author_handle=eff_handle,
-        isolated_wiki_prose=norm_text,
-        extracted_post_text=norm_text,
+        isolated_wiki_prose=isolated_prose,
+        extracted_post_text=eval_surface,
         cleaned_text=norm_text,
+        raw_html=norm_text if is_html_doc else "",
         decoded_payloads=[
             DecodedPayloadRecord(
                 decode_depth=a.decode_depth,
@@ -976,6 +1062,14 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
     verified_cnt = 0
     rejected_cnt = 0
 
+    base_s_browser = (
+        float(dom_res.browser_score)
+        if dom_res is not None
+        else (0.0 if is_static else 0.88)
+    )
+    base_s_proto = 0.0 if is_non_wiki_app else 0.85
+    base_s_struct = 0.0 if (is_static or is_non_wiki_app or not g3_decision.passed) else 1.0
+
     for idx_f, f in enumerate(findings):
         f_dict = f.to_dict()
         f_dict["matched_snippet"] = redact_text_with_audit(
@@ -984,6 +1078,37 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
             max_b64_depth=settings.max_base64_depth,
             enabled=settings.enable_redaction,
         ).redacted_text
+
+        g_decs: list[GateDecision] = []
+        if is_static:
+            g_decs.append(
+                GateDecision(
+                    gate_id="G2_STATIC_ASSET_EXCLUSION",
+                    passed=False,
+                    rejection_code="G2_STATIC_ASSET_EXCLUSION",
+                    reason=static_reason or "Static asset URL.",
+                )
+            )
+        if not g3_decision.passed:
+            g_decs.append(g3_decision)
+        if is_non_wiki_app:
+            g_decs.append(
+                GateDecision(
+                    gate_id="G5_NON_WIKI_APP_FINGERPRINT",
+                    passed=False,
+                    rejection_code="G5_NON_WIKI_APP_FINGERPRINT",
+                    reason=f"Non-wiki app shell detected: {app_matches[0].app_name}.",
+                )
+            )
+        g4_dec = check_g4_url_self_echo(
+            rule_id=f.rule_id,
+            snippet=f.matched_snippet,
+            page_url=req.url,
+            target_hosts=target_hosts,
+        )
+        if not g4_dec.passed:
+            g_decs.append(g4_dec)
+        g_hard = 0.0 if any(not gd.passed for gd in g_decs) else 1.0
 
         nf = NormalizedFinding(
             uid=f"probe-{idx_f}",
@@ -1001,17 +1126,21 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
             ),
             sanitized_author_handle=eff_handle,
             handle_was_sanitized=handle_sanitized,
+            gate_decisions=g_decs,
+            browser_result=dom_res,
         )
         vctx = VerificationContext(
             target=norm_target,
             page=norm_page,
             revision=norm_rev,
             finding=nf,
-            isolated_prose=norm_text,
+            isolated_prose=isolated_prose,
             decoded_carrier_layers=carrier_layers,
+            forms=extracted_forms,
             all_page_rule_ids=all_rule_ids,
-            is_authentic_wiki=True,
-            is_non_wiki_app=False,
+            browser_result=dom_res,
+            is_authentic_wiki=is_authentic_wiki,
+            is_non_wiki_app=is_non_wiki_app,
             is_static_asset=is_static,
         )
         sig_res = verify_finding_semantics(vctx)
@@ -1020,17 +1149,17 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
             nf,
             norm_rev,
             norm_page,
-            isolated_prose=norm_text,
+            isolated_prose=isolated_prose,
             decoded_carrier_texts=[txt for _ch, txt in carrier_layers],
         )
         sb = compute_composite_score(
-            g_hard=1.0,
-            s_struct=1.0,
-            s_proto=0.85,
-            s_browser=0.88,
+            g_hard=g_hard,
+            s_struct=base_s_struct,
+            s_proto=base_s_proto,
+            s_browser=base_s_browser,
             s_sig=sig_res.semantic_score,
             s_corpus=corpus_m.corpus_score,
-            b_cooccur=min(0.15, max(0, len(all_rule_ids) - 1) * 0.05) if sig_res.passed else 0.0,
+            b_cooccur=min(0.15, max(0, len(all_rule_ids) - 1) * 0.05) if (sig_res.passed and g_hard > 0.0) else 0.0,
             sig_explicitly_rejected=not sig_res.passed,
         )
         fmt_layers = format_carrier_chain(nf, norm_rev)
@@ -1048,6 +1177,7 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
                 "validation_verdict": sb.verdict.value,
                 "composite_score": sb.final_score,
                 "score_breakdown": sb.model_dump(),
+                "gate_decisions": [gd.model_dump() for gd in g_decs],
                 "semantic_status": sig_res.status,
                 "semantic_reason": sig_res.reason,
                 "corpus_score": corpus_m.corpus_score,
@@ -1055,6 +1185,7 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
                 "clean_matched_token": clean_tok,
                 "focused_context_slice": focus_slice,
                 "enclosing_envelope_or_post": enc_post,
+                "formatted_decoded_layers": fmt_layers,
             }
         )
         redacted_findings.append(f_dict)
@@ -1067,10 +1198,24 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
         "redaction_counts": red.counts_by_type,
         "decoded_layers": redacted_layers,
         "findings": redacted_findings,
+        "dom_isolation": {
+            "is_html_document": is_html_doc,
+            "wiki_container_selector": dom_res.wiki_container_selector if dom_res else "raw_wikitext",
+            "browser_verdict": (
+                dom_res.verdict.value if dom_res else BrowserDOMVerdict.OFFLINE_DOM_PROSE_CONFIRMED.value
+            ),
+            "isolated_prose_chars": len(isolated_prose),
+            "authentic_wiki_markers": auth_markers,
+        },
+        "app_fingerprints": [m.model_dump() for m in app_matches],
         "validation_summary": {
             "total_evaluated": len(redacted_findings),
             "verified_or_suspicious": verified_cnt,
             "rejected_false_positives": rejected_cnt,
+            "is_static_asset": is_static,
+            "is_non_wiki_app": is_non_wiki_app,
+            "detected_app_name": app_matches[0].app_name if is_non_wiki_app else None,
+            "g3_passed": g3_decision.passed,
             "author_is_synthetic": is_synthetic_handle(req.author_handle)[0],
             "sanitized_author_handle": eff_handle,
         },

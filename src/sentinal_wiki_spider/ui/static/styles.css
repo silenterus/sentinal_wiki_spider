@@ -901,6 +901,20 @@ th {
   color: #fca5a5;
 }
 
+.gate-pills-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.badge-gate-reject {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #fde68a;
+  font-size: 10px;
+}
+
 .badge-val-verified {
   background: rgba(239, 68, 68, 0.2);
   border-color: var(--danger);

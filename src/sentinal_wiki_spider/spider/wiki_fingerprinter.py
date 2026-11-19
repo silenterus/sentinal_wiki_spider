@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from urllib.parse import quote
 
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
 from sentinal_wiki_spider.config import settings
+from sentinal_wiki_spider.crawler.cdp_instrumentation import (
+    _clean_lexbor_fragment,
+    isolate_wiki_prose_offline,
+)
 from sentinal_wiki_spider.crawler.frontier import safe_urljoin, safe_urlsplit
 from sentinal_wiki_spider.crawler.mutation_probe import inspect_url_and_forms_for_get_mutation
 from sentinal_wiki_spider.forensics.classifier import score_and_classify_population
@@ -15,6 +20,7 @@ from sentinal_wiki_spider.forensics.decoder import decode_recursive_payloads
 from sentinal_wiki_spider.forensics.noise_gates import (
     SOFT_404_TOMBSTONE_RE,
     SPIDER_PROBE_MARKERS_RE,
+    is_url_unquote_only_chain,
 )
 from sentinal_wiki_spider.forensics.redactor import redact_text_with_audit
 from sentinal_wiki_spider.forensics.signatures import evaluate_signatures
@@ -172,11 +178,32 @@ _SELF_ECHO_LINK_RE = re.compile(
     r"<link\b[^>]*(?:rel=[\"'](?:canonical|alternate)[\"']|wp-json/oembed)[^>]*>",
     re.IGNORECASE,
 )
+_SELF_ECHO_FORM_ACTION_RE = re.compile(
+    r"(<form\b[^>]*?\baction\s*=\s*)([\"'][^\"']*[\"']|[^\s>]+)",
+    re.IGNORECASE,
+)
 _SEARCH_FORM_ACTION_RE = re.compile(r"(?:/search|/suche|controller=search|\bsearch\.php)", re.IGNORECASE)
 
+_STATIC_PROBE_ECHO_FRAGMENTS: tuple[str, ...] = (
+    "Special:RecentChanges",
+    "Special%3ARecentChanges",
+    "Special%253ARecentChanges",
+    "Special:AllPages",
+    "wiki.cgi?action=rc",
+    "wiki.pl?action=rc",
+    "doku.php?do=recent",
+    "pmwiki.php?n=Main.RecentChanges",
+)
 
-def strip_self_echoed_probe_tokens(body_text: str) -> str:
-    """Strip login redirect query params and canonical/oembed self-echo tags containing spider probes."""
+
+def strip_self_echoed_probe_tokens(
+    body_text: str,
+    subpath: str = "",
+    final_url: str = "",
+    *,
+    strip_probe_fragments: bool = False,
+) -> str:
+    """Strip redirect query params, canonical/oembed tags, form-action echoes, and raw/encoded probe echoes."""
     if not body_text:
         return ""
     cleaned = _SELF_ECHO_ATTR_RE.sub("", body_text)
@@ -184,6 +211,21 @@ def strip_self_echoed_probe_tokens(body_text: str) -> str:
         lambda m: "" if SPIDER_PROBE_MARKERS_RE.search(m.group(0)) else m.group(0),
         cleaned,
     )
+    cleaned = _SELF_ECHO_FORM_ACTION_RE.sub(
+        lambda m: f'{m.group(1)}""' if SPIDER_PROBE_MARKERS_RE.search(m.group(2)) else m.group(0),
+        cleaned,
+    )
+    if strip_probe_fragments or subpath or final_url:
+        probe_fragments: set[str] = set(_STATIC_PROBE_ECHO_FRAGMENTS)
+        for base_frag in (subpath, subpath.lstrip("/"), final_url):
+            if base_frag and len(base_frag) >= 6:
+                probe_fragments.add(base_frag)
+                q1 = quote(base_frag, safe="")
+                probe_fragments.add(q1)
+                probe_fragments.add(quote(q1, safe=""))
+        for frag in sorted(probe_fragments, key=len, reverse=True):
+            if frag and len(frag) >= 6:
+                cleaned = re.sub(re.escape(frag), " ", cleaned, flags=re.IGNORECASE)
     return cleaned
 
 
@@ -540,25 +582,52 @@ def fingerprint_wiki_response(
         write_score = min(0.30, max(write_score, 0.18) + 0.08)
     res.write_surface_score = round(write_score, 4)
 
-    # Layer 3: Pass 1 Early AI Hint Scan (0.0 - 1.0)
+    # Layer 3: Pass 1 Early AI Hint Scan (0.0 - 1.0) w/ DOM Prose Isolation & Stage 4 Semantic Verification
+    _, isolated_hint_prose = isolate_wiki_prose_offline(sanitized_snippet, wiki_engine=res.wiki_engine)
+    if not isolated_hint_prose and sanitized_snippet:
+        isolated_hint_prose = _clean_lexbor_fragment(sanitized_snippet) or sanitized_snippet
+    decoded = decode_recursive_payloads(isolated_hint_prose, max_b64_depth=2, max_unquote_depth=2)
+    carrier_layers = [
+        (art.transform_chain, art.decoded_text)
+        for art in decoded
+        if not is_url_unquote_only_chain(art.transform_chain)
+    ]
     findings = evaluate_signatures(
-        sanitized_snippet,
+        isolated_hint_prose,
         url=url,
-        context={"headers": headers, "probe_paths_hit": probe_paths_hit or []},
+        context={
+            "headers": headers,
+            "probe_paths_hit": probe_paths_hit or [],
+            "forms": forms,
+        },
+        verify_semantics=True,
+        isolated_prose=isolated_hint_prose,
+        decoded_carrier_layers=carrier_layers,
+        is_authentic_wiki=bool(res.is_wiki or authentic_markers),
+        is_non_wiki_app=False,
     )
-    decoded = decode_recursive_payloads(sanitized_snippet, max_b64_depth=2, max_unquote_depth=2)
     seen_p1_rules = {f.rule_id for f in findings}
     for art in decoded:
-        for df in evaluate_signatures(art.decoded_text, url=url):
+        if is_url_unquote_only_chain(art.transform_chain):
+            continue
+        for df in evaluate_signatures(
+            art.decoded_text,
+            url=url,
+            verify_semantics=True,
+            isolated_prose=isolated_hint_prose,
+            decoded_carrier_layers=carrier_layers,
+            is_authentic_wiki=bool(res.is_wiki or authentic_markers),
+            is_non_wiki_app=False,
+        ):
             if df.rule_id not in seen_p1_rules:
                 seen_p1_rules.add(df.rule_id)
                 findings.append(df)
-    pop_class = score_and_classify_population(sanitized_snippet, url=url, findings=findings)
+    pop_class = score_and_classify_population(isolated_hint_prose, url=url, findings=findings)
 
     res.pass1_matched_rules = list(dict.fromkeys(f.rule_id for f in findings))
     res.dominant_population_hint = pop_class.dominant_population
     hint_score = pop_class.overall_ai_score
-    if decoded and hint_score < 0.40:
+    if carrier_layers and findings and hint_score < 0.40:
         hint_score = max(hint_score, 0.35)
     res.pass1_ai_hint_score = round(min(1.0, max(0.0, hint_score)), 4)
 

@@ -14,8 +14,40 @@ from sentinal_wiki_spider.forensics.noise_gates import (
 )
 from sentinal_wiki_spider.forensics.signatures import MUTATION_QUERY_KEYS
 
-_SEARCH_FORM_ACTION_RE = re.compile(r"(?:/search|/suche|controller=search|\bsearch\.php)", re.IGNORECASE)
-_SEARCH_ONLY_INPUTS = {"s", "q", "query", "search", "searchtext", "keyword", "keywords", "controller", "orderby", "orderway", "submit_search"}
+_SEARCH_FORM_ACTION_RE = re.compile(r"(?:/search|/suche|/find|controller=search|\bsearch\.php)", re.IGNORECASE)
+_SEARCH_ONLY_INPUTS = {
+    "s",
+    "q",
+    "query",
+    "search",
+    "searchtext",
+    "search_query",
+    "keyword",
+    "keywords",
+    "term",
+    "controller",
+    "orderby",
+    "orderway",
+    "submit_search",
+}
+_WIKI_SCRIPT_RE = re.compile(
+    r"(?:wiki2?\.cgi|wiki\.pl|index\.php|doku\.php|pmwiki\.php|/wiki/)",
+    re.IGNORECASE,
+)
+_WRITE_INPUT_FIELDS = {
+    "text",
+    "content",
+    "body",
+    "save",
+    "_method",
+    "wptextbox1",
+    "wikitext",
+    "summary",
+    "post",
+    "payload",
+    "comment",
+    "message",
+}
 
 STATE_CHANGE_ACTIONS = {
     "edit",
@@ -107,12 +139,17 @@ def inspect_url_and_forms_for_get_mutation(
             if nm:
                 input_names.add(str(nm).lower())
         has_textarea = bool(f.get("textareas") or f.get("has_textarea"))
-        write_fields = input_names & {"text", "content", "body", "payload", "comment", "message", "_method", "save"}
-        # Reject benign site search forms (e.g. PrestaShop /search?s=..., WordPress /?s=...)
-        if not has_textarea and not write_fields:
-            if _SEARCH_FORM_ACTION_RE.search(f_action) or (input_names and input_names.issubset(_SEARCH_ONLY_INPUTS)):
-                continue
-        if f_method == "GET" and (
+        write_fields = input_names & _WRITE_INPUT_FIELDS
+        # Reject benign site search / auth forms (e.g. PrestaShop /search?s=..., WordPress /?s=...)
+        if not has_textarea and (
+            _SEARCH_FORM_ACTION_RE.search(f_action)
+            or LOGIN_AUTH_PATH_RE.search(f_action)
+            or (input_names and input_names.issubset(_SEARCH_ONLY_INPUTS))
+        ):
+            continue
+        effective_target = f_action.strip() or url
+        targets_wiki_script = bool(_WIKI_SCRIPT_RE.search(effective_target))
+        if f_method == "GET" and targets_wiki_script and (
             has_textarea
             or write_fields
             or any(act in f_action.lower() for act in ("save", "write", "post", "append"))

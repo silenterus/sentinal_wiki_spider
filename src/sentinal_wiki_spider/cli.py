@@ -306,7 +306,7 @@ def cmd_two_pass(
     ] = None,
     browser_engine: Annotated[
         str,
-        typer.Option("--browser-engine", help="Pass 2 browser engine: selenium (default), playwright, or httpx."),
+        typer.Option("--browser-engine", help="Pass 2 browser engine: selenium (default), hybrid, playwright, or httpx."),
     ] = "selenium",
     browser_pool_size: Annotated[
         int,
@@ -322,11 +322,19 @@ def cmd_two_pass(
     ] = True,
     verify_canary: Annotated[
         bool,
-        typer.Option("--verify-canary/--no-verify-canary", help="Run Pass 1 Stage 2 differential canary check."),
+        typer.Option(
+            "--verify-canary/--no-verify-canary",
+            help="Run Pass 1 Stage 2 differential canary check.",
+            rich_help_panel="Early Rejection",
+        ),
     ] = True,
     reject_non_wiki: Annotated[
         bool,
-        typer.Option("--reject-non-wiki/--keep-non-wiki", help="Reject known non-wiki app shells in Pass 1 (Gate G5)."),
+        typer.Option(
+            "--reject-non-wiki/--keep-non-wiki",
+            help="Reject known non-wiki app shells in Pass 1 (Gate G5).",
+            rich_help_panel="Early Rejection",
+        ),
     ] = True,
     compile_vault: Annotated[
         bool,
@@ -438,6 +446,22 @@ def cmd_pass1(
         int | None,
         typer.Option("--resume", min=1, help="Resume an interrupted/stopped Pass 1 job ID from its checkpoint."),
     ] = None,
+    verify_canary: Annotated[
+        bool,
+        typer.Option(
+            "--verify-canary/--no-verify-canary",
+            help="Run Pass 1 Stage 2 differential canary check.",
+            rich_help_panel="Early Rejection",
+        ),
+    ] = True,
+    reject_non_wiki: Annotated[
+        bool,
+        typer.Option(
+            "--reject-non-wiki/--keep-non-wiki",
+            help="Reject known non-wiki app shells in Pass 1 (Gate G5).",
+            rich_help_panel="Early Rejection",
+        ),
+    ] = True,
 ) -> None:
     """Execute Pass 1 IP-range wiki fingerprinting and persist WikiTarget rows."""
     summary, confirmed_rows, _ = _run_cli_pass1_with_resume(
@@ -456,6 +480,8 @@ def cmd_pass1(
         nat_safe_mode=nat_safe_mode,
         resume_job_id=resume,
         auto_pass2=False,
+        verify_canary=verify_canary,
+        reject_non_wiki=reject_non_wiki,
     )
 
     console.print(
@@ -490,7 +516,7 @@ def cmd_pass2(
     ] = None,
     browser_engine: Annotated[
         str,
-        typer.Option("--browser-engine", help="Pass 2 browser engine: selenium (default), playwright, or httpx."),
+        typer.Option("--browser-engine", help="Pass 2 browser engine: selenium (default), hybrid, playwright, or httpx."),
     ] = "selenium",
     browser_pool_size: Annotated[
         int,
@@ -815,7 +841,7 @@ def cmd_compile_vault(
     ] = "offline",
     browser_engine: Annotated[
         str,
-        typer.Option("--browser-engine", help="Browser engine for --mode live: none, selenium, or playwright."),
+        typer.Option("--browser-engine", help="Browser engine for --mode live: none, selenium, hybrid, or playwright."),
     ] = "none",
     curated_only: Annotated[
         bool,
@@ -823,12 +849,13 @@ def cmd_compile_vault(
     ] = False,
 ) -> None:
     """Compile a zero-noise progressive-disclosure LLM Evidence Vault from live DB or legacy export files."""
+    eff_vault_engine = "selenium" if browser_engine.strip().lower() == "hybrid" else browser_engine
     if input_path is not None:
         res = validate_and_compile_vault_from_exports(
             input_path,
             output_dir,
             mode=mode,
-            browser_engine=browser_engine,
+            browser_engine=eff_vault_engine,
             sqlite_curated_only=curated_only,
         )
     else:

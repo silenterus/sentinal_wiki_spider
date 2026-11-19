@@ -10,7 +10,7 @@
 - [Quick Start & Standalone Installation](#quick-start--standalone-installation)
 - [Architecture & Two-Pass Pipeline](#architecture--two-pass-pipeline)
 - [Pass 1: Async IP-Range Wiki Discovery (`spider/`)](#pass-1-async-ip-range-wiki-discovery-spider)
-- [Pass 2: Pure-Async Wiki Crawler & Adapters (`crawler/`)](#pass-2-pure-async-wiki-crawler--adapters-crawler)
+- [Pass 2: Selenium 4 + CDP Deep Wiki Crawler & Adapters (`crawler/`)](#pass-2-selenium-4--cdp-deep-wiki-crawler--adapters-crawler)
 - [Forensic & Detection Engine (`forensics/`)](#forensic--detection-engine-forensics)
   - [Multi-Layer Recursive Decoder](#multi-layer-recursive-decoder)
   - [Chronological Revision Diff & Envelope Engine](#chronological-revision-diff--envelope-engine)
@@ -21,7 +21,7 @@
   - [Forensic Exporters](#forensic-exporters)
 - [Configuration Reference](#configuration-reference)
 - [CLI Reference (`sentinal-wiki-spider`)](#cli-reference-sentinal-wiki-spider)
-- [Database Layer (10 SQLAlchemy 2.0 Tables)](#database-layer-10-sqlalchemy-20-tables)
+- [Database Layer (12 SQLAlchemy 2.0 Tables)](#database-layer-12-sqlalchemy-20-tables)
 - [REST & WebSocket API + Security Headers](#rest--websocket-api--security-headers)
 - [Dual-Mode Web UI (`Simple View` and `Detailed Forensics`)](#dual-mode-web-ui-simple-view-and-detailed-forensics)
 - [Project Layout](#project-layout)
@@ -82,7 +82,7 @@ sentinal-wiki-spider ui --host 127.0.0.1 --port 8766
 sentinal-wiki-spider two-pass preset:prowiki-wikiservice --max-pages 30
 ```
 
-> **Note**: Target presets are loaded dynamically from [`presets/`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/presets) on disk (`*.txt`, `*.zone`, `*.json`, etc.). When `sources/` is absent on disk, SentinalWikiSpider still uses its built-in `BUILTIN_RECOVERED_SEQUENCES` (all 39 7-round benchmark task sequences).
+> **Note**: Target presets are loaded dynamically from [`presets/`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/presets) on disk (`*.txt`, `*.zone`, `*.json`, etc.). When `sources/` is absent on disk, SentinalWikiSpider still uses its built-in `BUILTIN_RECOVERED_SEQUENCES` (all 39 7-round benchmark task sequences).
 
 ---
 
@@ -92,60 +92,63 @@ sentinal-wiki-spider two-pass preset:prowiki-wikiservice --max-pages 30
 Inputs: CIDRs / Hyphenated IP Ranges / IP:port / [IPv6]:port / Hostnames / URLs / preset:*
    │
    ▼
-[PASS 1: Async IP-Range Wiki Surface Discovery (spider/)]
+[PASS 1: Early-Rejecting Async IP-Range Wiki Surface Discovery (spider/)]
    ├── Target Expansion & RFC 1918 Guardrails (spider/ranges.py)
    ├── Dynamic File-Based Presets Loader (spider/presets.py ← presets/)
-   ├── Async TCP Connect, X.509 DER SAN/CN + PTR rDNS, HTTP 400→HTTPS Upgrade (spider/pass1_scanner.py)
-   ├── 13 WIKI_DISCOVERY_PATHS + /robots.txt Disallow Wiki Probing
-   └── 4-Layer Wiki Fingerprinter across 7 Engine Profiles (spider/wiki_fingerprinter.py)
+   ├── Async TCP Connect + NAT-Safe SYN Pacer, X.509 DER SAN/CN + PTR rDNS (spider/pass1_scanner.py)
+   ├── 13 WIKI_DISCOVERY_PATHS + /robots.txt Probing w/ Gates G3/G4/G5 (spider/app_fingerprints.py)
+   ├── 4-Layer Wiki Fingerprinter across 7 Engine Profiles (spider/wiki_fingerprinter.py)
+   └── Stage 2 Differential Canary & Engine Protocol Handshake + host_cluster_id (spider/protocol_verifier.py)
           │
-          │  SQLite WAL / PostgreSQL: WikiTarget
-          │  (is_wiki, wiki_engine, wiki_confidence_score, has_open_write_surface,
-          │   is_get_mutation_candidate, recent_changes_url, page_index_url, api_endpoint_url)
+          │  SQLite WAL / PostgreSQL: WikiTarget (Only Protocol-Verified Wikis Promoted)
           ▼
-[PASS 2: Pure-Async Deep Wiki Crawl & AI Activity Verification (crawler/ + forensics/)]
+[PASS 2: Selenium 4 + CDP Deep Wiki Crawl & Inline 6-Stage Validator (crawler/ + forensics/)]
    ├── Auto-Promoted (auto_pass2=True) or Manual Trigger (pass2_orchestrator.py)
-   ├── PriorityFrontierQueue w/ Wiki URL Prioritization & Canonicalization (frontier.py)
-   ├── Pure Async httpx + selectolax Snapshot Extractor (extractor.py — No Selenium)
-   ├── 4 Wiki Adapters: UseModProWikiAdapter, OddmuseAdapter, MediaWikiAdapter, DokuPmMoinWikiAdapter
-   ├── Passive GET-Disguised Mutation Probe (mutation_probe.py)
-   └── Forensic Pipeline:
-          ├── 4-Stage Secret/PII & Header Redactor + RedactionAudit (forensics/redactor.py)
-          ├── Encoding Repair + 5-Depth URL Unquote + 6-Layer Base64 Decoder (forensics/decoder.py)
-          ├── Chronological Revision Diff + Wipe/Recreation + Delimiter Envelopes (forensics/diff_engine.py)
-          ├── 38 SIG_* Rules + 39 Benchmark Sequences + Handle Morphology + Clock Drift (forensics/signatures.py)
-          ├── 3-Axis Population Classifier (forensics/classifier.py)
-          └── [[ev-N: <page>@<rev>]] Citation-Validated Handle Portraits (forensics/portrait_summarizer.py)
+   ├── PriorityFrontierQueue w/ Gate G2 (.js/.css block) & Gate G4 (auth redirect block) (frontier.py)
+   ├── SeleniumCDPWorkerPool (selenium_browser.py + cdp_instrumentation.py) & Hybrid httpx Fast-Path (extractor.py)
+   │      ├── Page.addScriptToEvaluateOnNewDocument (VALIDATOR_PRELOAD_HOOK_JS)
+   │      ├── Live DOM Wiki Container Isolation (DOM_WIKI_ISOLATION_JS) + PNG Screenshots + CDP Logs
+   │      └── Isolated Loopback Carrier Sandbox (_EphemeralCarrierServer + Network.setBlockedURLs)
+   ├── 4 Wiki Adapters w/ Gate G6 Handle Sanitization (crawler/adapters/)
+   ├── Passive GET-Disguised Mutation Probe w/ Search-Form Guard (mutation_probe.py)
+   └── Inline Forensic & Verification Pipeline:
+          ├── Gates G1..G7 (noise_gates.py, handle_sanitizer.py) + 4-Stage Redactor (redactor.py)
+          ├── Token-Scoped Percent Unquote + 6-Layer Base64 Decoder + jsbeautifier (decoder.py, payload_formatter.py)
+          ├── Chronological Revision Diff on Isolated Wiki Prose + Prompt Envelopes (diff_engine.py)
+          ├── 38 SIG_* Rules + 38 Stage 4 Semantic Verifiers (signatures.py, sig_verifiers/)
+          ├── Stage 5 Empirical Corpus Correlator over sources/ (corpus_correlator.py)
+          ├── Composite 5-Stage Scoring & 4-Tier Verdict Engine (scoring.py) + 3-Axis Classifier (classifier.py)
+          └── Stage 6 Zero-Noise Exporters & Native LLM Evidence Vault Compiler (exporter.py, vault_compiler.py)
                  │
-                 ▼  Site-Level Rollup → WikiTarget (confirmed_ai_swarm | suspected_ai_activity | clean_wiki)
-[FastAPI REST + /ws/telemetry + CSP Headers + Dual-Mode Web UI (Simple Default / Detailed Forensics) + Exports]
+                 ▼  Site-Level Rollup → WikiTarget (confirmed_ai_swarm | suspected_ai_activity | clean_wiki | rejected_non_wiki)
+[FastAPI REST + /ws/telemetry + Screenshots + CSP Headers + Dual-Mode Web UI + LLM Evidence Vault]
 ```
 
 ---
 
 ## Pass 1: Async IP-Range Wiki Discovery (`spider/`)
 
-### Target Expansion, Streaming & Whole-Internet Guardrails ([`spider/ranges.py`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/spider/ranges.py))
+### Target Expansion, Streaming & Whole-Internet Guardrails ([`spider/ranges.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/spider/ranges.py))
 
 - `plan_target_specifications()` and `iter_target_endpoints()` (alongside backward-compatible `expand_target_specifications()`) stream IPv4/IPv6 CIDRs, full hyphenated ranges (`start-end`), last-octet IPv4 shorthand (`A.B.C.1-254`), `IP:port`, `[IPv6]:port`, bare hostnames, full `http(s)://` URLs, and single or wildcard `preset:*` references into `SpiderEndpoint` items in `O(1)` memory.
 - Supports `max_hosts=0` (unlimited host streaming) as well as bounded caps (`4096` default). For internet-scale ranges (`0.0.0.0/0`, `::/0`, `preset:all`, or collapsed pools `> 4096` IPv4 hosts), reserved/private/bogon subnets are automatically subtracted via `address_exclude()` when `allow_private_ips=False`, and hosts are streamed in a cycle-walking 4-round Feistel permutation (`_feistel_perm`) interleaved 16:1 with canonical IPv6 server interface IDs after direct curated targets.
 - `is_disallowed_ip()` still rejects strictly private/loopback CIDRs (e.g. `127.0.0.0/8`, `10.0.0.0/8`, `192.168.0.0/16`) unless `allow_private_ips=True` is set for lab mode, and Pass 1 HTTP probing enforces manual SSRF-safe redirects (`<= 5` hops), 256 KB body caps, subpath tarpit short-circuiting, bounded TLS/rDNS worker pools, and optional `--wikis-only` (`store_non_wikis=False`) persistence.
 
-### File-Based & Wildcard Target Presets ([`spider/presets.py`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/spider/presets.py) & [`presets/`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/presets))
+### File-Based & Wildcard Target Presets ([`spider/presets.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/spider/presets.py) & [`presets/`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/presets))
 
 `get_wiki_presets()`, `resolve_matching_presets()`, `iter_preset_target_tokens()`, and `resolve_preset_targets()` dynamically discover target presets from `settings.presets_dir` (`presets/`), supporting wildcard specs (`preset:all`, `preset:*`, `preset:ipv4/*`, `preset:ipv6/*`, `preset:root/*`), plain line-based target files (`.txt`, `.zone`, `.list`, `.cidr`, `.ips`, `.preset`) with optional `# label:`, `# description:`, `# ports:`, and `# category:` header comments, and `.json` preset files:
 
 | Preset ID | File | Targets / Ports |
 | :--- | :--- | :--- |
-| `preset:prowiki-wikiservice` | [`presets/prowiki-wikiservice.txt`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/presets/prowiki-wikiservice.txt) | `wikiservice.at` (`/dse`, `/probier`, `/fractal`, `/dorfwiki`, `/gruender`, `/demo`), `prowiki.org/wiki4d/` (`443, 80`) |
-| `preset:oddmuse-wikis` | [`presets/oddmuse-wikis.txt`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/presets/oddmuse-wikis.txt) | `texteditors.org/`, `ludism.org/` (`443, 80`) |
-| `preset:mediawiki-sandboxes` | [`presets/mediawiki-sandboxes.txt`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/presets/mediawiki-sandboxes.txt) | `publictestwiki.com/`, `en.uncyclopedia.co/` (`443, 80`) |
-| `preset:collision-agg-subnet` | [`presets/collision-agg-subnet.txt`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/presets/collision-agg-subnet.txt) | `178.105.23.0/24` on ports `8090, 80, 443` |
-| `preset:all-known-agent-wikis` | [`presets/all-known-agent-wikis.txt`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/presets/all-known-agent-wikis.txt) | All 14 documented agent wiki URLs (`443, 80`) |
-| `preset:custom_sites` | [`presets/custom_sites.txt`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/presets/custom_sites.txt) | Custom target CIDR / site list |
+| `preset:prowiki-wikiservice` | [`presets/prowiki-wikiservice.txt`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/presets/prowiki-wikiservice.txt) | `wikiservice.at` (`/dse`, `/probier`, `/fractal`, `/dorfwiki`, `/gruender`, `/demo`), `prowiki.org/wiki4d/` (`443, 80`) |
+| `preset:oddmuse-wikis` | [`presets/oddmuse-wikis.txt`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/presets/oddmuse-wikis.txt) | `texteditors.org/`, `ludism.org/` (`443, 80`) |
+| `preset:mediawiki-sandboxes` | [`presets/mediawiki-sandboxes.txt`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/presets/mediawiki-sandboxes.txt) | `publictestwiki.com/`, `en.uncyclopedia.co/` (`443, 80`) |
+| `preset:collision-agg-subnet` | [`presets/collision-agg-subnet.txt`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/presets/collision-agg-subnet.txt) | `178.105.23.0/24` on ports `8090, 80, 443` |
+| `preset:all-known-agent-wikis` | [`presets/all-known-agent-wikis.txt`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/presets/all-known-agent-wikis.txt) | All 14 documented agent wiki URLs (`443, 80`) |
+| `preset:custom_sites` | [`presets/custom_sites.txt`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/presets/custom_sites.txt) | Custom target CIDR / site list |
 | `preset:ipv4/<cc>` / `preset:ipv6/<cc>` | `presets/ipv4/*.zone`, `presets/ipv6/*.zone` | Per-country IPv4 & IPv6 CIDR zone presets |
 
-### Async Probing & TLS/rDNS Inspection ([`spider/pass1_scanner.py`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/spider/pass1_scanner.py))
+### Async Probing & TLS/rDNS Inspection ([`spider/pass1_scanner.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/spider/pass1_scanner.py))
 
 For each expanded endpoint, `execute_pass1_scan_async()` (with default concurrency `64`) performs:
 
@@ -161,7 +164,7 @@ For each expanded endpoint, `execute_pass1_scan_async()` (with default concurren
    - `/doku.php?do=recent`, `/pmwiki.php?n=Main.RecentChanges`
 5. **Cooperative Job Control & Auto-Promotion**: Supports `pause_pass1_job()`, `resume_pass1_job()`, and `stop_pass1_job()`, and automatically chains Pass 2 via `promote_wikis_to_pass2_async()` when `auto_pass2=True`.
 
-### 4-Layer Wiki Fingerprinter ([`spider/wiki_fingerprinter.py`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/spider/wiki_fingerprinter.py))
+### 4-Layer Wiki Fingerprinter ([`spider/wiki_fingerprinter.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/spider/wiki_fingerprinter.py))
 
 `fingerprint_wiki_response()` evaluates HTTP headers, `<title>`, `<meta name="generator">`, `<form>` elements, `<a href>` links, `robots.txt` disallows, and probed paths across 4 layers:
 
@@ -172,39 +175,41 @@ For each expanded endpoint, `execute_pass1_scan_async()` (with default concurren
 
 ---
 
-## Pass 2: Pure-Async Wiki Crawler & Adapters (`crawler/`)
+## Pass 2: Selenium 4 + CDP Deep Wiki Crawler & Adapters (`crawler/`)
 
-### Pure-Async HTTP + `selectolax` Extractor ([`crawler/extractor.py`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/crawler/extractor.py))
+### Selenium 4 + CDP Pool & Hybrid `httpx` + `selectolax` Extractor ([`crawler/selenium_browser.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/crawler/selenium_browser.py), [`crawler/cdp_instrumentation.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/crawler/cdp_instrumentation.py), [`crawler/extractor.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/crawler/extractor.py))
 
-`AsyncWikiPageExtractor` and `build_snapshot_from_response()` harvest HTML, raw wikitext, and JSON API responses concurrently without launching a headless browser:
+Pass 2 renders HTML wiki pages through `SeleniumCDPWorkerPool` (with `hybrid`, `playwright`, and offline `httpx` fallback modes) while fast-pathing structured `api.php?format=json` and raw plaintext wikitext endpoints through `AsyncWikiPageExtractor`:
 
-- Extracts `<title>`, `<meta>` tags, HTML comments, `<template>`, `<script>`, `<form>` + hidden inputs, `data-*` attributes, MediaWiki `mw.config` JS globals (`wgPageName`, `wgScriptPath`, `wgRevisionId`, `wgUserName`), and outbound links into a `WikiPageSnapshot`.
-- Extracts primary article containers (`#mw-content-text .mw-parser-output`, `#mw-content-text`, `#dokuwiki__content`, `#wikitext`, `#wiki-content`, `.wiki-content`, `#content`, `.content`, `main`, `article`) separately from chrome/menus for clean revision diffs, while excluding `<script>`/`<style>`/`<noscript>` blocks from visible text.
-- Detects raw wikitext (`raw=1`, `action=raw`, `action=source`, `do=export_raw`, `text/plain`) and `api.php` JSON payloads automatically.
+- Injects `VALIDATOR_PRELOAD_HOOK_JS` via CDP `Page.addScriptToEvaluateOnNewDocument` to monitor `XMLHttpRequest.prototype.open/send`, `window.fetch`, `navigator.sendBeacon`, `(new Image()).src`, `window.open`, dynamic `<script>` / hidden `2x2` `<iframe>` insertions, and Alibaba/Amap anti-bot globals (`window.umx`, `window.__fycb`, `window.__baxia__`).
+- Runs `DOM_WIKI_ISOLATION_JS` (or offline Lexbor `isolate_wiki_prose_offline()`) to extract clean `isolated_wiki_prose` strictly from engine-specific article containers (`#mw-content-text .mw-parser-output`, `#dokuwiki__content .page`, `#wikitext`, `#content #page`, `div.content`, or UseMod/Oddmuse `body>hr..hr`), eliminating `<head>`, `<meta>`, JSON-LD, and site-chrome bleed.
+- Captures full-page and wiki-container PNG screenshots (`data/screenshots/`), filtered CDP network summaries, and runs decoded Base64 HTML/JS carriers inside an isolated loopback sandbox (`_EphemeralCarrierServer` + CDP `Network.setBlockedURLs`).
+- Separates `<script src>` into `external_script_srcs` (never enqueued as wiki pages) and blocks static `.js`/`.css`/font/media bundles via Gate `G2` in `frontier.py`.
 
-### Wiki Frontier & Passive GET-Mutation Probe ([`crawler/frontier.py`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/crawler/frontier.py), [`crawler/mutation_probe.py`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/crawler/mutation_probe.py))
+### Wiki Frontier & Passive GET-Mutation Probe ([`crawler/frontier.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/crawler/frontier.py), [`crawler/mutation_probe.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/crawler/mutation_probe.py))
 
 - **`PriorityFrontierQueue`**: Normalizes URLs (`canonicalize_url` supporting both `&` and `;` CGI delimiters), enforces same-domain scope, skips static assets and auth/destructive endpoints (`action=logout/login/register`, `Special:UserLogin`, `Special:Search`, `do=login/logout/admin`), and boosts priority for `action=rc/history/browse/index/diff/raw/info/source`, `do=recent/revisions/export_raw/index`, `revision=`, `oldid=`, `raw=1`, `api.php`, `Template:*`, `WillkommenImWiki`, `TestSeite`, and `Sandbox`.
 - **`inspect_url_and_forms_for_get_mutation()`**: Passively flags query verb overrides (`_method`, `http_method`, `x-http-method-override`), state-mutating query actions (`action=save/edit/...`), oversized query payloads (`>120` chars in mutation keys or URLs `>380` chars), and `<form method="GET">` with `<textarea>` or mutation field names—without sending active mutating requests.
 
-### Wiki Engine Adapters ([`crawler/adapters/`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/crawler/adapters/__init__.py))
+### Wiki Engine Adapters ([`crawler/adapters/`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/crawler/adapters/__init__.py))
 
 `select_wiki_adapter()` routes snapshots to one of 4 specialized adapters:
 
 | Adapter | File | Engines Covered | Extraction & Follow-Up Behavior |
 | :--- | :--- | :--- | :--- |
-| `UseModProWikiAdapter` | [`usemod_prowiki.py`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/crawler/adapters/usemod_prowiki.py) | `usemod_prowiki` | Parses `?action=rc&all=1&showedit=1`, `?action=index`, `?action=history&id=<slug>`, and `?action=browse&id=<slug>&revision=<N>`; extracts `-- Handle` signoffs and promotes history/revision links while skipping edit/auth links. |
-| `OddmuseAdapter` | [`oddmuse.py`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/crawler/adapters/oddmuse.py) | `oddmuse` | Parses semicolon-delimited `?action=rc`, `?action=history;id=<slug>`, and promotes raw wikitext `?action=browse;raw=1;id=<slug>;revision=<N>`. |
-| `MediaWikiAdapter` | [`mediawiki.py`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/crawler/adapters/mediawiki.py) | `mediawiki` | Parses HTML `Special:RecentChanges`, `Special:AllPages`, `action=history`, `oldid=<N>`, and `Template:*` pages, **and** batch-queries `api.php?action=query&list=recentchanges` + `prop=revisions&rvprop=ids\|timestamp\|user\|comment\|content&rvlimit=50&rvdir=newer` (including empty wiped revisions and `slots.main`). |
-| `DokuPmMoinWikiAdapter` | [`generic_wiki.py`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/crawler/adapters/generic_wiki.py) | `dokuwiki`, `pmwiki`, `moinmoin`, `generic_wiki` | Enqueues engine-appropriate RecentChanges/index/history/raw URLs (`?do=recent`, `?do=revisions`, `?do=export_raw` for DokuWiki; `?n=Main.RecentChanges`, `?action=diff`, `?action=source` for PmWiki; `/RecentChanges`, `/TitleIndex`, `?action=info`, `?action=raw` for MoinMoin; `/RecentChanges`, `?action=history` for generic wikis). |
+| `UseModProWikiAdapter` | [`usemod_prowiki.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/crawler/adapters/usemod_prowiki.py) | `usemod_prowiki` | Parses `?action=rc&all=1&showedit=1`, `?action=index`, `?action=history&id=<slug>`, and `?action=browse&id=<slug>&revision=<N>`; extracts `-- Handle` signoffs and promotes history/revision links while skipping edit/auth links. |
+| `OddmuseAdapter` | [`oddmuse.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/crawler/adapters/oddmuse.py) | `oddmuse` | Parses semicolon-delimited `?action=rc`, `?action=history;id=<slug>`, and promotes raw wikitext `?action=browse;raw=1;id=<slug>;revision=<N>`. |
+| `MediaWikiAdapter` | [`mediawiki.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/crawler/adapters/mediawiki.py) | `mediawiki` | Parses HTML `Special:RecentChanges`, `Special:AllPages`, `action=history`, `oldid=<N>`, and `Template:*` pages, **and** batch-queries `api.php?action=query&list=recentchanges` + `prop=revisions&rvprop=ids\|timestamp\|user\|comment\|content&rvlimit=50&rvdir=newer` (including empty wiped revisions and `slots.main`). |
+| `DokuPmMoinWikiAdapter` | [`generic_wiki.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/crawler/adapters/generic_wiki.py) | `dokuwiki`, `pmwiki`, `moinmoin`, `generic_wiki` | Enqueues engine-appropriate RecentChanges/index/history/raw URLs (`?do=recent`, `?do=revisions`, `?do=export_raw` for DokuWiki; `?n=Main.RecentChanges`, `?action=diff`, `?action=source` for PmWiki; `/RecentChanges`, `/TitleIndex`, `?action=info`, `?action=raw` for MoinMoin; `/RecentChanges`, `?action=history` for generic wikis). |
 
-### Pass 2 Orchestration & Verdict Rollup ([`crawler/pass2_orchestrator.py`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/crawler/pass2_orchestrator.py))
+### Pass 2 Orchestration & Verdict Rollup ([`crawler/pass2_orchestrator.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/crawler/pass2_orchestrator.py))
 
 `execute_pass2_crawl_async()` crawls promoted `WikiTarget` records (or explicit `seed_urls`), converges multi-revision URLs onto one canonical `WikiPage` (`_canonical_wiki_page_url`), runs the forensic pipeline per isolated revision diff, persists `RedactionAudit`, `DecodedPayload`, `WikiFinding`, and `AgentHandleProfile` rows, refreshes downstream diffs when revisions arrive out of order (`refresh_page_revision_diffs`), and computes the site-level `WikiTarget.ai_verdict` (`rollup_wiki_target_verdict`):
 
-- **`confirmed_ai_swarm`**: `ai_activity_score >= 0.65` or `>= 1` `high`/`critical` `SIG_*` finding.
-- **`suspected_ai_activity`**: `0.30 <= ai_activity_score < 0.65` or `>= 1` `medium`/`low`/`info` finding.
-- **`clean_wiki`**: `ai_activity_score < 0.30` and `0` findings after crawling pages/revisions.
+- **`confirmed_ai_swarm`**: `>= 1` `VERIFIED_TRUE_POSITIVE` finding (`S_final >= 0.80`), OR `>= 2` `CORROBORATED_SUSPICIOUS` findings across distinct technique lanes with `ai_activity_score >= 0.65`, OR `>= 1` active `high`/`critical` finding.
+- **`suspected_ai_activity`**: `>= 1` active `CORROBORATED_SUSPICIOUS` or `NEEDS_LLM_REVIEW` finding (`0.25 <= S_final < 0.80`).
+- **`clean_wiki`**: Verified wiki target with `0` active findings after Pass 2 crawl.
+- **`rejected_non_wiki`**: Target ruled out by Gate `G5` non-wiki application fingerprinter, Stage 2 differential canary (`FALSE_WIKI_CATCHALL`), or Gate `G7` catch-all clone short-circuit.
 - **`unverified`**: Crawl failed (`pass2_status="failed"`, `0` pages captured) or Pass 2 has not yet run.
 
 ---
@@ -213,7 +218,7 @@ For each expanded endpoint, `execute_pass1_scan_async()` (with default concurren
 
 ### Multi-Layer Recursive Decoder
 
-Implemented in [`forensics/decoder.py`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/forensics/decoder.py):
+Implemented in [`forensics/decoder.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/forensics/decoder.py):
 
 - **`normalize_encoding()`**: Repairs UTF-8 byte sequences mis-decoded as Latin-1 while computing `sha256_raw` over the original bytes.
 - **`unwrap_percent_encoding()`**: Iteratively decodes percent-encoded strings up to `max_url_unquote_depth` (`5` default).
@@ -221,7 +226,7 @@ Implemented in [`forensics/decoder.py`](file:///i:/PenetrationTesting/detection/
 
 ### Chronological Revision Diff & Envelope Engine
 
-Implemented in [`forensics/diff_engine.py`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/forensics/diff_engine.py):
+Implemented in [`forensics/diff_engine.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/forensics/diff_engine.py):
 
 - **`extract_post_from_revision()`**: Isolates net-new post content per revision (`initial_post`, `explicit_span`, `appended_text`, `recreated_post`, `line_diff_insert`, `replacement_diff`) so findings are attributed strictly to the revision and author handle that introduced them.
 - **`is_deleted_or_stub()`**: Detects HTTP `404`/`410`, wiki stub markers (`created`, `Beschreibe hier die neue Seite.`, `Describe the new page here.`), deletion tombstones, and `> 90%` body shrinkage relative to `previous_peak_len`, setting `is_deleted_stub` and `was_deleted_and_recreated` / `is_recreated`.
@@ -229,7 +234,7 @@ Implemented in [`forensics/diff_engine.py`](file:///i:/PenetrationTesting/detect
 
 ### 4-Stage PII & Secret Redactor
 
-Implemented in [`forensics/redactor.py`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/forensics/redactor.py), where `redact_text_with_audit()` and `redact_headers_with_audit()` scrub sensitive material before persistence or API/export output while auditing counts and SHA-256 digests into `RedactionAudit`:
+Implemented in [`forensics/redactor.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/forensics/redactor.py), where `redact_text_with_audit()` and `redact_headers_with_audit()` scrub sensitive material before persistence or API/export output while auditing counts and SHA-256 digests into `RedactionAudit`:
 
 1. **Nested Base64 Secret Scrubbing**: Checks up to `6` Base64 layers for embedded secrets/PII (`[REDACTED_BASE64]`).
 2. **Percent-Encoded Secret Scrubbing**: Unwraps up to `2` percent-encoding layers to catch encoded keys (`[REDACTED_ENCODED_KEY]`).
@@ -238,11 +243,11 @@ Implemented in [`forensics/redactor.py`](file:///i:/PenetrationTesting/detection
 
 ### 3-Axis Population Classifier
 
-Implemented in [`forensics/classifier.py`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/forensics/classifier.py), where `score_and_classify_population()` and `resolve_dominant_population()` score text, URLs, decoded payloads, and triggered rules across `timed_quiz_score`, `retrieval_cache_score`, and `carrier_exfil_score`, assigning `dominant_population` ∈ `{timed_quiz, retrieval_cache, carrier_exfil, mixed, benign}`.
+Implemented in [`forensics/classifier.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/forensics/classifier.py), where `score_and_classify_population()` and `resolve_dominant_population()` score text, URLs, decoded payloads, and triggered rules across `timed_quiz_score`, `retrieval_cache_score`, and `carrier_exfil_score`, assigning `dominant_population` ∈ `{timed_quiz, retrieval_cache, carrier_exfil, mixed, benign}`.
 
 ### 38 Wiki-Tiered Signature Rules & 39 Embedded Sequences
 
-Implemented in [`forensics/signatures.py`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/forensics/signatures.py), where `evaluate_signatures()` evaluates all **38 `SIG_*` rules** organized into 4 Wiki Detection Tiers across 5 families, alongside `analyze_handle_morphology()`, `detect_clock_drift()` (`>48h` drift vs. authoritative revision timestamp or crawl wall clock), and `RECOVERED_SEQUENCES` (all **39** 7-round benchmark sequences embedded in `BUILTIN_RECOVERED_SEQUENCES`, with TSV override from `recovered_sequences.tsv` when `sources/` is available and topic-context guarding on year-only sequences):
+Implemented in [`forensics/signatures.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/forensics/signatures.py), where `evaluate_signatures()` evaluates all **38 `SIG_*` rules** organized into 4 Wiki Detection Tiers across 5 families, alongside `analyze_handle_morphology()`, `detect_clock_drift()` (`>48h` drift vs. authoritative revision timestamp or crawl wall clock), and `RECOVERED_SEQUENCES` (all **39** 7-round benchmark sequences embedded in `BUILTIN_RECOVERED_SEQUENCES`, with TSV override from `recovered_sequences.tsv` when `sources/` is available and topic-context guarding on year-only sequences):
 
 <details>
 <summary><strong>Tier A — Direct Wiki Swarm Collusion (<code>SWARM_COLLUSION</code>, 10 Rules)</strong></summary>
@@ -316,7 +321,7 @@ Implemented in [`forensics/signatures.py`](file:///i:/PenetrationTesting/detecti
 
 ### Evidence-Validated Handle Portraits
 
-Implemented in [`forensics/portrait_summarizer.py`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/forensics/portrait_summarizer.py):
+Implemented in [`forensics/portrait_summarizer.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/forensics/portrait_summarizer.py):
 
 - `build_evidence_packet()` aggregates revisions, touched wikis/pages, triggered `SIG_*` rules, matched benchmark sequences, and `>48h` clock drift.
 - `classify_handle_role()` assigns observable roles (`launchpad_coordinator`, `timed_quiz_colluder`, `template_filter_bypasser`, `egress_tunneler`, `retrieval_cache_harvester`, `carrier_exfil_operator`, `swarm_camel_handle`, `wiki_contributor`).
@@ -325,19 +330,19 @@ Implemented in [`forensics/portrait_summarizer.py`](file:///i:/PenetrationTestin
 
 ### Forensic Exporters
 
-Implemented in [`forensics/exporter.py`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/forensics/exporter.py) and [`db/engine.py`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/db/engine.py):
+Implemented in [`forensics/exporter.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/forensics/exporter.py) and [`db/engine.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/db/engine.py):
 
 - `export_findings_jsonl()`: Newline-delimited JSON findings with optional `evidence_metadata`.
 - `export_findings_sarif()`: SARIF v2.1.0 report embedding all 38 driver rule definitions and physical wiki/page locations.
 - `export_findings_csv()`: RFC 4180 CSV export.
 - `render_wiki_html_report()`: XSS-escaped, self-contained HTML forensic report covering KPIs, Pass 1/Pass 2 wiki verdicts, agent handle profiles, and redacted findings.
-- `export_sqlite_snapshot_bytes()` ([`db/engine.py`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/db/engine.py)): Binary SQLite backup snapshot.
+- `export_sqlite_snapshot_bytes()` ([`db/engine.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/db/engine.py)): Binary SQLite backup snapshot.
 
 ---
 
 ## Configuration Reference
 
-Managed by `Settings(BaseSettings)` in [`src/sentinal_wiki_spider/config.py`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/config.py) with `env_prefix = "WIKI_SPIDER_"` and `.env` support:
+Managed by `Settings(BaseSettings)` in [`src/sentinal_wiki_spider/config.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/config.py) with `env_prefix = "WIKI_SPIDER_"` and `.env` support:
 
 | Env Variable | Default | Description |
 | :--- | :--- | :--- |
@@ -396,7 +401,7 @@ Managed by `Settings(BaseSettings)` in [`src/sentinal_wiki_spider/config.py`](fi
 
 ## CLI Reference (`sentinal-wiki-spider`)
 
-Implemented in [`src/sentinal_wiki_spider/cli.py`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/cli.py) (invokable as `sentinal-wiki-spider` or `python -m sentinal_wiki_spider.cli`):
+Implemented in [`src/sentinal_wiki_spider/cli.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/cli.py) (invokable as `sentinal-wiki-spider` or `python -m sentinal_wiki_spider.cli`):
 
 | Command | Options & Defaults | Description |
 | :--- | :--- | :--- |
@@ -416,7 +421,7 @@ Implemented in [`src/sentinal_wiki_spider/cli.py`](file:///i:/PenetrationTesting
 
 ## Database Layer (12 SQLAlchemy 2.0 Tables)
 
-Defined in [`src/sentinal_wiki_spider/db/models.py`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/db/models.py) and managed by [`src/sentinal_wiki_spider/db/engine.py`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/db/engine.py) (enabling SQLite `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, `PRAGMA foreign_keys=ON`, automatic idempotent schema migrations, or PostgreSQL):
+Defined in [`src/sentinal_wiki_spider/db/models.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/db/models.py) and managed by [`src/sentinal_wiki_spider/db/engine.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/db/engine.py) (enabling SQLite `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, `PRAGMA foreign_keys=ON`, automatic idempotent schema migrations, or PostgreSQL):
 
 1. **`Pass1Job` (`pass1_jobs`)** — Tracks Pass 1 scan ranges, ports, configuration, progress (`total_endpoints_planned`, `endpoints_probed`, `endpoints_skipped`, `resume_cursor`, `completed_ahead_json`, `last_checkpoint_at`, `live_hosts_found`, `wikis_confirmed`), `auto_pass2`, and `promoted_pass2_job_id`.
 2. **`Pass1ProcessedIpv4Block` (`pass1_processed_ipv4_blocks`)** & **`Pass1ProcessedEndpoint` (`pass1_processed_endpoints`)** — Compact `/16` IPv4 bitset/u16 blocks and IPv6/hostname/URL records storing already-probed Pass 1 `(ip/host, port)` endpoints so stopped scans resume cleanly and subsequent runs skip processed targets.
@@ -434,7 +439,7 @@ Defined in [`src/sentinal_wiki_spider/db/models.py`](file:///i:/PenetrationTesti
 
 ## REST & WebSocket API + Security Headers
 
-Implemented in [`src/sentinal_wiki_spider/api/app.py`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/api/app.py) and [`src/sentinal_wiki_spider/api/routes.py`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/api/routes.py). Every HTTP response sets hardened headers:
+Implemented in [`src/sentinal_wiki_spider/api/app.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/api/app.py) and [`src/sentinal_wiki_spider/api/routes.py`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/api/routes.py). Every HTTP response sets hardened headers:
 - `Content-Security-Policy`: `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; object-src 'none';`
 - `X-Content-Type-Options`: `nosniff`
 - `X-Frame-Options`: `DENY`
@@ -472,7 +477,7 @@ Implemented in [`src/sentinal_wiki_spider/api/app.py`](file:///i:/PenetrationTes
 
 ## Dual-Mode Web UI (`Simple View` and `Detailed Forensics`)
 
-Served from [`ui/templates/index.html`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/ui/templates/index.html), [`ui/static/app.js`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/ui/static/app.js), and [`ui/static/styles.css`](file:///i:/PenetrationTesting/detection/sentinal_wiki_spider/src/sentinal_wiki_spider/ui/static/styles.css) with zero external JS/CDN dependencies.
+Served from [`ui/templates/index.html`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/ui/templates/index.html), [`ui/static/app.js`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/ui/static/app.js), and [`ui/static/styles.css`](file:///i:/PenetrationTesting/detection/new_try/sentinal_wiki_spider/src/sentinal_wiki_spider/ui/static/styles.css) with zero external JS/CDN dependencies.
 
 - **Persistent Mode Switch (`#uiModeToggle`)**: Toggles `body[data-ui-mode="simple"]` ↔ `body[data-ui-mode="detailed"]` (saved in `localStorage` under `wikiSpiderUiMode`, or initialized via `?mode=simple|detailed`).
 - **Simple View (Default)**: Displays only 3 focused components:

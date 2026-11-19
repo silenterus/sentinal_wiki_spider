@@ -186,9 +186,16 @@ def build_evidence_packet(session: Session, profile: AgentHandleProfile) -> dict
                     skey = str(seq_m.get("seq_id") or seq_m.get("inferred_prompt"))
                     seq_by_key[skey] = seq_m
             for cm in ((f.evidence_metadata_json or {}).get("corpus_matches") or []):
-                if isinstance(cm, dict) and cm.get("source_repo"):
-                    corpus_incident_tags.add(f"{cm['source_repo']} ({cm.get('match_type', 'match')})")
-            if getattr(f, "corpus_summary", None) and not corpus_incident_tags:
+                if isinstance(cm, dict):
+                    src_repo = cm.get("source_repo") or cm.get("source")
+                    if src_repo:
+                        m_kind = cm.get("match_type") or cm.get("kind") or "match"
+                        corpus_incident_tags.add(f"{src_repo} ({m_kind})")
+            if (
+                float(getattr(f, "corpus_score", 0.0) or 0.0) > 0.0
+                and getattr(f, "corpus_summary", None)
+                and not corpus_incident_tags
+            ):
                 corpus_incident_tags.add(str(f.corpus_summary)[:120])
 
         if len(evidence_links) < 4:
