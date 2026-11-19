@@ -35,7 +35,7 @@ _BARE_PROXY_URL_RE = re.compile(
 # Rule 13: Benchmark datasets (specific vs broad domains)
 _SPECIFIC_DATASET_RE = re.compile(
     r"(?:sec\.gov/files/(?:regcf-map/)?county\.json|investor\.gov/files/county\.json|"
-    r"regCF_county_\d{4}|(?:api\.)?datausa\.io/(?:tesseract-proxy|api)|"
+    r"regCF_county_\d{4}|(?:api\.)?datausa\.io/(?:tesseract(?:-proxy)?|api)|"
     r"viz\.aihw\.gov\.au|vizhub\.healthdata\.org)",
     re.IGNORECASE,
 )

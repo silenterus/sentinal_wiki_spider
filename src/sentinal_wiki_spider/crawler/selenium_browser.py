@@ -473,7 +473,11 @@ class SeleniumCDPWorkerPool(BrowserBackend):
                             except Exception:
                                 pass
 
-                        if res.wiki_container_selector and not res.wiki_container_selector.startswith("body>"):
+                        if (
+                            res.wiki_container_selector
+                            and not res.wiki_container_selector.startswith("body>")
+                            and ":prowiki-" not in res.wiki_container_selector
+                        ):
                             try:
                                 from selenium.webdriver.common.by import By
 

@@ -366,6 +366,7 @@ def get_wiki_presets(
 
 
 def _normalize_preset_needle(preset_spec: str) -> tuple[str, str, str] | None:
+    """Normalize a preset token (`preset:foo`, `@foo.txt`, `presets/foo.txt`, `./presets/foo.txt`, or `/.../presets/foo.txt`)."""
     raw = (preset_spec or "").strip().replace("\\", "/")
     if not raw:
         return None
@@ -373,11 +374,22 @@ def _normalize_preset_needle(preset_spec: str) -> tuple[str, str, str] | None:
         return None
     needle = raw.lower()
     if needle.startswith("preset:"):
-        needle_bare = needle[len("preset:") :].lstrip("./")
-        needle_prefixed = f"preset:{needle_bare}"
+        needle_bare = needle[len("preset:") :].strip()
+    elif needle.startswith("@"):
+        needle_bare = needle[1:].strip()
     else:
-        needle_bare = needle.lstrip("./")
-        needle_prefixed = f"preset:{needle_bare}"
+        needle_bare = needle
+    while needle_bare.startswith("./"):
+        needle_bare = needle_bare[2:]
+    if needle_bare.startswith("presets/"):
+        needle_bare = needle_bare[len("presets/") :].strip()
+    elif "/presets/" in needle_bare:
+        idx = needle_bare.rfind("/presets/")
+        needle_bare = needle_bare[idx + len("/presets/") :].strip()
+    needle_bare = needle_bare.strip("/")
+    if not needle_bare:
+        return None
+    needle_prefixed = f"preset:{needle_bare}"
     return needle, needle_bare, needle_prefixed
 
 
@@ -396,7 +408,7 @@ def get_wiki_preset(
     *,
     include_ranges: bool = True,
 ) -> WikiPreset | None:
-    """Resolve a single preset specification (e.g. `preset:ipv4/de`) from `presets/`."""
+    """Resolve a single preset specification (e.g. `preset:ipv4/de`, `./presets/foo.txt`, or direct preset path)."""
     norm = _normalize_preset_needle(preset_spec)
     if norm is None:
         return None
@@ -407,6 +419,21 @@ def get_wiki_preset(
     for entry in entries:
         if needle in entry.aliases or needle_bare in entry.aliases or needle_prefixed in entry.aliases:
             return _build_preset_from_file(entry, include_ranges=include_ranges)
+
+    # Fallback: resolve direct file path pointing to a file inside the configured presets root
+    raw_stripped = (preset_spec or "").strip()
+    if raw_stripped and ".." not in raw_stripped.replace("\\", "/").split("/"):
+        try:
+            cand_path = Path(raw_stripped)
+            if cand_path.is_file():
+                cand_resolved = cand_path.resolve()
+                root_resolved = root.resolve()
+                if cand_resolved.is_relative_to(root_resolved):
+                    for entry in entries:
+                        if entry.path.resolve() == cand_resolved:
+                            return _build_preset_from_file(entry, include_ranges=include_ranges)
+        except OSError:
+            pass
     return None
 
 

@@ -348,6 +348,19 @@ def _build_wiki_seed_urls(wiki: WikiTarget) -> list[str]:
         if u and u.startswith(("http://", "https://")) and u not in seeds:
             seeds.append(u)
 
+    # Seed sibling sub-wikis discovered on root portal landing pages (e.g., ludism.org -> /scwiki, /mentat, /ppwiki, /gamedesign, /gbgwiki)
+    proto_details = wiki.protocol_details_json if isinstance(wiki.protocol_details_json, dict) else {}
+    subwiki_rc_urls = proto_details.get("discovered_subwiki_rc_urls")
+    if isinstance(subwiki_rc_urls, list):
+        for sub_u in subwiki_rc_urls[:8]:
+            if isinstance(sub_u, str) and sub_u.startswith(("http://", "https://")):
+                if sub_u not in seeds:
+                    seeds.append(sub_u)
+                sub_base = sub_u.split("?", 1)[0].rstrip("/")
+                sub_idx = f"{sub_base}?action=index"
+                if sub_base and sub_idx not in seeds:
+                    seeds.append(sub_idx)
+
     if wiki.api_endpoint_url and wiki.api_endpoint_url.startswith(("http://", "https://")):
         api_base = wiki.api_endpoint_url.split("?", 1)[0]
         rc_api = (

@@ -64,6 +64,22 @@ HISTORY_REV_LINK_ALT_RE = re.compile(
 )
 
 
+def _is_prowiki_surface(url: str, raw_html: str) -> bool:
+    """Return True when the target is ProWiki (uses `diff=4`, rejects `action=history`)."""
+    low_url = (url or "").lower()
+    low_html = (raw_html or "")[:32768].lower()
+    if "action=history" in low_html and "invalid command: action=history" not in low_html and "befehl: action=history" not in low_html:
+        return False
+    if any(host in low_url for host in ("wikiservice.at", "prowiki.org")):
+        return True
+    if any(
+        tok in low_html
+        for tok in ("prowiki", "diff=4", "invalid command: action=history", "ungültiger befehl: action=history", "ung&uuml;ltiger befehl: action=history")
+    ):
+        return True
+    return False
+
+
 def maybe_promote_cgi_page_link(
     abs_url: str,
     page_split,
@@ -71,6 +87,7 @@ def maybe_promote_cgi_page_link(
     priority_urls: list[str],
     *,
     include_history: bool,
+    supports_history_action: bool = True,
     include_raw: bool = False,
 ) -> bool:
     link_split = safe_urlsplit(abs_url)
@@ -90,7 +107,7 @@ def maybe_promote_cgi_page_link(
     ):
         return False
     priority_urls.append(abs_url)
-    if include_history:
+    if include_history and supports_history_action:
         priority_urls.append(f"{cgi_base}?action=history&id={target_slug}")
     if include_raw:
         priority_urls.append(f"{cgi_base}?action=browse;raw=1;id={target_slug}")
@@ -104,6 +121,7 @@ def collect_cgi_wiki_followups(
     base_priority_urls: list[str],
     *,
     priority_keywords: tuple[str, ...],
+    supports_history_action: bool = True,
     include_raw: bool = False,
 ) -> tuple[list[str], list[str]]:
     split = safe_urlsplit(snapshot.final_url)
@@ -135,6 +153,7 @@ def collect_cgi_wiki_followups(
                 cgi_base,
                 priority_urls,
                 include_history=True,
+                supports_history_action=supports_history_action,
                 include_raw=include_raw,
             )
 
@@ -151,6 +170,7 @@ def collect_cgi_wiki_followups(
                 cgi_base,
                 priority_urls,
                 include_history=is_listing_action,
+                supports_history_action=supports_history_action,
                 include_raw=include_raw,
             ):
                 followup_urls.append(abs_link)
@@ -204,11 +224,15 @@ class UseModProWikiAdapter(BaseWikiAdapter):
                 if base_cand.lower().endswith(".cgi") and safe_urlsplit(base_cand).netloc == split.netloc:
                     cgi_base = base_cand
                     break
+        supports_history = not _is_prowiki_surface(snapshot.final_url, snapshot.raw_html)
         if "wiki" in cgi_base.lower() or cgi_base.lower().endswith(".cgi") or q_dict.get("action") or q_dict.get("id"):
-            base_priority.append(f"{cgi_base}?action=rc&all=1&showedit=1")
+            base_priority.append(f"{cgi_base}?action=rc&days=365&all=1&showedit=1")
             base_priority.append(f"{cgi_base}?action=index")
             if page_slug and not is_listing_action and page_slug.lower() not in ("rc", "index", "homepage"):
-                base_priority.append(f"{cgi_base}?action=history&id={page_slug}")
+                if supports_history:
+                    base_priority.append(f"{cgi_base}?action=history&id={page_slug}")
+                else:
+                    base_priority.append(f"{cgi_base}?action=browse&diff=4&id={page_slug}")
                 base_priority.append(f"{cgi_base}?action=browse&id={page_slug}")
 
         priority_urls, followup_urls = collect_cgi_wiki_followups(
@@ -224,6 +248,7 @@ class UseModProWikiAdapter(BaseWikiAdapter):
                 "WillkommenImWiki",
                 "TestSeite",
             ),
+            supports_history_action=supports_history,
             include_raw=False,
         )
 

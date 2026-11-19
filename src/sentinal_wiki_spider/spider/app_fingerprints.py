@@ -27,8 +27,11 @@ _AUTHENTIC_WIKI_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "usemod_prowiki_cgi",
         re.compile(
             r"(?:<meta\s+name=[\"']generator[\"']\s+content=[\"'](?:UseModWiki|Oddmuse|ProWiki)"
-            r"|wiki\.(?:cgi|pl)\?action=(?:history|edit|browse|rc|index)&(?:amp;)?id="
-            r"|href=[\"'][^\"']*\?action=(?:history|edit|browse)&(?:amp;)?id="
+            r"|<link\s+rel=[\"']alternate[\"']\s+type=[\"']application/wiki[\"']"
+            r"|(?:wiki2?\.cgi|wiki\.pl)\?action=(?:history|edit|browse|rc|index)[;&](?:amp;)?id="
+            r"|href=[\"'][^\"']*\?action=(?:history|edit|browse)[;&](?:amp;)?id="
+            r"|\?action=(?:rc|index|edit|browse|history)[;&](?:amp;)?id="
+            r"|class=[\"'](?:recentchanges|rc|pageindex|index)[\"'][^>]*href=[\"'][^\"']*\?action=(?:rc|index)"
             r"|action=browse;id="
             r"|oddmuse\.org|usemod\.com|ProWiki)",
             re.I,

@@ -170,7 +170,12 @@ class Pass1ProcessedTracker:
             int(p) for p in session.scalars(select(Pass1ProcessedIpv4Block.port).distinct()).all()
         )
         self._non_v4_count: int = int(
-            session.scalar(select(func.count(Pass1ProcessedEndpoint.id))) or 0
+            session.scalar(
+                select(func.count(Pass1ProcessedEndpoint.id)).where(
+                    Pass1ProcessedEndpoint.was_alive.is_(True)
+                )
+            )
+            or 0
         )
         self._v4_cache: OrderedDict[tuple[int, int], set[int]] = OrderedDict()
         self._non_v4_cache: OrderedDict[str, bool] = OrderedDict()
@@ -218,7 +223,7 @@ class Pass1ProcessedTracker:
             return h16 in cached
 
         if key in self._pending_non_v4:
-            return True
+            return bool(self._pending_non_v4[key].get("was_alive"))
         if self._non_v4_count == 0:
             return False
         if key in self._non_v4_cache:
@@ -228,7 +233,10 @@ class Pass1ProcessedTracker:
         exists = (
             self.session.scalar(
                 select(Pass1ProcessedEndpoint.id)
-                .where(Pass1ProcessedEndpoint.endpoint_hash == ep_hash)
+                .where(
+                    Pass1ProcessedEndpoint.endpoint_hash == ep_hash,
+                    Pass1ProcessedEndpoint.was_alive.is_(True),
+                )
                 .limit(1)
             )
             is not None
@@ -253,6 +261,10 @@ class Pass1ProcessedTracker:
             cached = self._cache_get_v4(bkey)
             if cached is not None:
                 cached.add(h16)
+            return
+
+        if not was_alive:
+            # Never lock out failed/unreachable seed URLs or hostnames across future runs
             return
 
         ep_hash = hashlib.sha256(key.encode("utf-8", errors="ignore")).hexdigest()

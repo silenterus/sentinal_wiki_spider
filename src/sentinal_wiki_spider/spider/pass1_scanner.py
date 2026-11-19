@@ -95,6 +95,10 @@ _JS_LOCATION_REDIRECT_RE = re.compile(
     r"""(?:window\.)?location(?:\.href|\.replace|\.assign)?\s*(?:=|\()\s*["']([^"']{2,512})["']""",
     re.IGNORECASE,
 )
+_CGI_WIKI_SCRIPT_PATH_RE = re.compile(
+    r"/(?:cgi-bin/)?(?:wiki2?\.cgi|wiki\.pl)(?:$|\?)",
+    re.IGNORECASE,
+)
 _MAX_SNIPPET_BYTES = 65536
 
 
@@ -712,6 +716,7 @@ async def _fetch_capped_get(
     allow_private_ips: bool,
     connect_timeout_sec: float,
     total_timeout_sec: float,
+    request_timeout: httpx.Timeout | None = None,
 ) -> httpx.Response | None:
     """Execute a streaming HTTP GET with redirect SSRF validation and 256 KB body cap."""
 
@@ -722,12 +727,13 @@ async def _fetch_capped_get(
         orig_host = (safe_urlsplit(url).hostname or "").lower()
 
         for _ in range(_MAX_REDIRECTS + 1):
-            async with client.stream(
-                "GET",
-                cur_url,
-                headers=cur_headers,
-                extensions=cur_ext,
-            ) as stream_resp:
+            stream_kwargs: dict[str, Any] = {
+                "headers": cur_headers,
+                "extensions": cur_ext,
+            }
+            if request_timeout is not None:
+                stream_kwargs["timeout"] = request_timeout
+            async with client.stream("GET", cur_url, **stream_kwargs) as stream_resp:
                 status = int(stream_resp.status_code)
                 loc = stream_resp.headers.get("location")
                 if status in (301, 302, 303, 307, 308) and loc:
@@ -765,10 +771,19 @@ async def _fetch_capped_get(
                     chunks.append(chunk)
                     total_len += len(chunk)
 
+                body_bytes = b"".join(chunks)
+                # stream_resp.aiter_bytes() already decompressed the payload; strip
+                # content-encoding / transfer-encoding / content-length so httpx.Response
+                # does not attempt a second decompression pass and throw httpx.DecodingError.
+                sanitized_headers = [
+                    (k, v)
+                    for k, v in stream_resp.headers.multi_items()
+                    if k.lower() not in ("content-encoding", "transfer-encoding", "content-length")
+                ]
                 return httpx.Response(
                     status_code=status,
-                    headers=stream_resp.headers,
-                    content=b"".join(chunks),
+                    headers=sanitized_headers,
+                    content=body_bytes,
                     request=httpx.Request("GET", cur_url),
                 )
         return None
@@ -1015,7 +1030,22 @@ async def _probe_single_endpoint(
 
     primary_vhost, primary_url, request_target_url, req_headers = _resolve_vhost_routing(scheme)
 
-    total_req_timeout = max(3.0, float(config.connect_timeout_sec) + float(config.read_timeout_sec) * 2.0)
+    eff_read_timeout = (
+        max(float(config.read_timeout_sec), 18.0)
+        if (endpoint.seed_url and float(config.read_timeout_sec) >= 2.0)
+        else float(config.read_timeout_sec)
+    )
+    seed_req_timeout = (
+        httpx.Timeout(
+            connect=float(config.connect_timeout_sec),
+            read=eff_read_timeout,
+            write=eff_read_timeout,
+            pool=max(5.0, float(config.connect_timeout_sec) * 2.0),
+        )
+        if eff_read_timeout > float(config.read_timeout_sec)
+        else None
+    )
+    total_req_timeout = max(3.0, float(config.connect_timeout_sec) + eff_read_timeout * 2.0)
 
     async def _safe_get(target_u: str, hdrs: dict[str, str] | None = None) -> httpx.Response | None:
         async def _do_once() -> httpx.Response | None:
@@ -1039,6 +1069,7 @@ async def _probe_single_endpoint(
                         allow_private_ips=config.allow_private_ips,
                         connect_timeout_sec=config.connect_timeout_sec,
                         total_timeout_sec=total_req_timeout,
+                        request_timeout=seed_req_timeout,
                     )
             return await _fetch_capped_get(
                 client,
@@ -1048,6 +1079,7 @@ async def _probe_single_endpoint(
                 allow_private_ips=config.allow_private_ips,
                 connect_timeout_sec=config.connect_timeout_sec,
                 total_timeout_sec=total_req_timeout,
+                request_timeout=seed_req_timeout,
             )
 
         try:
@@ -1135,9 +1167,11 @@ async def _probe_single_endpoint(
 
     # 4. Probe WIKI_DISCOVERY_PATHS (scoped when seed_url targets an explicit subpath)
     cached_probe_responses: dict[str, httpx.Response] = {}
+    discovered_subwiki_rc_urls: list[str] = []
     if config.probe_wiki_paths:
         seed_path = safe_urlsplit(endpoint.seed_url).path.rstrip("/") if endpoint.seed_url else ""
         seed_scope_prefix = ""
+        dynamic_subwiki_rc_set: set[str] = set()
         if seed_path:
             seed_scope_prefix = seed_path.rsplit("/", 1)[0] or seed_path
             paths_to_probe = ["/robots.txt"]
@@ -1174,7 +1208,61 @@ async def _probe_single_endpoint(
                     )
                 paths_to_probe.extend(scoped_other)
         else:
-            paths_to_probe = list(WIKI_DISCOVERY_PATHS)
+            # Build dynamic discovery paths from same-host subpaths linked on portal landing pages
+            # (e.g. https://ludism.org/ linking to /scwiki/, /mentat/, /ppwiki/, /gamedesign/, /gbgwiki/)
+            dynamic_subwiki_rc_paths: list[str] = []
+            best_path_low = (safe_urlsplit(best_url).path or "").lower()
+            allow_portal_subwiki_probe = (
+                fp_initial.wiki_engine not in ("mediawiki", "dokuwiki", "pmwiki", "moinmoin")
+                and not best_path_low.endswith((".cgi", ".pl", ".php"))
+                and "action=" not in (safe_urlsplit(best_url).query or "").lower()
+            )
+            if allow_portal_subwiki_probe:
+                root_host = (safe_urlsplit(str(root_resp.url)).hostname or primary_vhost or "").lower()
+                for raw_link in (fp_initial.discovered_links or [])[:32]:
+                    joined = safe_urljoin(best_url, raw_link)
+                    if not joined:
+                        continue
+                    lsplit = safe_urlsplit(joined)
+                    lhost = (lsplit.hostname or "").lower()
+                    if (
+                        root_host
+                        and lhost != root_host
+                        and not lhost.endswith(f".{root_host}")
+                        and not root_host.endswith(f".{lhost}")
+                    ):
+                        continue
+                    lpath = (lsplit.path or "").strip("/")
+                    if (
+                        not lpath
+                        or "/" in lpath
+                        or lpath.lower().endswith(
+                            (
+                                ".css",
+                                ".js",
+                                ".png",
+                                ".jpg",
+                                ".jpeg",
+                                ".gif",
+                                ".ico",
+                                ".svg",
+                                ".html",
+                                ".htm",
+                                ".xml",
+                                ".pdf",
+                                ".zip",
+                            )
+                        )
+                    ):
+                        continue
+                    cand_rc = f"/{lpath}?action=rc"
+                    if cand_rc not in dynamic_subwiki_rc_paths:
+                        dynamic_subwiki_rc_paths.append(cand_rc)
+                dynamic_subwiki_rc_set = set(dynamic_subwiki_rc_paths[:6])
+
+            paths_to_probe = list(
+                dict.fromkeys([*dynamic_subwiki_rc_paths[:6], *WIKI_DISCOVERY_PATHS])
+            )
 
         extra_robot_paths: list[str] = []
         promoted_subpath_html = False
@@ -1221,10 +1309,16 @@ async def _probe_single_endpoint(
                 probe_paths_hit.append(subpath)
                 if p_display not in discovered_urls:
                     discovered_urls.append(p_display)
+                if subpath in dynamic_subwiki_rc_set and p_display not in discovered_subwiki_rc_urls:
+                    discovered_subwiki_rc_urls.append(p_display)
                 p_text = (p_resp.text or "")[:16384]
                 if p_status < 400 and (
                     root_status >= 400
-                    or (not fp_initial.is_wiki and not promoted_subpath_html and "api.php" not in subpath.lower())
+                    or (
+                        not promoted_subpath_html
+                        and "api.php" not in subpath.lower()
+                        and (not fp_initial.is_wiki or subpath in dynamic_subwiki_rc_set)
+                    )
                 ):
                     best_resp = p_resp
                     best_url = p_display
@@ -1267,9 +1361,29 @@ async def _probe_single_endpoint(
                     trailing_probe_snippets.append(f"\n--- [{r_path}] ---\n{p_text}")
 
     best_status = int(best_resp.status_code)
+    is_degraded_cgi_wiki_500 = best_status >= 500 and bool(_CGI_WIKI_SCRIPT_PATH_RE.search(best_url))
     host_responded_alive = best_status < 400 or best_status in (401, 403, 405) or bool(probe_paths_hit)
     if not host_responded_alive:
         if endpoint.seed_url:
+            if is_degraded_cgi_wiki_500:
+                return {
+                    "ip_address": resolved_ip,
+                    "cidr_subnet": cidr,
+                    "port": endpoint.port,
+                    "scheme": scheme,
+                    "hostname": primary_vhost,
+                    "candidate_url": best_url,
+                    "http_status": best_status,
+                    "server_header": best_resp.headers.get("server"),
+                    "is_alive": True,
+                    "is_wiki": False,
+                    "pass1_status": "cgi_wiki_http_500_degraded",
+                    "wiki_engine": "oddmuse" if best_url.lower().endswith(".pl") else "usemod_prowiki",
+                    "wiki_confidence_score": 0.25,
+                    "error_reason": f"cgi_wiki_upstream_http_500 (HTTP {best_status})",
+                    "rejection_summary": f"cgi_wiki_upstream_http_500: Upstream CGI wiki script ({best_url}) returned HTTP {best_status}.",
+                    "last_probed_at": now_ts,
+                }
             return {
                 "ip_address": resolved_ip,
                 "cidr_subnet": cidr,
@@ -1382,11 +1496,14 @@ async def _probe_single_endpoint(
                 f"(no authentic {fp.wiki_engine} markers or handshake)."
             )
 
-    root_sha_short = hashlib.sha256((root_resp.text or "").encode("utf-8", errors="ignore")).hexdigest()[:16]
+    if discovered_subwiki_rc_urls:
+        protocol_details["discovered_subwiki_rc_urls"] = list(discovered_subwiki_rc_urls)
+
+    best_sha_short = hashlib.sha256((best_resp.text or "").encode("utf-8", errors="ignore")).hexdigest()[:16]
     host_cluster_id = (
-        f"ip:{resolved_ip}:{root_sha_short}"
+        f"ip:{resolved_ip}:{best_sha_short}"
         if resolved_ip
-        else f"host:{primary_vhost or 'unknown'}:{root_sha_short}"
+        else f"host:{primary_vhost or 'unknown'}:{best_sha_short}"
     )
 
     raw_srv = best_resp.headers.get("server")
@@ -1837,7 +1954,42 @@ async def execute_pass1_scan_async(
                                     skip_yield = 0
                                     await asyncio.sleep(0)
                                 continue
-                            if config.skip_processed and tracker.is_processed(ep):
+                            if (
+                                config.skip_processed
+                                and not getattr(ep, "seed_url", None)
+                                and tracker.is_processed(ep)
+                            ):
+                                if config.auto_pass2:
+                                    existing_wid = None
+                                    if ep.hostname:
+                                        existing_wid = session.scalar(
+                                            select(WikiTarget.id)
+                                            .where(
+                                                WikiTarget.hostname == ep.hostname.lower(),
+                                                WikiTarget.port == int(ep.port),
+                                                WikiTarget.is_wiki.is_(True),
+                                            )
+                                            .order_by(WikiTarget.id.asc())
+                                            .limit(1)
+                                        )
+                                    elif ep.ip_address:
+                                        existing_wid = session.scalar(
+                                            select(WikiTarget.id)
+                                            .where(
+                                                WikiTarget.ip_address == ep.ip_address,
+                                                WikiTarget.port == int(ep.port),
+                                                WikiTarget.is_wiki.is_(True),
+                                            )
+                                            .order_by(WikiTarget.id.asc())
+                                            .limit(1)
+                                        )
+                                    if (
+                                        existing_wid is not None
+                                        and int(existing_wid) not in confirmed_wiki_id_set
+                                        and len(confirmed_wiki_ids) < 100_000
+                                    ):
+                                        confirmed_wiki_id_set.add(int(existing_wid))
+                                        confirmed_wiki_ids.append(int(existing_wid))
                                 _mark_seq_complete(seq_idx)
                                 endpoints_skipped += 1
                                 dirty += 1
@@ -2166,27 +2318,6 @@ async def execute_pass1_scan_async(
     pass2_error: str | None = None
     if config.auto_pass2 and not was_stopped and confirmed_wiki_ids:
         promotion_wiki_ids = list(confirmed_wiki_ids)
-        if config.deduplicate_host_clusters and len(promotion_wiki_ids) > 1:
-            cluster_rows = repo.get_wiki_targets_by_ids(promotion_wiki_ids)
-            deduped_ids: list[int] = []
-            seen_clusters: set[str] = set()
-            # Prefer HTTPS + hostname over HTTP / raw IP when deduplicating same-cluster aliases
-            cluster_rows.sort(
-                key=lambda w: (
-                    0 if (w.scheme or "").lower() == "https" else 1,
-                    0 if (w.hostname and w.hostname != w.ip_address) else 1,
-                    -(w.wiki_confidence_score or 0.0),
-                    w.id,
-                )
-            )
-            for row in cluster_rows:
-                cid = (row.host_cluster_id or "").strip()
-                if cid and cid in seen_clusters:
-                    continue
-                if cid:
-                    seen_clusters.add(cid)
-                deduped_ids.append(int(row.id))
-            promotion_wiki_ids = deduped_ids
         try:
             pass2_summary = await promote_wikis_to_pass2_async(
                 session,

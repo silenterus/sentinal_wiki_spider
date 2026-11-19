@@ -47,7 +47,14 @@ STATIC_ASSET_FILENAME_RE = re.compile(
 # G3: HTTP error statuses and soft-404 tombstone patterns
 ERROR_HTTP_STATUSES = {300, 400, 401, 403, 404, 405, 410, 500, 502, 503, 504}
 SOFT_404_TOMBSTONE_RE = re.compile(
-    r"(?:P[áa]gina\s+no\s+encontrada|404-not-found|\b404\s+error\b|300\s+Multiple\s+Choices|Page\s+not\s+found|Error\s+404|Seite\s+nicht\s+gefunden|wurde[\s-]+leider[\s-]+nicht[\s-]+gefunden|404\s+Not\s+Found|File\s+not\s+found)",
+    r"(?:P[áa]gina\s+no\s+encontrada|404-not-found|\b404\s+error\b|300\s+Multiple\s+Choices|"
+    r"Page\s+not\s+found|Error\s+404|Seite\s+nicht\s+gefunden|wurde[\s-]+leider[\s-]+nicht[\s-]+gefunden|"
+    r"404\s+Not\s+Found|File\s+not\s+found|"
+    r"Invalid\s+command:\s*action=|Ung(?:ü|&uuml;|ue)ltiger\s+Befehl:\s*action=)",
+    re.IGNORECASE,
+)
+_INVALID_CGI_COMMAND_RE = re.compile(
+    r"(?:Invalid\s+command:\s*action=|Ung(?:ü|&uuml;|ue)ltiger\s+Befehl:\s*action=)",
     re.IGNORECASE,
 )
 ARCHIVE_RECOVERY_RULES = {
@@ -185,6 +192,8 @@ def check_g3_http_status_and_tombstone(
         m_html_title = re.search(r"<title[^>]*>([\s\S]{0,200}?)</title>", raw_head, re.I)
         if m_html_title:
             tombstone_m = SOFT_404_TOMBSTONE_RE.search(m_html_title.group(1))
+    if not tombstone_m and raw_head:
+        tombstone_m = _INVALID_CGI_COMMAND_RE.search(raw_head)
     if tombstone_m and not (is_authentic_wiki and rule_id in ARCHIVE_RECOVERY_RULES):
         return GateDecision(
             gate_id="G3_HTTP_STATUS_AND_TOMBSTONE_GATE",

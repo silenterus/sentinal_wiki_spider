@@ -83,6 +83,7 @@ class OddmuseAdapter(BaseWikiAdapter):
             is_listing_action=is_listing_action,
             base_priority_urls=base_priority,
             priority_keywords=("revision=", "action=rc", "raw=1", "action=browse", "action=history"),
+            supports_history_action=True,
             include_raw=True,
         )
 

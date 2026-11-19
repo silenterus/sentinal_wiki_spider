@@ -553,7 +553,7 @@ SIGNATURE_RULES: list[SignatureRule] = [
         wiki_tier="Tier B: Wiki Retrieval-Cache & Proxy Staging",
         description="References bottleneck datasets targeted by retrieval swarms (sec.gov/files/county.json, investor.gov, api.datausa.io, archive.org/metadata/, openlibrary.org, zenodo.org, figshare.com, epa.gov, nces.ed.gov).",
         pattern=re.compile(
-            r"(?:sec\.gov/files/(?:regcf-map/)?county\.json|\binvestor\.gov\b|regCF_county_\d{4}|(?:api\.)?datausa\.io/(?:tesseract-proxy|api)|archive\.org/metadata/|openlibrary\.org/|\bzenodo\.org\b|figshare\.com/|epa\.gov/|nces\.ed\.gov/|viz\.aihw\.gov\.au|vizhub\.healthdata\.org)",
+            r"(?:sec\.gov/files/(?:regcf-map/)?county\.json|\binvestor\.gov\b|regCF_county_\d{4}|(?:api\.)?datausa\.io/(?:tesseract(?:-proxy)?|api)|archive\.org/metadata/|openlibrary\.org/|\bzenodo\.org\b|figshare\.com/|epa\.gov/|nces\.ed\.gov/|viz\.aihw\.gov\.au|vizhub\.healthdata\.org)",
             re.IGNORECASE,
         ),
     ),

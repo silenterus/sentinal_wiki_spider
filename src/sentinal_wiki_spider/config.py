@@ -65,7 +65,7 @@ class Settings(BaseSettings):
     pass2_concurrency: int = 16
     pass2_max_pages_per_wiki: int = 30
     pass2_max_depth: int = 2
-    pass2_request_timeout_sec: float = 10.0
+    pass2_request_timeout_sec: float = 30.0
     follow_revision_history: bool = True
     fetch_raw_wikitext: bool = True
     min_ai_confirm_score: float = 0.45
@@ -74,7 +74,7 @@ class Settings(BaseSettings):
     pass2_browser_engine: Literal["selenium", "hybrid", "playwright", "httpx"] = "selenium"
     pass2_browser_pool_size: int = 2
     pass2_headless: bool = True
-    pass2_browser_page_timeout_sec: float = 20.0
+    pass2_browser_page_timeout_sec: float = 30.0
     pass2_render_settle_ms: int = 350
     pass2_carrier_sandbox_wait_ms: int = 1500
     pass2_capture_screenshots: bool = True

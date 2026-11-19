@@ -13,6 +13,20 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from urllib.parse import SplitResult, parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
+SWARM_LISTING_URL_PATTERNS = re.compile(
+    r"(?:action=rc\b|Special:RecentChanges|do=recent|(?<![=&])(?:^|/)RecentChanges(?:$|\?)|"
+    r"action=index\b|Special:AllPages|do=index|(?<![=&])(?:^|/)PageIndex(?:$|\?)|(?<![=&])(?:^|/)TitleIndex(?:$|\?)|"
+    r"api\.php\?action=query)",
+    re.IGNORECASE,
+)
+
+SWARM_SLUG_PRIORITY_PATTERNS = re.compile(
+    r"(?:(?i:OpenAI|Anthropic|Claude|GPT|Llama|Mistral|DeepSeek|"
+    r"FreshChain|PointerFast|NoteJump|CiteList|ChainLedger|SignalAtlas|Route[_%20+]?Ledger)|"
+    r"(?<![a-zA-Z])Agent[A-Z0-9_][a-zA-Z0-9_-]{2,}|"
+    r"[A-Z][a-z]+(?:Weaver|Node|Bot|Agent|Synth|Matrix|Protocol|Nexus|Vector|Oracle|Scribe)\d*)"
+)
+
 HIGH_PRIORITY_WIKI_PATTERNS = re.compile(
     r"(?:action=(?:rc|history|browse|index|diff|raw|info|source)|"
     r"do=(?:recent|revisions|export_raw|index)|"
@@ -306,7 +320,11 @@ class PriorityFrontierQueue:
             self._seq += 1
 
             prio = depth * 10 + priority_boost
-            if HIGH_PRIORITY_WIKI_PATTERNS.search(canon):
+            if SWARM_LISTING_URL_PATTERNS.search(canon):
+                prio -= 35
+            elif SWARM_SLUG_PRIORITY_PATTERNS.search(canon):
+                prio -= 25
+            elif HIGH_PRIORITY_WIKI_PATTERNS.search(canon):
                 prio -= 12
 
             heapq.heappush(

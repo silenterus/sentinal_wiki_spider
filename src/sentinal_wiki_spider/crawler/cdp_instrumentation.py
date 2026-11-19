@@ -408,11 +408,55 @@ return ((wikiEngine) => {
     }
   }
 
+  // ProWiki table-sidebar layout: <td valign="top"> content cell (excluding nav sidebar cells)
+  if (!isolatedProse && (engine === "usemod_prowiki" || engine === "oddmuse" || engine === "generic_wiki" || engine === "unknown")) {
+    const tdCells = Array.from(document.querySelectorAll("td")).filter(
+      td => String(td.getAttribute("valign") || "").trim().toLowerCase() === "top"
+    );
+    for (const td of tdCells) {
+      const align = String(td.getAttribute("align") || "").trim().toLowerCase();
+      if (align === "right") continue;
+      const navCount = td.querySelectorAll("a.nav").length;
+      const allLinks = td.querySelectorAll("a").length;
+      if (navCount > 0 && navCount >= allLinks * 0.5) continue;
+      const clone = td.cloneNode(true);
+      clone.querySelectorAll(STRIP_SELECTOR + ", a.nav, form, .header, .footer").forEach(n => n.remove());
+      const hrsInCell = Array.from(clone.querySelectorAll("hr"));
+      const hrInCell = hrsInCell.length > 0 ? hrsInCell[hrsInCell.length - 1] : null;
+      if (hrInCell && clone.children.length > 1) {
+        // Strip trailing footer tables after a bottom <hr> inside the content cell
+        let cur = hrInCell.nextSibling;
+        const afterText = [];
+        while (cur) {
+          afterText.push(cur.textContent || "");
+          cur = cur.nextSibling;
+        }
+        if (afterText.join("").trim().length < 240) {
+          let rm = hrInCell;
+          while (rm) {
+            const nxt = rm.nextSibling;
+            rm.remove();
+            rm = nxt;
+          }
+        }
+      }
+      const txt = (clone.innerText || clone.textContent || "").replace(/\n{3,}/g, "\n\n").trim();
+      if (txt && txt.length >= 32) {
+        matchedSelector = 'td[valign="top"]:prowiki-content';
+        isolatedProse = txt;
+        break;
+      }
+    }
+  }
+
   // UseModWiki / ProWiki / Oddmuse <hr>-delimited body extraction
   if (!isolatedProse && (engine === "usemod_prowiki" || engine === "oddmuse" || engine === "generic_wiki" || engine === "unknown")) {
     const body = document.body;
     if (body) {
-      const hrs = Array.from(body.querySelectorAll("hr"));
+      const hrs = Array.from(body.querySelectorAll("hr")).filter(hr => {
+        const navTd = hr.closest("td");
+        return !(navTd && String(navTd.getAttribute("align") || "").trim().toLowerCase() === "right");
+      });
       if (hrs.length >= 2) {
         const firstHr = hrs[0];
         const lastHr = hrs[hrs.length - 1];
@@ -423,13 +467,26 @@ return ((wikiEngine) => {
           const frag = range.cloneContents();
           const wrapper = document.createElement("div");
           wrapper.appendChild(frag);
-          wrapper.querySelectorAll(STRIP_SELECTOR + ", form, .header, .footer").forEach(n => n.remove());
+          wrapper.querySelectorAll(STRIP_SELECTOR + ", a.nav, form, .header, .footer").forEach(n => n.remove());
           const txt = (wrapper.innerText || wrapper.textContent || "").replace(/\n{3,}/g, "\n\n").trim();
           if (txt) {
             matchedSelector = "body>hr..hr";
             isolatedProse = txt;
           }
         } catch (_) {}
+      } else if (hrs.length === 1) {
+        const clone = body.cloneNode(true);
+        clone.querySelectorAll(STRIP_SELECTOR + ", a.nav, form, .header, .footer").forEach(n => n.remove());
+        clone.querySelectorAll("td").forEach(td => {
+          if (String(td.getAttribute("align") || "").trim().toLowerCase() === "right" && td.querySelector("a.nav")) {
+            td.remove();
+          }
+        });
+        const txt = (clone.innerText || clone.textContent || "").replace(/\n{3,}/g, "\n\n").trim();
+        if (txt) {
+          matchedSelector = "body>prowiki-single-hr";
+          isolatedProse = txt;
+        }
       }
     }
   }
@@ -494,7 +551,7 @@ return ((wikiEngine) => {
 
 _STRIP_NODES_CSS = (
     "head, script, style, noscript, svg, nav, header, footer, link, "
-    ".mw-editsection, #catlinks, #toc, .navbox"
+    ".mw-editsection, #catlinks, #toc, .navbox, a.nav"
 )
 
 
@@ -555,10 +612,40 @@ def isolate_wiki_prose_offline(raw_html: str, wiki_engine: str = "unknown") -> t
             if cleaned:
                 return sel, cleaned
 
-    # UseModWiki / ProWiki / Oddmuse <hr>-delimited article body between header <hr> and footer <hr>
+    # ProWiki table-sidebar layout (<td valign="top"> content cell, skipping left nav <td align="right">)
     if engine in ("usemod_prowiki", "oddmuse", "generic_wiki", "unknown"):
+        for td in tree.css("td"):
+            valign = (td.attributes.get("valign") or "").strip().lower()
+            if valign != "top":
+                continue
+            align = (td.attributes.get("align") or "").strip().lower()
+            if align == "right":
+                continue
+            nav_links = len(td.css("a.nav"))
+            all_links = len(td.css("a"))
+            if nav_links > 0 and nav_links >= all_links * 0.5:
+                continue
+            td_html = td.html or ""
+            # If the content cell has a trailing footer <hr>, trim short footer chrome after the last <hr>
+            td_hr_parts = re.split(r"<hr\b[^>]*>", td_html, flags=re.IGNORECASE)
+            if len(td_hr_parts) >= 2:
+                tail_text = _clean_lexbor_fragment(td_hr_parts[-1])
+                if len(tail_text) < 240:
+                    td_html = "\n".join(td_hr_parts[:-1])
+            td_tree = LexborHTMLParser(td_html)
+            for n in td_tree.css(_STRIP_NODES_CSS + ", form, .header, .footer"):
+                n.decompose()
+            prose = _clean_lexbor_fragment(td_tree.html or "")
+            if len(prose) >= 32:
+                return 'td[valign="top"]:prowiki-content', prose
+
+        # UseModWiki / ProWiki / Oddmuse <hr>-delimited article body between header <hr> and footer <hr>
         body = tree.body
         if body is not None:
+            # Remove right-aligned sidebar cells before <hr> splitting so sidebar <hr> tags don't hijack slicing
+            for nav_td in body.css("td"):
+                if (nav_td.attributes.get("align") or "").strip().lower() == "right" and nav_td.css("a.nav"):
+                    nav_td.decompose()
             body_html = body.html or ""
             hr_parts = re.split(r"<hr\b[^>]*>", body_html, flags=re.IGNORECASE)
             if len(hr_parts) >= 3:
@@ -569,6 +656,13 @@ def isolate_wiki_prose_offline(raw_html: str, wiki_engine: str = "unknown") -> t
                 prose = _clean_lexbor_fragment(mid_tree.html or "")
                 if prose:
                     return "body>hr..hr", prose
+            elif len(hr_parts) == 2:
+                # Single <hr> separating either header from body or body from footer
+                p0 = _clean_lexbor_fragment(hr_parts[0])
+                p1 = _clean_lexbor_fragment(hr_parts[1])
+                chosen = p0 if len(p0) >= len(p1) else p1
+                if chosen:
+                    return "body>prowiki-single-hr", chosen
 
     return None, ""
 

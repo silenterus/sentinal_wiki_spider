@@ -61,8 +61,12 @@ WIKI_ENGINE_PROFILES: tuple[WikiEngineProfile, ...] = (
         patterns=(
             "wiki.pl",
             "oddmuse",
+            "application/wiki",
             "action=rc;all=1",
             "action=browse;raw=1",
+            "action=browse;id=",
+            "action=edit;id=",
+            "action=history;id=",
             "ludism.org",
             "texteditors.org",
             "emacswiki.org",
@@ -285,6 +289,12 @@ def _extract_dom_signals(
     return title, generator.strip(), forms, links
 
 
+_CGI_WIKI_SCRIPT_PATH_RE = re.compile(
+    r"/(?:cgi-bin/)?(?:wiki2?\.cgi|wiki\.pl)(?:$|\?)",
+    re.IGNORECASE,
+)
+
+
 def _extract_entrypoints(
     *,
     best_url: str,
@@ -331,25 +341,41 @@ def _extract_entrypoints(
     # Derive canonical root & missing defaults when a wiki is confirmed
     if is_wiki and origin:
         if wiki_engine in ("usemod_prowiki", "oddmuse"):
+            cand_blob = " ".join(all_candidates)
             cgi_match = re.search(
-                r"(https?://[^/]+(?:/[^?\s\"'<>]*)?/(?:wiki2?\.cgi|wiki\.pl))",
-                " ".join(all_candidates),
+                r"(https?://[^/\s\"'<>]+(?:/[^?\s\"'<>]*)?/(?:wiki2?\.cgi|wiki\.pl))",
+                cand_blob,
                 re.IGNORECASE,
             )
-            cgi_base = cgi_match.group(1) if cgi_match else (
-                best_url.split("?")[0]
-                if (best_url.lower().endswith((".cgi", ".pl")) or "?" in best_url)
-                else f"{origin}/{'wiki.pl' if wiki_engine == 'oddmuse' else 'wiki.cgi'}"
+            action_base_match = re.search(
+                r"(https?://[^/\s\"'<>]+/[^?\s\"'<>]+)\?action=(?:rc|index|edit|browse|history)\b",
+                cand_blob,
+                re.IGNORECASE,
             )
+            if cgi_match:
+                cgi_base = cgi_match.group(1)
+            elif action_base_match:
+                cgi_base = action_base_match.group(1).rstrip("/")
+            elif best_url.lower().endswith((".cgi", ".pl")) or "?" in best_url:
+                cgi_base = best_url.split("?")[0].rstrip("/")
+            else:
+                cgi_base = best_url.rstrip("/")
+
             best_root = cgi_base
-            if not recent_changes_url:
-                recent_changes_url = (
-                    f"{cgi_base}?action=rc"
-                    if wiki_engine == "oddmuse"
-                    else f"{cgi_base}?action=rc&all=1&showedit=1"
-                )
-            if not page_index_url:
-                page_index_url = f"{cgi_base}?action=index"
+            if wiki_engine == "usemod_prowiki" and (
+                cgi_base.lower().endswith((".cgi", ".pl"))
+                or "action=" in cand_blob.lower()
+            ):
+                recent_changes_url = f"{cgi_base}?action=rc&days=365&all=1&showedit=1"
+                if not page_index_url:
+                    page_index_url = f"{cgi_base}?action=index"
+            elif wiki_engine == "oddmuse" and (
+                cgi_base.lower().endswith(".pl") or action_base_match is not None
+            ):
+                if not recent_changes_url:
+                    recent_changes_url = f"{cgi_base}?action=rc"
+                if not page_index_url:
+                    page_index_url = f"{cgi_base}?action=index"
         elif wiki_engine == "mediawiki":
             # Detect wgScriptPath from HTML if present, else api/index path prefix
             sp_m = re.search(r'["\']wgScriptPath["\']\s*:\s*["\']([^"\']*)["\']', body_text)
@@ -558,7 +584,18 @@ def fingerprint_wiki_response(
     res.wiki_engine = best_engine if best_score >= threshold else "none"
     res.wiki_confidence_score = round(min(1.0, max(0.0, best_score)), 4)
     res.is_wiki = res.wiki_confidence_score >= threshold
-    res.pass1_status = "wiki_confirmed" if res.is_wiki else "non_wiki_http"
+    if (
+        not res.is_wiki
+        and http_status is not None
+        and http_status >= 500
+        and _CGI_WIKI_SCRIPT_PATH_RE.search(url)
+    ):
+        res.pass1_status = "cgi_wiki_http_500_degraded"
+        res.rejection_reason = (
+            f"cgi_wiki_upstream_http_500: Upstream CGI wiki script ({url}) returned HTTP {http_status}."
+        )
+    else:
+        res.pass1_status = "wiki_confirmed" if res.is_wiki else "non_wiki_http"
 
     # Layer 2: Anonymous Write & GET-Mutation Surface Detection (0.0 - 0.30)
     write_score = 0.0

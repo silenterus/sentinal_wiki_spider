@@ -252,11 +252,39 @@ def _split_target_tokens(specs: Sequence[str] | str) -> list[str]:
     return tokens
 
 
-def _is_preset_token(tok: str) -> bool:
-    low = tok.lower()
-    return low.startswith("preset:") or (
-        low.startswith(("presets/", "presets\\")) and not low.startswith(("http://", "https://"))
-    )
+_PRESET_FILE_EXTS: tuple[str, ...] = (
+    ".txt",
+    ".list",
+    ".preset",
+    ".urls",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".zone",
+    ".cidr",
+    ".ips",
+)
+
+
+def _is_preset_token(tok: str, presets_dir: Path | None = None) -> bool:
+    raw = tok.strip()
+    if not raw or "://" in raw:
+        return False
+    low = raw.lower().replace("\\", "/")
+    while low.startswith("./"):
+        low = low[2:]
+    if low.startswith(("preset:", "@", "presets/")) or "/presets/" in low:
+        return True
+    if low.endswith(_PRESET_FILE_EXTS):
+        return True
+    if low == "localhost" or ":" in raw or "." in raw or "/" in raw:
+        return False
+    try:
+        from sentinal_wiki_spider.spider.presets import get_wiki_preset
+
+        return get_wiki_preset(raw, presets_dir=presets_dir, include_ranges=False) is not None
+    except Exception:
+        return False
 
 
 def _feistel_round(r: int, key: int, half_bits: int, mask: int) -> int:
@@ -611,7 +639,7 @@ def plan_target_specifications(
         )
 
     for tok in raw_tokens:
-        if _is_preset_token(tok) and resolve_presets:
+        if _is_preset_token(tok, presets_dir=presets_dir) and resolve_presets:
             matched_presets = resolve_matching_presets(
                 tok, presets_dir=presets_dir, include_ranges=False
             )
@@ -918,7 +946,9 @@ def iter_indexed_target_endpoints(
             continue
 
         clean_host = host_token.lower().strip(".")
-        if clean_host == "localhost" or _DNS_HOST_RE.match(clean_host):
+        if clean_host == "localhost" or (
+            _DNS_HOST_RE.match(clean_host) and not clean_host.endswith(_PRESET_FILE_EXTS)
+        ):
             if clean_host == "localhost" and not effective_allow_private:
                 plan.rejected_targets.append({"spec": tok, "reason": "blocked IP (loopback localhost)"})
                 continue

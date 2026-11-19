@@ -436,7 +436,7 @@ class AsyncWikiProtocolVerifier:
                 res.engine_markers_found.append("mediawiki_html_marker")
 
         elif engine == "usemod_prowiki":
-            rc_url = f"{script_root}?action=rc&all=1&showedit=1"
+            rc_url = f"{script_root}?action=rc&days=365&all=1&showedit=1"
             raw_url = f"{script_root}?action=browse&id={slug}&raw=1"
             res.probed_urls.extend([rc_url, raw_url])
             rc_resp = (
@@ -480,7 +480,11 @@ class AsyncWikiProtocolVerifier:
                     client, rc_url, rewrite_fn=rewrite_fn, cached_responses=cached_responses
                 )
             if rc_resp and rc_resp.status_code == 200:
-                if re.search(r"oddmuse\.org|action=browse;id=|action=history;id=", rc_resp.text or "", re.I):
+                if re.search(
+                    r'oddmuse\.org|action=(?:browse|history|edit|rc);id=|type=["\']application/wiki["\']',
+                    rc_resp.text or "",
+                    re.I,
+                ):
                     res.engine_handshake_passed = True
                     res.engine_markers_found.append("oddmuse_html_marker")
             raw_resp = await self._cached_or_get(
