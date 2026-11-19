@@ -13,7 +13,16 @@ _AUTHENTIC_WIKI_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("mediawiki_rlconf", re.compile(r"\bwgCanonicalSpecialPageName\b|\bwgMediaWiki\b|\bmediawiki\.page\.startup\b", re.I)),
     ("dokuwiki_dom", re.compile(r'id=["\']dokuwiki__content["\']|<meta\s+name=["\']generator["\']\s+content=["\']DokuWiki', re.I)),
     ("pmwiki_dom", re.compile(r'id=["\']wikitext["\']|<!--PageLeftFmt-->|<meta\s+name=["\']generator["\']\s+content=["\']PmWiki', re.I)),
-    ("moinmoin_dom", re.compile(r'<meta\s+name=["\']generator["\']\s+content=["\']MoinMoin|MoinMoin\s+Powered', re.I)),
+    (
+        "moinmoin_dom",
+        re.compile(
+            r'<meta\s+name=["\']generator["\']\s+content=["\']MoinMoin'
+            r"|MoinMoin\s+Powered"
+            r'|id=["\']page["\'][\s\S]{0,8000}action=infolink'
+            r'|action=infolink[\s\S]{0,8000}id=["\']page["\']',
+            re.I,
+        ),
+    ),
     (
         "usemod_prowiki_cgi",
         re.compile(

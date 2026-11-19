@@ -201,6 +201,15 @@ def verify_sig_antibot_script_harness(ctx: VerificationContext) -> SigVerificati
             matched_token=loads[0],
             artifacts={"runtime_antibot_loads": loads},
         )
+    ext_src = str((ctx.finding.raw.evidence_metadata or {}).get("external_script_src") or "")
+    if ext_src and not ctx.is_non_wiki_app and not ctx.is_static_asset and _ANTIBOT_RE.search(ext_src):
+        return _pass(
+            rule_id,
+            0.96,
+            f"Confirmed wiki page external anti-bot script load '{ext_src[:180]}'.",
+            matched_token=ext_src[:180],
+            artifacts={"external_script_src": ext_src[:240]},
+        )
     return _reject(rule_id, "No Alibaba/Amap anti-bot script harness in isolated prose, carriers, or runtime.")
 
 
@@ -211,15 +220,19 @@ def verify_sig_xhr_fetch_monkeypatch(ctx: VerificationContext) -> SigVerificatio
     if ctx.is_non_wiki_app and not ctx.has_genuine_b64_carrier:
         return _reject(rule_id, "XHR/fetch patch observed on non-wiki control panel without decoded Base64 carrier.")
 
-    if ctx.browser_result and ctx.browser_result.carrier_sandbox_executed:
+    if ctx.browser_result and (
+        ctx.browser_result.carrier_sandbox_executed
+        or (ctx.is_authentic_wiki and not ctx.is_non_wiki_app and not ctx.is_static_asset)
+    ):
         tel = ctx.browser_result.runtime_telemetry
         if (tel.external_xhr_monkeypatch or tel.external_fetch_monkeypatch) and (
             tel.cross_origin_exfil_beacons or tel.baxia_hooks or tel.antibot_script_loads
         ):
+            surface_lbl = "Stage 3 CDP sandbox" if ctx.browser_result.carrier_sandbox_executed else "Stage 3 live CDP runtime"
             return _pass(
                 rule_id,
                 0.98,
-                "Stage 3 CDP sandbox confirmed XHR/fetch prototype monkey-patching with cross-origin exfil/anti-bot interception.",
+                f"{surface_lbl} confirmed XHR/fetch prototype monkey-patching with cross-origin exfil/anti-bot interception.",
                 matched_token="XMLHttpRequest.prototype / window.fetch runtime hook",
                 artifacts={
                     "external_xhr_monkeypatch": tel.external_xhr_monkeypatch,
@@ -375,9 +388,18 @@ def verify_sig_dom_mutation_script_injection(ctx: VerificationContext) -> SigVer
 
 def verify_sig_webhook_ntfy_exfil(ctx: VerificationContext) -> SigVerificationResult:
     rule_id = "SIG_WEBHOOK_NTFY_EXFIL"
-    text = ctx.prose_and_carriers
+    runtime_urls = "\n".join(
+        str(b.get("url") or "")
+        for b in (
+            ctx.browser_result.runtime_telemetry.cross_origin_exfil_beacons
+            if ctx.browser_result is not None
+            else []
+        )
+        if b.get("url")
+    )
+    text = "\n".join(p for p in (ctx.prose_and_carriers, runtime_urls) if p)
     if not text:
-        return _reject(rule_id, "No isolated wiki prose or carrier text.")
+        return _reject(rule_id, "No isolated wiki prose, carrier text, or runtime exfil beacons.")
     m_wh = _WEBHOOK_UUID_RE.search(text)
     if m_wh:
         return _pass(

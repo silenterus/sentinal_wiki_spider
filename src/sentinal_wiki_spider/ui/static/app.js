@@ -3027,11 +3027,11 @@
           if (Array.isArray(savedCfg.fields) && savedCfg.fields.some((k) => validKeys.has(k))) {
             selectedExportFields = savedCfg.fields.filter((k) => validKeys.has(k));
           } else {
-            selectedExportFields = [...(exportPresets.standard || [])];
+            selectedExportFields = [...(exportPresets.llm_zero_noise || exportPresets.standard || [])];
           }
           syncExportFilenameExtension();
         } else {
-          selectedExportFields = [...(exportPresets.standard || [])];
+          selectedExportFields = [...(exportPresets.llm_zero_noise || exportPresets.standard || [])];
         }
         renderExportFieldSelector();
       }

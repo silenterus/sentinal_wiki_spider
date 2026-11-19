@@ -185,6 +185,10 @@ def _run_cli_pass1_with_resume(
                 cfg.pass2_headless = headless
             if capture_screenshots is not None:
                 cfg.pass2_capture_screenshots = capture_screenshots
+            if verify_canary is not None:
+                cfg.verify_protocol_canary = verify_canary
+            if reject_non_wiki is not None:
+                cfg.reject_non_wiki_apps = reject_non_wiki
             eff_conc = cfg.concurrency
             eff_p2 = cfg.pass2_concurrency
             targets_display = f"Resume Job #{existing.id}: {', '.join(cfg.ranges[:3])}"
@@ -723,6 +727,10 @@ def cmd_export(
         typer.Option("--output", "-o", help="Output path (writes to stdout if omitted for text formats)."),
     ] = None,
     wiki_id: Annotated[int | None, typer.Option("--wiki-id", help="Optional WikiTarget ID filter.")] = None,
+    include_rejected: Annotated[
+        bool,
+        typer.Option("--include-rejected/--exclude-rejected", help="Include REJECTED_FALSE_POSITIVE findings (excluded by default)."),
+    ] = False,
 ) -> None:
     """Export Pass 1 + Pass 2 wiki findings and evidence."""
     init_db()
@@ -740,11 +748,17 @@ def cmd_export(
         findings = repo.list_findings(wiki_id=wiki_id, limit=5000)
 
         if fmt_lower == "jsonl":
-            content = export_findings_jsonl(findings, include_metadata=True)
+            content = export_findings_jsonl(
+                findings, include_metadata=True, include_rejected=include_rejected
+            )
         elif fmt_lower == "sarif":
-            content = json.dumps(export_findings_sarif(findings), indent=2, ensure_ascii=False)
+            content = json.dumps(
+                export_findings_sarif(findings, include_rejected=include_rejected),
+                indent=2,
+                ensure_ascii=False,
+            )
         elif fmt_lower == "csv":
-            content = export_findings_csv(findings)
+            content = export_findings_csv(findings, include_rejected=include_rejected)
         elif fmt_lower == "html":
             overview = repo.get_overview()
             wikis = [
@@ -753,7 +767,9 @@ def cmd_export(
                 if wiki_id is None or w.id == wiki_id
             ]
             handles = repo.list_handles(wiki_id=wiki_id, limit=300)
-            content = render_wiki_html_report(overview, wikis, findings, handles=handles)
+            content = render_wiki_html_report(
+                overview, wikis, findings, handles=handles, include_rejected=include_rejected
+            )
         else:
             console.print(f"[red]Unsupported export format:[/red] {fmt}")
             raise typer.Exit(code=1)

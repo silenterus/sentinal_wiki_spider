@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 from sentinal_wiki_spider.config import settings
+from sentinal_wiki_spider.forensics.sig_verifiers.common import RULE_SPEC_BY_ID
 from sentinal_wiki_spider.validation_models import (
     CompositeScoreBreakdown,
     ValidationVerdict,
@@ -20,6 +23,20 @@ TIER_D_SANDBOX_RULES = frozenset(
         "SIG_WEBHOOK_NTFY_EXFIL",
     }
 )
+
+
+def compute_cooccurrence_bonus(passing_rule_ids: Iterable[str]) -> float:
+    """Compute canonical Section 11 multi-lane co-occurrence bonus B_cooccur(p) in [0.0, 0.15]."""
+    unique_rules = {r for r in passing_rule_ids if r}
+    if len(unique_rules) < 2:
+        return 0.0
+    lanes = {
+        (RULE_SPEC_BY_ID[rid].technique_lane if rid in RULE_SPEC_BY_ID else "post")
+        for rid in unique_rules
+    }
+    if len(lanes) >= 2:
+        return round(min(0.15, 0.08 + 0.035 * (len(unique_rules) - 2)), 4)
+    return 0.05
 
 
 def classify_verdict(

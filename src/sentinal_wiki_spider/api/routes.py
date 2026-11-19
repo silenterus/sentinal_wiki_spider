@@ -63,7 +63,10 @@ from sentinal_wiki_spider.forensics.noise_stripper import extract_clean_evidence
 from sentinal_wiki_spider.forensics.payload_formatter import format_carrier_chain
 from sentinal_wiki_spider.forensics.portrait_summarizer import summarize_handle_cohort_metrics
 from sentinal_wiki_spider.forensics.redactor import redact_text_with_audit
-from sentinal_wiki_spider.forensics.scoring import compute_composite_score
+from sentinal_wiki_spider.forensics.scoring import (
+    compute_composite_score,
+    compute_cooccurrence_bonus,
+)
 from sentinal_wiki_spider.forensics.sig_verifiers import VerificationContext, verify_finding_semantics
 from sentinal_wiki_spider.forensics.signatures import (
     RECOVERED_SEQUENCES,
@@ -253,6 +256,7 @@ class CustomResultsExportRequest(BaseModel):
     finding_ids: list[int] | None = None
     wiki_id: int | None = None
     filename: str | None = None
+    include_rejected: bool = False
 
 
 class SavePerWikiExportRequest(BaseModel):
@@ -265,6 +269,7 @@ class SavePerWikiExportRequest(BaseModel):
     snippet_max_chars: int = Field(default=0, ge=0, le=500000)
     wiki_ids: list[int] | None = None
     directory_prefix: str = ""
+    include_rejected: bool = False
 
 
 @router.get("/overview")
@@ -1070,6 +1075,8 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
     base_s_proto = 0.0 if is_non_wiki_app else 0.85
     base_s_struct = 0.0 if (is_static or is_non_wiki_app or not g3_decision.passed) else 1.0
 
+    probe_stage4: list[dict[str, Any]] = []
+    passing_probe_rules: set[str] = set()
     for idx_f, f in enumerate(findings):
         f_dict = f.to_dict()
         f_dict["matched_snippet"] = redact_text_with_audit(
@@ -1145,6 +1152,25 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
         )
         sig_res = verify_finding_semantics(vctx)
         nf.sig_result = sig_res
+        if sig_res.passed and g_hard > 0.0:
+            passing_probe_rules.add(f.rule_id)
+        probe_stage4.append(
+            {
+                "f_dict": f_dict,
+                "g_decs": g_decs,
+                "g_hard": g_hard,
+                "nf": nf,
+                "sig_res": sig_res,
+            }
+        )
+
+    probe_b_cooccur = compute_cooccurrence_bonus(passing_probe_rules)
+    for item in probe_stage4:
+        f_dict = item["f_dict"]
+        g_decs = item["g_decs"]
+        g_hard = item["g_hard"]
+        nf = item["nf"]
+        sig_res = item["sig_res"]
         corpus_m = correlator.correlate(
             nf,
             norm_rev,
@@ -1152,14 +1178,15 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
             isolated_prose=isolated_prose,
             decoded_carrier_texts=[txt for _ch, txt in carrier_layers],
         )
+        eff_s_browser = base_s_browser if sig_res.passed else min(base_s_browser, 0.0)
         sb = compute_composite_score(
             g_hard=g_hard,
             s_struct=base_s_struct,
             s_proto=base_s_proto,
-            s_browser=base_s_browser,
+            s_browser=eff_s_browser,
             s_sig=sig_res.semantic_score,
             s_corpus=corpus_m.corpus_score,
-            b_cooccur=min(0.15, max(0, len(all_rule_ids) - 1) * 0.05) if (sig_res.passed and g_hard > 0.0) else 0.0,
+            b_cooccur=probe_b_cooccur if (sig_res.passed and g_hard > 0.0) else 0.0,
             sig_explicitly_rejected=not sig_res.passed,
         )
         fmt_layers = format_carrier_chain(nf, norm_rev)
@@ -1239,6 +1266,7 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
 def api_export(
     format: Literal["jsonl", "sarif", "html", "sqlite", "csv"] = Query(default="jsonl"),
     wiki_id: int | None = Query(default=None),
+    include_rejected: bool = Query(default=False),
 ) -> Response:
     fmt = format.lower().strip()
     with get_session() as session:
@@ -1256,7 +1284,9 @@ def api_export(
         findings = repo.list_findings(wiki_id=wiki_id, limit=5000)
 
         if fmt == "jsonl":
-            body = export_findings_jsonl(findings, include_metadata=True)
+            body = export_findings_jsonl(
+                findings, include_metadata=True, include_rejected=include_rejected
+            )
             return PlainTextResponse(
                 content=body,
                 media_type="application/x-ndjson",
@@ -1265,7 +1295,7 @@ def api_export(
                 },
             )
         if fmt == "sarif":
-            sarif_doc = export_findings_sarif(findings)
+            sarif_doc = export_findings_sarif(findings, include_rejected=include_rejected)
             return Response(
                 content=json.dumps(sarif_doc, indent=2, ensure_ascii=False),
                 media_type="application/sarif+json",
@@ -1274,7 +1304,7 @@ def api_export(
                 },
             )
         if fmt == "csv":
-            body = export_findings_csv(findings)
+            body = export_findings_csv(findings, include_rejected=include_rejected)
             return PlainTextResponse(
                 content=body,
                 media_type="text/csv",
@@ -1290,7 +1320,9 @@ def api_export(
                 if wiki_id is None or w.id == wiki_id
             ]
             handles = repo.list_handles(wiki_id=wiki_id, limit=300)
-            html_doc = render_wiki_html_report(overview, wikis, findings, handles=handles)
+            html_doc = render_wiki_html_report(
+                overview, wikis, findings, handles=handles, include_rejected=include_rejected
+            )
             return HTMLResponse(
                 content=html_doc,
                 headers={
@@ -1353,6 +1385,7 @@ def _build_results_export_payload(req: CustomResultsExportRequest) -> dict[str, 
             sort_by=req.sort_by,
             group_by=req.group_by,
             snippet_max_chars=req.snippet_max_chars,
+            include_rejected=req.include_rejected,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1561,6 +1594,7 @@ def api_save_results_per_wiki(req: SavePerWikiExportRequest) -> dict[str, Any]:
                 sort_by=req.sort_by,
                 group_by="none",
                 snippet_max_chars=req.snippet_max_chars,
+                include_rejected=req.include_rejected,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

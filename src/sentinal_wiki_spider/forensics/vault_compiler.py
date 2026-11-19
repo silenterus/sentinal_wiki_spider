@@ -54,6 +54,7 @@ from sentinal_wiki_spider.forensics.scoring import (
     TIER_D_SANDBOX_RULES,
     classify_verdict,
     compute_composite_score,
+    compute_cooccurrence_bonus,
 )
 from sentinal_wiki_spider.forensics.sig_verifiers import (
     ALL_38_RULE_SPECS,
@@ -1259,16 +1260,7 @@ async def validate_records_async(
                     for f in rev.findings
                     if not f.hard_rejected and f.sig_result is not None and f.sig_result.passed
                 }
-                passing_lanes = {
-                    (RULE_SPEC_BY_ID[rid].technique_lane if rid in RULE_SPEC_BY_ID else "post")
-                    for rid in passing_rules
-                }
-                if len(passing_rules) >= 2 and len(passing_lanes) >= 2:
-                    b_cooccur = min(0.15, 0.08 + 0.035 * (len(passing_rules) - 2))
-                elif len(passing_rules) >= 2:
-                    b_cooccur = 0.05
-                else:
-                    b_cooccur = 0.0
+                b_cooccur = compute_cooccurrence_bonus(passing_rules)
 
                 for f in rev.findings:
                     g_hard = 0.0 if f.hard_rejected else 1.0

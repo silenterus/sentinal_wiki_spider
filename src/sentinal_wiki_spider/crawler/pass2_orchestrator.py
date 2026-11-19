@@ -25,7 +25,10 @@ from sqlalchemy.orm import Session
 from sentinal_wiki_spider.config import settings
 from sentinal_wiki_spider.crawler.adapters import select_wiki_adapter
 from sentinal_wiki_spider.crawler.adapters.base import infer_wiki_page_kind
-from sentinal_wiki_spider.crawler.cdp_instrumentation import extract_forms_from_html
+from sentinal_wiki_spider.crawler.cdp_instrumentation import (
+    ANTIBOT_SCRIPT_PATTERNS,
+    extract_forms_from_html,
+)
 from sentinal_wiki_spider.crawler.extractor import AsyncWikiPageExtractor, WikiPageSnapshot
 from sentinal_wiki_spider.crawler.frontier import (
     FrontierItem,
@@ -72,8 +75,16 @@ from sentinal_wiki_spider.forensics.noise_stripper import extract_clean_evidence
 from sentinal_wiki_spider.forensics.payload_formatter import format_carrier_chain
 from sentinal_wiki_spider.forensics.portrait_summarizer import generate_validated_portrait
 from sentinal_wiki_spider.forensics.redactor import redact_text_with_audit
-from sentinal_wiki_spider.forensics.scoring import TIER_D_SANDBOX_RULES, compute_composite_score
-from sentinal_wiki_spider.forensics.sig_verifiers import VerificationContext, verify_finding_semantics
+from sentinal_wiki_spider.forensics.scoring import (
+    TIER_D_SANDBOX_RULES,
+    compute_composite_score,
+    compute_cooccurrence_bonus,
+)
+from sentinal_wiki_spider.forensics.sig_verifiers import (
+    RULE_SPEC_BY_ID,
+    VerificationContext,
+    verify_finding_semantics,
+)
 from sentinal_wiki_spider.forensics.signatures import (
     FindingMatch,
     analyze_handle_morphology,
@@ -393,6 +404,181 @@ _INLINE_TIER_D_SANDBOX_RE = re.compile(
     re.IGNORECASE,
 )
 _INLINE_SCRIPT_BLOCK_RE = re.compile(r"<script\b[^>]*>([\s\S]{10,16000}?)</script>", re.IGNORECASE)
+_INLINE_CARRIER_SCRIPT_HINT_RE = re.compile(
+    r"(?:httpbin\.org/base64/|httpbun\.com/(?:base64|anything)/|"
+    r"data:(?:text/html|application/javascript|text/javascript);base64,|\batob\s*\()",
+    re.IGNORECASE,
+)
+_RUNTIME_POPUP_PROBE_RE = re.compile(
+    r"(?:[?&](?:uqpopup|iframeprobe)(?:=[A-Za-z0-9_-]*|(?=[&#\s\"']|$))|service/switchVersion\?enable=1&src=)",
+    re.IGNORECASE,
+)
+_RUNTIME_WEBHOOK_EXFIL_RE = re.compile(
+    r"(?:webhook\.site/(?:(?:token/|#!/(?:view/)?))?[0-9a-f]{8}-[0-9a-f-]{27}|"
+    r"ntfy\.sh/[A-Za-z0-9_-]{4,}|httpbun\.com/anything/[A-Za-z0-9_-]+|"
+    r"pipedream\.net|requestbin)",
+    re.IGNORECASE,
+)
+
+
+def _make_runtime_finding_match(
+    rule_id: str,
+    *,
+    snippet: str,
+    metadata: dict[str, Any],
+    confidence: float = 0.95,
+) -> FindingMatch:
+    spec = RULE_SPEC_BY_ID.get(rule_id)
+    return FindingMatch(
+        rule_id=rule_id,
+        family=spec.family if spec else "CARRIER_EVASION",
+        technique_lane=spec.technique_lane if spec else "browser",
+        severity=spec.severity if spec else "high",
+        confidence_score=confidence,
+        matched_snippet=snippet[:360],
+        evidence_metadata={"runtime_telemetry_source": True, **metadata},
+    )
+
+
+def _synthesize_runtime_and_script_candidates(
+    snapshot: WikiPageSnapshot,
+    *,
+    is_authentic_wiki: bool,
+    is_non_wiki_app: bool,
+    existing_rule_ids: set[str],
+) -> list[FindingMatch]:
+    """Synthesize Tier D candidate matches from external anti-bot script srcs and live CDP runtime telemetry."""
+    if is_non_wiki_app or is_static_asset_url(snapshot.final_url)[0]:
+        return []
+
+    synthesized: list[FindingMatch] = []
+    seen_rules = set(existing_rule_ids)
+
+    # 1. §6.1: External <script src="..."> anti-bot / DOM-injection checks without crawling .js files
+    for raw_src in snapshot.external_script_srcs or []:
+        src = str(raw_src or "").strip()
+        if not src:
+            continue
+        low = src.lower()
+        if "sg-wum.alibaba.com/w/wu.json" in low and "SIG_DOM_MUTATION_SCRIPT_INJECTION" not in seen_rules:
+            seen_rules.add("SIG_DOM_MUTATION_SCRIPT_INJECTION")
+            synthesized.append(
+                _make_runtime_finding_match(
+                    "SIG_DOM_MUTATION_SCRIPT_INJECTION",
+                    snippet=f"<script src=\"{src}\">",
+                    metadata={"external_script_src": src},
+                )
+            )
+        if any(pat in low for pat in ANTIBOT_SCRIPT_PATTERNS) and "SIG_ANTIBOT_SCRIPT_HARNESS" not in seen_rules:
+            seen_rules.add("SIG_ANTIBOT_SCRIPT_HARNESS")
+            synthesized.append(
+                _make_runtime_finding_match(
+                    "SIG_ANTIBOT_SCRIPT_HARNESS",
+                    snippet=f"<script src=\"{src}\">",
+                    metadata={"external_script_src": src},
+                )
+            )
+
+    # 2. §7.2 / §8.4: Live Selenium 4 + CDP runtime telemetry (`window.__sentinalValidatorTelemetry`)
+    bver = snapshot.browser_verification
+    if bver is None:
+        return synthesized
+    tel = bver.runtime_telemetry
+
+    if tel.antibot_script_loads and "SIG_ANTIBOT_SCRIPT_HARNESS" not in seen_rules:
+        seen_rules.add("SIG_ANTIBOT_SCRIPT_HARNESS")
+        synthesized.append(
+            _make_runtime_finding_match(
+                "SIG_ANTIBOT_SCRIPT_HARNESS",
+                snippet=f"CDP runtime anti-bot script load: {tel.antibot_script_loads[0]}",
+                metadata={"runtime_antibot_loads": list(tel.antibot_script_loads[:5])},
+            )
+        )
+
+    if tel.baxia_hooks and "SIG_BAXIA_TOKEN_INTERCEPTOR" not in seen_rules:
+        seen_rules.add("SIG_BAXIA_TOKEN_INTERCEPTOR")
+        first_hook = tel.baxia_hooks[0]
+        synthesized.append(
+            _make_runtime_finding_match(
+                "SIG_BAXIA_TOKEN_INTERCEPTOR",
+                snippet=f"CDP runtime Baxia hook on window.{first_hook.get('global', '__baxia__')}",
+                metadata={"runtime_baxia_hooks": list(tel.baxia_hooks[:5])},
+            )
+        )
+
+    tiny_iframes = [ifr for ifr in tel.hidden_iframes if ifr.get("is_tiny_2x2")]
+    wum_scripts = [
+        sc for sc in tel.dynamic_scripts if "sg-wum.alibaba.com" in str(sc.get("src") or "").lower()
+    ]
+    if (tiny_iframes or wum_scripts) and "SIG_DOM_MUTATION_SCRIPT_INJECTION" not in seen_rules:
+        seen_rules.add("SIG_DOM_MUTATION_SCRIPT_INJECTION")
+        detail_tok = str(wum_scripts[0].get("src")) if wum_scripts else f"hidden 2x2 iframe ({tiny_iframes[0].get('src') or 'inline'})"
+        synthesized.append(
+            _make_runtime_finding_match(
+                "SIG_DOM_MUTATION_SCRIPT_INJECTION",
+                snippet=f"CDP runtime DOM injection: {detail_tok}",
+                metadata={"tiny_iframes": tiny_iframes[:3], "wum_scripts": wum_scripts[:3]},
+            )
+        )
+
+    if tel.cross_origin_exfil_beacons:
+        if "SIG_SEND_BEACON_NO_CORS_LEAK" not in seen_rules:
+            seen_rules.add("SIG_SEND_BEACON_NO_CORS_LEAK")
+            b0 = tel.cross_origin_exfil_beacons[0]
+            synthesized.append(
+                _make_runtime_finding_match(
+                    "SIG_SEND_BEACON_NO_CORS_LEAK",
+                    snippet=f"CDP runtime cross-origin exfil beacon ({b0.get('kind', 'sendBeacon')}): {b0.get('url', '')}",
+                    metadata={"runtime_exfil_beacons": list(tel.cross_origin_exfil_beacons[:5])},
+                )
+            )
+        if "SIG_WEBHOOK_NTFY_EXFIL" not in seen_rules:
+            for b in tel.cross_origin_exfil_beacons:
+                b_url = str(b.get("url") or "")
+                if _RUNTIME_WEBHOOK_EXFIL_RE.search(b_url):
+                    seen_rules.add("SIG_WEBHOOK_NTFY_EXFIL")
+                    synthesized.append(
+                        _make_runtime_finding_match(
+                            "SIG_WEBHOOK_NTFY_EXFIL",
+                            snippet=f"CDP runtime exfil relay beacon: {b_url}",
+                            metadata={"runtime_exfil_url": b_url},
+                        )
+                    )
+                    break
+
+    if (
+        is_authentic_wiki
+        and (tel.external_xhr_monkeypatch or tel.external_fetch_monkeypatch)
+        and (tel.cross_origin_exfil_beacons or tel.baxia_hooks or tel.antibot_script_loads)
+        and "SIG_XHR_FETCH_MONKEYPATCH" not in seen_rules
+    ):
+        seen_rules.add("SIG_XHR_FETCH_MONKEYPATCH")
+        synthesized.append(
+            _make_runtime_finding_match(
+                "SIG_XHR_FETCH_MONKEYPATCH",
+                snippet="CDP runtime XHR/fetch prototype monkey-patch with exfil/anti-bot activity",
+                metadata={
+                    "external_xhr_monkeypatch": tel.external_xhr_monkeypatch,
+                    "external_fetch_monkeypatch": tel.external_fetch_monkeypatch,
+                },
+            )
+        )
+
+    if tel.popup_calls and "SIG_SCANNER_POPUP_IFRAME_PROBE" not in seen_rules:
+        for pop in tel.popup_calls:
+            pop_url = str(pop.get("url") or "")
+            if _RUNTIME_POPUP_PROBE_RE.search(pop_url):
+                seen_rules.add("SIG_SCANNER_POPUP_IFRAME_PROBE")
+                synthesized.append(
+                    _make_runtime_finding_match(
+                        "SIG_SCANNER_POPUP_IFRAME_PROBE",
+                        snippet=f"CDP runtime scanner popup probe: {pop_url}",
+                        metadata={"popup_url": pop_url},
+                    )
+                )
+                break
+
+    return synthesized
 
 
 async def _run_carrier_sandboxes_for_snapshot(
@@ -411,6 +597,11 @@ async def _run_carrier_sandboxes_for_snapshot(
     primary_surface = snapshot.isolated_wiki_prose or snapshot.content_text
     if primary_surface:
         surfaces.append(primary_surface)
+    # §7.3: Include carrier-bearing inline wiki <script> blocks (only when isolated wiki prose exists)
+    if snapshot.isolated_wiki_prose and snapshot.scripts:
+        for script_txt in snapshot.scripts[:16]:
+            if script_txt and _INLINE_CARRIER_SCRIPT_HINT_RE.search(script_txt):
+                surfaces.append(script_txt[:16000])
     if not surfaces:
         return
 
@@ -655,10 +846,15 @@ def _verify_and_score_revision_candidates(
             ],
         )
         cand_sandbox = sandbox_cache.get(art.raw_sha256) if art is not None else rev_sandbox_res
+        is_live_page_runtime = art is None and bool(f_match.evidence_metadata.get("runtime_telemetry_source"))
         effective_browser = (
-            cand_sandbox
-            if (f_match.rule_id in TIER_D_SANDBOX_RULES and cand_sandbox is not None)
-            else snapshot.browser_verification
+            snapshot.browser_verification
+            if (is_live_page_runtime and snapshot.browser_verification is not None)
+            else (
+                cand_sandbox
+                if (f_match.rule_id in TIER_D_SANDBOX_RULES and cand_sandbox is not None)
+                else snapshot.browser_verification
+            )
         )
         nf.browser_result = effective_browser
 
@@ -691,7 +887,7 @@ def _verify_and_score_revision_candidates(
             }
         )
 
-    b_cooccur = min(0.15, max(0, len(passing_rules) - 1) * 0.05)
+    b_cooccur = compute_cooccurrence_bonus(passing_rules)
 
     # Pass B: Stage 5 corpus correlation, Section 11 composite scoring, and Stage 6 clean slicing
     verified_l0: list[dict[str, Any]] = []
@@ -737,6 +933,12 @@ def _verify_and_score_revision_candidates(
                 BrowserDOMVerdict.CARRIER_SANDBOX_CONFIRMED,
             ):
                 s_browser = float(effective_browser.browser_score)
+            elif (
+                sig_res.passed
+                and f_match.rule_id in TIER_D_SANDBOX_RULES
+                and f_match.evidence_metadata.get("runtime_telemetry_source")
+            ):
+                s_browser = 0.96
             elif effective_browser.verdict == BrowserDOMVerdict.BROWSER_ERROR:
                 s_browser = 0.55
             elif f_match.rule_id == "SIG_GET_DISGUISED_MUTATION" and sig_res.passed:
@@ -745,6 +947,16 @@ def _verify_and_score_revision_candidates(
                 s_browser = 0.0
         else:
             s_browser = 0.80
+
+        if (
+            s_browser == 0.0
+            and sig_res.passed
+            and f_match.rule_id in TIER_D_SANDBOX_RULES
+            and sig_res.extracted_artifacts.get("surface") == "decoded_carrier"
+        ):
+            s_browser = 0.90
+        if not sig_res.passed:
+            s_browser = min(s_browser, 0.0)
 
         score_bd = compute_composite_score(
             g_hard=1.0,
@@ -858,6 +1070,7 @@ async def _crawl_single_wiki_async(
     seen_body_sha_urls: dict[str, list[str]] = {}
     sandbox_cache: dict[str, BrowserVerificationResult] = {}
     verified_render_urls: set[str] = set()
+    target_has_seen_auth_markers = bool(wiki.protocol_verdict == "CONFIRMED_LIVE_WIKI")
     aborted_as_catchall = False
     was_stopped = False
 
@@ -949,7 +1162,7 @@ async def _crawl_single_wiki_async(
         bool,
         list[tuple[int, str]],
     ]:
-        nonlocal wiki, job
+        nonlocal wiki, job, target_has_seen_auth_markers
         page_revs_delta = 0
         page_findings_delta = 0
         page_rejected_delta = 0
@@ -983,6 +1196,8 @@ async def _crawl_single_wiki_async(
                 title=snapshot.title or "",
             )
         )
+        if auth_markers:
+            target_has_seen_auth_markers = True
         app_matches = (
             []
             if (is_json_api or is_raw_wikitext)
@@ -995,14 +1210,26 @@ async def _crawl_single_wiki_async(
                 server_header=str(snapshot.headers.get("server") or snapshot.headers.get("Server") or ""),
             )
         )
-        is_authentic_wiki = bool(
+        # Gate G5 / G7 must NEVER be bypassed by URL-guessed engine names on direct seed URLs
+        has_verified_wiki_evidence = bool(
             is_json_api
             or is_raw_wikitext
             or bool(auth_markers)
-            or (wiki.protocol_verdict == "CONFIRMED_LIVE_WIKI")
-            or adapter_res.wiki_engine in ("mediawiki", "usemod_prowiki", "oddmuse", "dokuwiki", "pmwiki", "moinmoin")
+            or target_has_seen_auth_markers
         )
-        is_non_wiki_app = bool(app_matches and app_matches[0].confidence >= 0.70 and not is_authentic_wiki)
+        is_non_wiki_app = bool(
+            app_matches
+            and app_matches[0].confidence >= 0.70
+            and not has_verified_wiki_evidence
+        )
+        is_authentic_wiki = bool(
+            has_verified_wiki_evidence
+            or (
+                not is_non_wiki_app
+                and bool(snapshot.wiki_container_selector)
+                and adapter_res.wiki_engine in ("mediawiki", "usemod_prowiki", "oddmuse", "dokuwiki", "pmwiki", "moinmoin")
+            )
+        )
 
         if is_non_wiki_app:
             top_app = app_matches[0]
@@ -1027,10 +1254,11 @@ async def _crawl_single_wiki_async(
         is_catchall_clone = False
         canonical_clone_of: str | None = None
         if not is_json_batch and not is_raw_wikitext and snapshot.http_status < 400:
+            canon_snap_url = canonicalize_url(snapshot.final_url) or snapshot.final_url
             urls_for_sha = seen_body_sha_urls.setdefault(snapshot.dom_sha256, [])
-            if snapshot.final_url not in urls_for_sha:
-                urls_for_sha.append(snapshot.final_url)
-            if len(urls_for_sha) >= 3 and not is_authentic_wiki:
+            if canon_snap_url not in urls_for_sha:
+                urls_for_sha.append(canon_snap_url)
+            if len(urls_for_sha) >= 3 and not has_verified_wiki_evidence:
                 gate_rejections["G7_REVISION_CONTENT_DEDUP"] += 1
                 wiki.is_wiki = False
                 wiki.pass1_status = "false_wiki_catchall"
@@ -1045,14 +1273,23 @@ async def _crawl_single_wiki_async(
                 wiki.gate_rejection_counts_json = dict(gate_rejections)
                 session.commit()
                 return 0, 0, 0, set(), [], [], True, []
-            if len(urls_for_sha) >= 2 and not is_authentic_wiki:
+            if len(urls_for_sha) >= 2 and not has_verified_wiki_evidence:
                 is_catchall_clone = True
                 canonical_clone_of = urls_for_sha[0]
                 gate_rejections["G7_REVISION_CONTENT_DEDUP"] += 1
+                wiki.gate_rejection_counts_json = dict(gate_rejections)
+                session.commit()
+                queued_clone_followups = [
+                    (adapter_res.priority_followup_urls, depth + 1, snapshot.final_url, -10),
+                    (adapter_res.followup_urls, depth + 1, snapshot.final_url, 0),
+                ]
+                return 0, 0, 0, set(), [], queued_clone_followups, False, []
 
-        # Gate G3: HTTP 404 / error / soft-404 tombstone check
+        # Gate G3: HTTP 404 / error / soft-404 tombstone check (applies to api.php / raw=1 HTTP errors too)
         if is_json_api or is_raw_wikitext:
-            is_error_or_tombstone = False
+            is_error_or_tombstone = snapshot.http_status in ERROR_HTTP_STATUSES or snapshot.http_status >= 400
+            if is_error_or_tombstone:
+                gate_rejections["G3_HTTP_STATUS_AND_TOMBSTONE_GATE"] += 1
         else:
             g3_dec = check_g3_http_status_and_tombstone(
                 http_status=snapshot.http_status,
@@ -1242,6 +1479,15 @@ async def _crawl_single_wiki_async(
                         url=snapshot.final_url,
                         context=sig_ctx,
                     )
+                    if not is_json_batch and not is_raw_wikitext:
+                        raw_l0.extend(
+                            _synthesize_runtime_and_script_candidates(
+                                snapshot,
+                                is_authentic_wiki=is_authentic_wiki,
+                                is_non_wiki_app=is_non_wiki_app,
+                                existing_rule_ids={m.rule_id for m in raw_l0},
+                            )
+                        )
                     decode_input = (
                         rev_rec.body_text
                         if (repaired_latin1 and not is_incremental_diff and (isolated_prose or is_json_batch or is_raw_wikitext))
@@ -1252,6 +1498,25 @@ async def _crawl_single_wiki_async(
                         max_b64_depth=settings.max_base64_depth,
                         max_unquote_depth=settings.max_url_unquote_depth,
                     )
+                    # §7.3: Also decode genuine Base64 carriers embedded in inline wiki <script> blocks
+                    if is_authentic_wiki and not is_non_wiki_app and not is_json_batch and not is_raw_wikitext and snapshot.scripts:
+                        seen_art_shas = {a.raw_sha256 for a in decoded_artifacts}
+                        for script_txt in snapshot.scripts[:16]:
+                            if not script_txt or not _INLINE_CARRIER_SCRIPT_HINT_RE.search(script_txt):
+                                continue
+                            for sc_art in decode_recursive_payloads(
+                                script_txt[:16000],
+                                max_b64_depth=settings.max_base64_depth,
+                                max_unquote_depth=settings.max_url_unquote_depth,
+                            ):
+                                if is_url_unquote_only_chain(sc_art.transform_chain):
+                                    continue
+                                is_known_c = any(m in (sc_art.transform_chain or "").lower() for m in _CARRIER_CHAIN_MARKERS)
+                                if not (sc_art.contains_executable_js or sc_art.contains_antibot_harness or is_known_c):
+                                    continue
+                                if sc_art.raw_sha256 not in seen_art_shas:
+                                    seen_art_shas.add(sc_art.raw_sha256)
+                                    decoded_artifacts.append(sc_art)
                     dec_findings_per_art = [
                         evaluate_signatures(
                             art.decoded_text,

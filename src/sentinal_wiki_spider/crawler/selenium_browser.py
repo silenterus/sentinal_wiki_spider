@@ -761,6 +761,18 @@ class PlaywrightVerifierPool(BrowserBackend):
             snapshot.content_text = res.isolated_wiki_prose
         if res.wiki_container_selector:
             snapshot.wiki_container_selector = res.wiki_container_selector
+        if res.page_title:
+            snapshot.title = res.page_title[:1024]
+        if isinstance(dom_info.get("links"), list) and dom_info["links"]:
+            seen = set(snapshot.discovered_links)
+            for lk in dom_info["links"]:
+                if isinstance(lk, str) and lk not in seen:
+                    seen.add(lk)
+                    snapshot.discovered_links.append(lk)
+        if isinstance(dom_info.get("forms"), list) and dom_info["forms"]:
+            snapshot.forms = dom_info["forms"]
+        if isinstance(dom_info.get("mw_config"), dict) and dom_info["mw_config"]:
+            snapshot.js_globals["mw"] = dom_info["mw_config"]
         snapshot.browser_verification = res
         return snapshot, res
 
