@@ -121,7 +121,7 @@ _SUBWIKI_WIKI_PATH_PREFIX_RE = re.compile(
 
 def _extract_subwiki_path_prefix(path: str) -> str | None:
     """Return `/subwiki/` prefix when a URL targets a sub-wiki on a shared farm, else `None`."""
-    clean_path = (path or "").strip()
+    clean_path = re.sub(r"/{2,}", "/", (path or "").strip())
     if not clean_path or clean_path == "/":
         return None
     m_script = _SUBWIKI_SCRIPT_PREFIX_RE.match(clean_path)
@@ -306,8 +306,13 @@ class PriorityFrontierQueue:
                 wiki_target_id=wiki_target_id,
             )
 
-    def register_redirect_host(self, final_url: str) -> bool:
-        """Allow same-registrable-domain redirect hosts (e.g., apex -> www) inside frontier scope."""
+    def register_redirect_host(
+        self,
+        final_url: str,
+        *,
+        allow_cross_domain_cluster: bool = False,
+    ) -> bool:
+        """Allow same-registrable-domain (or same-IP-cluster) redirect hosts inside frontier scope."""
         split = safe_urlsplit(final_url)
         if split.scheme not in ("http", "https"):
             return False
@@ -316,19 +321,51 @@ class PriorityFrontierQueue:
             return False
         netloc = _effective_netloc(split)
         reg = registrable_domain(host)
+        norm_final_path = re.sub(r"/{2,}", "/", (split.path or "/").lower())
         with self._lock:
-            if reg not in self.seed_reg_domains:
+            is_same_reg = reg in self.seed_reg_domains
+            if not is_same_reg and not allow_cross_domain_cluster:
                 return False
+
+            inherited_prefixes: set[str] | None
+            if is_same_reg:
+                reg_prefs = self._reg_path_prefixes.get(reg)
+                inherited_prefixes = set(reg_prefs) if reg_prefs is not None else None
+            else:
+                has_unscoped_seed = any(v is None for v in self.allowed_path_prefixes.values())
+                if has_unscoped_seed or not self.allowed_path_prefixes:
+                    inherited_prefixes = None
+                else:
+                    merged_prefs: set[str] = set()
+                    for v in self.allowed_path_prefixes.values():
+                        if v:
+                            merged_prefs.update(v)
+                    inherited_prefixes = merged_prefs or None
+                # Cross-domain cluster redirects must stay within inherited subwiki prefix(es)
+                if inherited_prefixes and not any(
+                    norm_final_path.startswith(pref) or norm_final_path == pref.rstrip("/")
+                    for pref in inherited_prefixes
+                ):
+                    return False
+
             added = False
             if host not in self.seed_domains:
                 self.seed_domains.add(host)
                 added = True
+            if reg and reg not in self.seed_reg_domains:
+                self.seed_reg_domains.add(reg)
+                added = True
             if netloc and netloc not in self.seed_netlocs:
                 self.seed_netlocs.add(netloc)
                 added = True
-            if host not in self.allowed_path_prefixes and reg in self._reg_path_prefixes:
-                reg_prefs = self._reg_path_prefixes[reg]
-                self.allowed_path_prefixes[host] = set(reg_prefs) if reg_prefs is not None else None
+            if host not in self.allowed_path_prefixes:
+                self.allowed_path_prefixes[host] = (
+                    set(inherited_prefixes) if inherited_prefixes is not None else None
+                )
+            if reg and reg not in self._reg_path_prefixes:
+                self._reg_path_prefixes[reg] = (
+                    set(inherited_prefixes) if inherited_prefixes is not None else None
+                )
             return added
 
     def is_in_scope(self, url: str) -> bool:
@@ -389,7 +426,7 @@ class PriorityFrontierQueue:
         if prefixes is None and host not in self.allowed_path_prefixes:
             prefixes = self._reg_path_prefixes.get(registrable_domain(host))
         if prefixes:
-            norm_path = lower_path or "/"
+            norm_path = re.sub(r"/{2,}", "/", lower_path or "/")
             if not any(
                 norm_path.startswith(pref) or norm_path == pref.rstrip("/")
                 for pref in prefixes
@@ -659,6 +696,13 @@ class HostRateLimiter:
         bare = host.removeprefix("www.")
         if bare and bare != host:
             self._host_to_ip.setdefault(bare, clean_ip)
+
+    def get_mapped_ip(self, url_or_host: str) -> str | None:
+        """Return the registered backend IP for a host or URL, if known."""
+        host = _extract_limiter_host(url_or_host)
+        if not host:
+            return None
+        return self._host_to_ip.get(host) or self._host_to_ip.get(host.removeprefix("www."))
 
     def _host_key(self, url_or_host: str) -> tuple[str, bool]:
         """Return `(limiter_key, is_loopback)` keyed by backend `ip:<ip>` when shared IP is known."""

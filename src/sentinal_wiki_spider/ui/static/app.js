@@ -606,6 +606,9 @@
   }
 
   function formatPass1FingerprintText(w) {
+    if (w.pass1_status === "bot_challenged" || w.ai_verdict === "bot_challenged") {
+      return `Bot Challenged (HTTP ${w.http_status || 0})`;
+    }
     if (!w.is_wiki) {
       if (w.detected_app_name) {
         return `Rejected: ${w.detected_app_name} (HTTP ${w.http_status || 0})`;
@@ -614,6 +617,9 @@
         return `Rejected (${w.rejection_summary.slice(0, 60)})`;
       }
       return w.is_alive ? `Non-Wiki (${w.http_status || 0})` : `Unreachable (${w.error_reason || "offline"})`;
+    }
+    if (w.pass1_status === "wiki_requires_login") {
+      return `Wiki Confirmed (${Number(w.wiki_confidence_score || 0).toFixed(2)}) · Login Required`;
     }
     const writeTag = w.has_open_write_surface ? "Open Edit" : "Read-Only";
     const extra = [];
@@ -706,6 +712,10 @@
     let signalsText;
     if (w.pass2_status === "completed") {
       signalsText = `${w.findings_count} Signatures${rulesPreview ? ` (${rulesPreview})` : ""} · ${w.dominant_population} · ${w.revisions_analyzed_count} Revisions`;
+    } else if (w.pass2_status === "requires_login" || w.ai_verdict === "requires_login" || w.pass1_status === "wiki_requires_login") {
+      signalsText = "Login Wall — Authentication Required";
+    } else if (w.pass2_status === "bot_challenged" || w.ai_verdict === "bot_challenged" || w.pass1_status === "bot_challenged") {
+      signalsText = "Bot Challenge — Cloudflare / Anubis / WAF";
     } else if (w.pass2_status === "failed") {
       signalsText = w.error_reason
         ? `Pass 2 Failed (${w.error_reason})`
@@ -890,6 +900,7 @@
     const showNonWiki =
       currentVerdictFilter === "rejected_non_wiki" ||
       currentVerdictFilter === "bot_challenged" ||
+      currentVerdictFilter === "requires_login" ||
       (isDetailed && Boolean(document.getElementById("chkShowNonWiki")?.checked));
     const engine = document.getElementById("filterWikiEngine")?.value || "all";
     const searchQ = String(document.getElementById("filterWikiSearch")?.value || "").trim();

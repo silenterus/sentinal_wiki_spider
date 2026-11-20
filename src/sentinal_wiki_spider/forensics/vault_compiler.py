@@ -57,7 +57,7 @@ from sentinal_wiki_spider.forensics.scoring import (
     compute_cooccurrence_bonus,
 )
 from sentinal_wiki_spider.forensics.sig_verifiers import (
-    ALL_38_RULE_SPECS,
+    ALL_RULE_SPECS,
     RULE_SPEC_BY_ID,
     VerificationContext,
     unwrap_carrier_layers,
@@ -892,7 +892,7 @@ def compile_evidence_vault(
         "| # | Rule ID | Tier | Family | Lane | Triggered in Run | Reference Doc |",
         "| :-: | :--- | :--- | :--- | :---: | :---: | :--- |",
     ]
-    for spec in ALL_38_RULE_SPECS:
+    for spec in ALL_RULE_SPECS:
         doc_path = eff_sigs_dir / spec.doc_filename
         if not doc_path.is_file():
             doc_path = eff_sigs_dir / "README.md"

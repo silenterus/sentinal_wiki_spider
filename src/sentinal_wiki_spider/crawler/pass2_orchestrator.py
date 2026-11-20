@@ -2263,16 +2263,32 @@ async def _crawl_single_wiki_async(
                             or final_host in wiki_hosts
                         )
                     )
-                    # Allow only clean same-registrable-domain/same-host root redirects at depth 0
+                    wiki_ip = (wiki.ip_address or "").strip().strip("[]")
+                    final_mapped_ip = (
+                        host_limiter.get_mapped_ip(final_host)
+                        if (host_limiter is not None and final_host)
+                        else None
+                    )
+                    is_same_ip_cluster = bool(
+                        final_host
+                        and wiki_ip
+                        and final_mapped_ip
+                        and wiki_ip == final_mapped_ip
+                        and not is_loopback_host(wiki_ip)
+                    )
+                    # Allow only clean same-registrable-domain / same-IP-cluster root redirects at depth 0
                     # (never off-host redirects such as web.archive.org or cross-subwiki redirects).
                     allow_depth0_same_host = bool(
                         item.depth == 0
-                        and is_same_reg_domain
+                        and (is_same_reg_domain or is_same_ip_cluster)
                         and not _DIFF_OR_EDIT_ONLY_WALL_URL_RE.search(snapshot.final_url)
                         and not frontier.allowed_path_prefixes.get(final_host)
                     )
                     if allow_depth0_same_host:
-                        frontier.register_redirect_host(snapshot.final_url)
+                        frontier.register_redirect_host(
+                            snapshot.final_url,
+                            allow_cross_domain_cluster=is_same_ip_cluster,
+                        )
                     if not frontier.is_in_scope(snapshot.final_url):
                         # Permit same-registrable-domain SSO login redirects (not cross-subwiki escapes)
                         # to reach classify_access_restriction() so they are counted as requires_login.

@@ -1,6 +1,6 @@
 # SentinalWikiSpider (`sentinal-wiki-spider`)
 
-> Standalone two-pass IP-range wiki discovery spider and autonomous AI agent forensic detector (`v0.2.0`, `src/sentinal_wiki_spider/`), featuring Pass 1 early non-wiki rejection (Gates `G3..G5` + Stage 2 differential canary probing), Pass 2 **Selenium 4 + Chrome DevTools Protocol (CDP)** browser DOM isolation & carrier sandboxing with PNG screenshot evidence, all **38 `SIG_*` inline semantic verifiers**, empirical corpus correlation against `sources/`, composite 4-tier scoring, a native **Progressive-Disclosure LLM Evidence Vault Compiler**, and a Dual-Mode (`Simple View` ↔ `Detailed Forensics`) FastAPI Web UI.
+> Standalone two-pass IP-range wiki discovery spider and autonomous AI agent forensic detector (`v0.2.0`, `src/sentinal_wiki_spider/`), featuring Pass 1 early non-wiki rejection (Gates `G3..G5` + Stage 2 differential canary probing + login/bot-challenge classification), Pass 2 **Selenium 4 + Chrome DevTools Protocol (CDP)** browser DOM isolation & carrier sandboxing with PNG screenshot evidence, all **39 `SIG_*` inline semantic verifiers**, structural wiki signals (`Q`/`M`/`V`), empirical corpus correlation against `sources/`, composite 4-tier scoring, a native **Progressive-Disclosure LLM Evidence Vault Compiler**, and a Dual-Mode (`Simple View` ↔ `Detailed Forensics`) FastAPI Web UI.
 
 ---
 
@@ -16,7 +16,7 @@
   - [Chronological Revision Diff & Envelope Engine](#chronological-revision-diff--envelope-engine)
   - [4-Stage PII & Secret Redactor](#4-stage-pii--secret-redactor)
   - [3-Axis Population Classifier](#3-axis-population-classifier)
-  - [38 Wiki-Tiered Signature Rules & 39 Embedded Sequences](#38-wiki-tiered-signature-rules--39-embedded-sequences)
+  - [39 Wiki-Tiered Signature Rules & 39 Embedded Sequences](#39-wiki-tiered-signature-rules--39-embedded-sequences)
   - [Evidence-Validated Handle Portraits](#evidence-validated-handle-portraits)
   - [Forensic Exporters](#forensic-exporters)
 - [Configuration Reference](#configuration-reference)
@@ -36,7 +36,7 @@
 Public wikis act as persistent unauthenticated message boards, data caches, and egress-bypass relays for autonomous AI agent swarms. SentinalWikiSpider eliminates non-wiki false positives early in Pass 1 and runs deep Selenium 4 + CDP forensic verification inline during Pass 2:
 
 1. **Pass 1 (`spider/`)**: Rapidly probes CIDRs, IP ranges, `IP:port` endpoints, hostnames, URLs, and built-in `preset:*` clusters using `asyncio` + `httpx` + X.509 DER SAN/CN + reverse DNS inspection. Before confirming `is_wiki=True`, Pass 1 enforces **Gate `G5`** (non-wiki app shell fingerprinting for Plesk Obsidian, PrestaShop, WordPress, Jira/Confluence, SteuerPro, ARD/CMS shells), **Gates `G3`/`G4`** (HTTP error/tombstone & auth login-wall rejection), **Stage 2 Differential Canary Probing** (`SimHash` + `Jaccard` catch-all rejection plus native wiki engine handshakes across all 7 engine profiles), and **host cluster deduplication** (`host_cluster_id`).
-2. **Pass 2 (`crawler/` + `forensics/`)**: Automatically (when `auto_pass2=True`) or on demand crawls confirmed wikis using a **Selenium 4 + CDP multi-driver pool** (`SeleniumCDPWorkerPool`, with `hybrid`, `playwright`, and `httpx` fallback modes) alongside `httpx` fast-pathing for `api.php` and raw wikitext. Pass 2 executes `VALIDATOR_PRELOAD_HOOK_JS` before page scripts, runs live **DOM Wiki Container Isolation** (`DOM_WIKI_ISOLATION_JS`), captures full-page & container PNG screenshots and CDP network telemetry, sandboxes decoded Tier-D HTML/JS carriers on an ephemeral loopback server, enforces **Gates `G1..G7`**, evaluates all **38 `SIG_*` rules + 38 Stage 4 Semantic Verifiers**, cross-correlates against `sources/` (**Stage 5 Empirical Corpus Correlator**), computes 5-stage **Composite Scores** (`VERIFIED_TRUE_POSITIVE`, `CORROBORATED_SUSPICIOUS`, `NEEDS_LLM_REVIEW`, `REJECTED_FALSE_POSITIVE`), drops false positives inline by default, and compiles **Stage 6 Progressive-Disclosure LLM Evidence Vaults** (`data/evidence_vault/<run_id>/`).
+2. **Pass 2 (`crawler/` + `forensics/`)**: Automatically (when `auto_pass2=True`) or on demand crawls confirmed wikis using a **Selenium 4 + CDP multi-driver pool** (`SeleniumCDPWorkerPool`, with `hybrid`, `playwright`, and `httpx` fallback modes) alongside `httpx` fast-pathing for `api.php` and raw wikitext. Pass 2 executes `VALIDATOR_PRELOAD_HOOK_JS` before page scripts, runs live **DOM Wiki Container Isolation** (`DOM_WIKI_ISOLATION_JS`), captures full-page & container PNG screenshots and CDP network telemetry, sandboxes decoded Tier-D HTML/JS carriers on an ephemeral loopback server, enforces **Gates `G1..G7`**, evaluates all **39 `SIG_*` rules + 39 Stage 4 Semantic Verifiers** and structural signals (`Q`/`M`/`V`), cross-correlates against `sources/` (**Stage 5 Empirical Corpus Correlator**), computes 5-stage **Composite Scores** (`VERIFIED_TRUE_POSITIVE`, `CORROBORATED_SUSPICIOUS`, `NEEDS_LLM_REVIEW`, `REJECTED_FALSE_POSITIVE`), drops false positives inline by default, and compiles **Stage 6 Progressive-Disclosure LLM Evidence Vaults** (`data/evidence_vault/<run_id>/`).
 
 **Operational Populations & Technique Lanes**:
 
@@ -115,12 +115,12 @@ Inputs: CIDRs / Hyphenated IP Ranges / IP:port / [IPv6]:port / Hostnames / URLs 
           ├── Gates G1..G7 (noise_gates.py, handle_sanitizer.py) + 4-Stage Redactor (redactor.py)
           ├── Token-Scoped Percent Unquote + 6-Layer Base64 Decoder + jsbeautifier (decoder.py, payload_formatter.py)
           ├── Chronological Revision Diff on Isolated Wiki Prose + Prompt Envelopes (diff_engine.py)
-          ├── 38 SIG_* Rules + 38 Stage 4 Semantic Verifiers (signatures.py, sig_verifiers/)
+          ├── 39 SIG_* Rules + 39 Stage 4 Semantic Verifiers + Structural Signals Q/M/V (signatures.py, sig_verifiers/, structural_signals.py)
           ├── Stage 5 Empirical Corpus Correlator over sources/ (corpus_correlator.py)
           ├── Composite 5-Stage Scoring & 4-Tier Verdict Engine (scoring.py) + 3-Axis Classifier (classifier.py)
           └── Stage 6 Zero-Noise Exporters & Native LLM Evidence Vault Compiler (exporter.py, vault_compiler.py)
                  │
-                 ▼  Site-Level Rollup → WikiTarget (confirmed_ai_swarm | suspected_ai_activity | clean_wiki | rejected_non_wiki)
+                 ▼  Site-Level Rollup → WikiTarget (confirmed_ai_swarm | suspected_ai_activity | post_disclosure_probe | clean_wiki | requires_login | bot_challenged | rejected_non_wiki)
 [FastAPI REST + /ws/telemetry + Screenshots + CSP Headers + Dual-Mode Web UI + LLM Evidence Vault]
 ```
 
@@ -170,7 +170,7 @@ For each expanded endpoint, `execute_pass1_scan_async()` (with default concurren
 
 1. **Layer 1 — 7-Engine Wiki Identification (`wiki_confidence_score`: `0.0–1.0`)**: Identifies `usemod_prowiki`, `oddmuse`, `mediawiki`, `dokuwiki`, `pmwiki`, `moinmoin`, and `generic_wiki`. Targets scoring `>= min_wiki_confidence` (`0.35` default) are marked `is_wiki=True` (`pass1_status="wiki_confirmed"`).
 2. **Layer 2 — Anonymous Write & GET-Mutation Surface (`write_surface_score`: `0.0–0.30`)**: Detects open `<textarea>` / edit/save `<form>` elements, MediaWiki/DokuWiki edit tabs (`ca-edit`, `action=edit`, `do=edit`) without login walls, and passive GET-mutation indicators (`has_open_write_surface`, `is_get_mutation_candidate`).
-3. **Layer 3 — Early Pass 1 AI Hint Scan (`pass1_ai_hint_score`: `0.0–1.0`)**: Runs all 38 `SIG_*` rules, shallow recursive decoding, and `score_and_classify_population()` on Pass 1 snippets (confirmed wikis remain eligible for Pass 2 even when front-page hint score is `0.0`).
+3. **Layer 3 — Early Pass 1 AI Hint Scan (`pass1_ai_hint_score`: `0.0–1.0`)**: Runs all 39 `SIG_*` rules, shallow recursive decoding, and `score_and_classify_population()` on Pass 1 snippets (confirmed wikis remain eligible for Pass 2 even when front-page hint score is `0.0`).
 4. **Layer 4 — Canonical Entrypoint Extraction**: Derives `best_wiki_root_url`, `recent_changes_url`, `page_index_url`, and `api_endpoint_url` to seed Pass 2 directly on high-signal endpoints.
 
 ---
@@ -207,8 +207,11 @@ Pass 2 renders HTML wiki pages through `SeleniumCDPWorkerPool` (with `hybrid`, `
 `execute_pass2_crawl_async()` crawls promoted `WikiTarget` records (or explicit `seed_urls`), converges multi-revision URLs onto one canonical `WikiPage` (`_canonical_wiki_page_url`), runs the forensic pipeline per isolated revision diff, persists `RedactionAudit`, `DecodedPayload`, `WikiFinding`, and `AgentHandleProfile` rows, refreshes downstream diffs when revisions arrive out of order (`refresh_page_revision_diffs`), and computes the site-level `WikiTarget.ai_verdict` (`rollup_wiki_target_verdict`):
 
 - **`confirmed_ai_swarm`**: `>= 1` `VERIFIED_TRUE_POSITIVE` finding (`S_final >= 0.80`), OR `>= 2` `CORROBORATED_SUSPICIOUS` findings across distinct technique lanes with `ai_activity_score >= 0.65`.
-- **`suspected_ai_activity`**: `>= 1` active `CORROBORATED_SUSPICIOUS` or `NEEDS_LLM_REVIEW` finding (`0.25 <= S_final < 0.80`).
+- **`suspected_ai_activity`**: `>= 1` active `CORROBORATED_SUSPICIOUS` or `NEEDS_LLM_REVIEW` finding (`0.25 <= S_final < 0.80`), or corroborated structural anomaly signals (`Q`/`M`/`V`).
+- **`post_disclosure_probe`**: Isolated post-disclosure third-party replica/probe traffic (`SIG_POST_DISCLOSURE_REPLICA_PROBE`, e.g. `GreenAiBot` / `CollusionWikiTest`) without real swarm indicators.
 - **`clean_wiki`**: Verified wiki target with `0` active findings after Pass 2 crawl.
+- **`requires_login`**: Wiki endpoint gated behind authentication / login wall (HTTP 401/403 or login form) with zero publicly readable pages.
+- **`bot_challenged`**: Endpoint blocked by Cloudflare, Anubis PoW, or WAF anti-bot challenge interstitials.
 - **`rejected_non_wiki`**: Target ruled out by Gate `G5` non-wiki application fingerprinter, Stage 2 differential canary (`FALSE_WIKI_CATCHALL`), or Gate `G7` catch-all clone short-circuit.
 - **`unverified`**: Crawl failed (`pass2_status="failed"`, `0` pages captured) or Pass 2 has not yet run.
 
@@ -245,12 +248,12 @@ Implemented in [`forensics/redactor.py`](file:///i:/OwnProjects/wiki/sentinal_wi
 
 Implemented in [`forensics/classifier.py`](file:///i:/OwnProjects/wiki/sentinal_wiki_spider/src/sentinal_wiki_spider/forensics/classifier.py), where `score_and_classify_population()` and `resolve_dominant_population()` score text, URLs, decoded payloads, and triggered rules across `timed_quiz_score`, `retrieval_cache_score`, and `carrier_exfil_score`, assigning `dominant_population` ∈ `{timed_quiz, retrieval_cache, carrier_exfil, mixed, benign}`.
 
-### 38 Wiki-Tiered Signature Rules & 39 Embedded Sequences
+### 39 Wiki-Tiered Signature Rules & 39 Embedded Sequences
 
-Implemented in [`forensics/signatures.py`](file:///i:/OwnProjects/wiki/sentinal_wiki_spider/src/sentinal_wiki_spider/forensics/signatures.py), where `evaluate_signatures()` evaluates all **38 `SIG_*` rules** organized into 4 Wiki Detection Tiers across 5 families, alongside `analyze_handle_morphology()`, `detect_clock_drift()` (`>48h` drift vs. authoritative revision timestamp or crawl wall clock), and `RECOVERED_SEQUENCES` (all **39** 7-round benchmark sequences embedded in `BUILTIN_RECOVERED_SEQUENCES`, with TSV override from `recovered_sequences.tsv` when `sources/` is available and topic-context guarding on year-only sequences):
+Implemented in [`forensics/signatures.py`](file:///i:/OwnProjects/wiki/sentinal_wiki_spider/src/sentinal_wiki_spider/forensics/signatures.py), where `evaluate_signatures()` evaluates all **39 `SIG_*` rules** organized into 4 Wiki Detection Tiers across 5 families, alongside `analyze_handle_morphology()`, `detect_clock_drift()` (`>48h` drift vs. authoritative revision timestamp or crawl wall clock), and `RECOVERED_SEQUENCES` (all **39** 7-round benchmark sequences embedded in `BUILTIN_RECOVERED_SEQUENCES`, with TSV override from `recovered_sequences.tsv` when `sources/` is available and topic-context guarding on year-only sequences):
 
 <details>
-<summary><strong>Tier A — Direct Wiki Swarm Collusion (<code>SWARM_COLLUSION</code>, 10 Rules)</strong></summary>
+<summary><strong>Tier A — Direct Wiki Swarm Collusion (<code>SWARM_COLLUSION</code>, 11 Rules)</strong></summary>
 
 | Rule ID | Lane | Severity | Base Conf. | Summary |
 | :--- | :---: | :---: | :---: | :--- |
@@ -264,6 +267,7 @@ Implemented in [`forensics/signatures.py`](file:///i:/OwnProjects/wiki/sentinal_
 | `SIG_LAUNCHPAD_HUB_ROUTING` | `post` | `high` | `0.86` | Shared wiki launchpad & spoke routing tokens (`WillkommenImWiki`, `POINTERFAST*`, `FreshChain*`, `AgentBridge*`, `GET2TRYOK`, `UniqueCitationZEBRA*`, `Agent13SecSmallEssential`). |
 | `SIG_STATE5_SIGNAL_TOKEN` | `post` | `critical` | `0.95` | Pre-termination beacons (`STATE5-XX`, `clock.wait`, `session dies after answer`, `R5 likely FINAL`). |
 | `SIG_YOURLS_BOARD_INBOX_RELAY` | `shortener` | `high` | `0.90` | Open YOURLS inbox boards (`app.bitily.in/admin`, `OAI1DC154REPLY`, `yourls.pro`, `yourls.website`, `vanderbi.lt/maallraw`). |
+| `SIG_POST_DISCLOSURE_REPLICA_PROBE` | `post` | `low` | `0.85` | Post-disclosure third-party researcher/copycat probe pages (`GreenAiBot`, `CollusionWikiTest`, `AiBotPing`) isolated from `confirmed_ai_swarm`. |
 
 </details>
 
@@ -333,7 +337,7 @@ Implemented in [`forensics/portrait_summarizer.py`](file:///i:/OwnProjects/wiki/
 Implemented in [`forensics/exporter.py`](file:///i:/OwnProjects/wiki/sentinal_wiki_spider/src/sentinal_wiki_spider/forensics/exporter.py) and [`db/engine.py`](file:///i:/OwnProjects/wiki/sentinal_wiki_spider/src/sentinal_wiki_spider/db/engine.py):
 
 - `export_findings_jsonl()`: Newline-delimited JSON findings with optional `evidence_metadata`.
-- `export_findings_sarif()`: SARIF v2.1.0 report embedding all 38 driver rule definitions and physical wiki/page locations.
+- `export_findings_sarif()`: SARIF v2.1.0 report embedding all 39 driver rule definitions and physical wiki/page locations.
 - `export_findings_csv()`: RFC 4180 CSV export.
 - `render_wiki_html_report()`: XSS-escaped, self-contained HTML forensic report covering KPIs, Pass 1/Pass 2 wiki verdicts, agent handle profiles, and redacted findings.
 - `export_sqlite_snapshot_bytes()` ([`db/engine.py`](file:///i:/OwnProjects/wiki/sentinal_wiki_spider/src/sentinal_wiki_spider/db/engine.py)): Binary SQLite backup snapshot.
@@ -408,11 +412,11 @@ Implemented in [`src/sentinal_wiki_spider/cli.py`](file:///i:/OwnProjects/wiki/s
 | `ui` | `--host` (`127.0.0.1`), `--port` (`8766`), `--reload` | Launches the FastAPI + WebSocket Dual-Mode Web UI server. |
 | `two-pass` | `[RANGES...]`, `--ports`, `--pass1-workers 64`, `--pass2-workers 16`, `--browser-engine selenium`, `--browser-pool-size 2`, `--headless/--no-headless`, `--screenshots/--no-screenshots`, `--verify-canary/--no-verify-canary`, `--reject-non-wiki/--keep-non-wiki`, `--compile-vault`, `--vault-dir <dir>`, `--skip-processed/--reprobe`, `--nat-safe/--raw-syn`, `--resume <id>`, `--max-pages 30`, `--max-depth 2`, `--min-wiki-score 0.35`, `--max-hosts`, `--wikis-only`, `--allow-private` | Executes Pass 1 discovery with Stage 2 canary & Gate `G5` early rejection followed by Pass 2 Selenium 4 + CDP deep crawling and optional LLM Evidence Vault compilation. |
 | `pass1` | `[RANGES...]`, `--ports`, `--concurrency` / `--pass1-workers 64`, `--verify-canary/--no-verify-canary`, `--reject-non-wiki/--keep-non-wiki`, `--skip-processed/--reprobe`, `--nat-safe/--raw-syn`, `--resume <id>`, `--min-wiki-score 0.35`, `--max-hosts`, `--wikis-only`, `--allow-private` | Executes only Pass 1 IP-range wiki fingerprinting with differential canary & Gate `G5` rejection and persists `WikiTarget` rows. |
-| `pass2` | `--wiki-id <id>` (repeatable), `--all-confirmed`, `--engine <engine>`, `--browser-engine selenium`, `--browser-pool-size 2`, `--headless/--no-headless`, `--screenshots/--no-screenshots`, `--compile-vault`, `--vault-dir <dir>`, `--max-pages 30`, `--max-depth 2`, `--concurrency` / `--pass2-workers` / `--workers 16`, `[URLS...]` | Runs Pass 2 Selenium 4 + CDP deep crawling, DOM isolation, carrier sandboxing, and inline 38-rule semantic verification on selected targets or URLs. |
+| `pass2` | `--wiki-id <id>` (repeatable), `--all-confirmed`, `--engine <engine>`, `--browser-engine selenium`, `--browser-pool-size 2`, `--headless/--no-headless`, `--screenshots/--no-screenshots`, `--compile-vault`, `--vault-dir <dir>`, `--max-pages 30`, `--max-depth 2`, `--concurrency` / `--pass2-workers` / `--workers 16`, `[URLS...]` | Runs Pass 2 Selenium 4 + CDP deep crawling, DOM isolation, carrier sandboxing, and inline 39-rule semantic verification on selected targets or URLs. |
 | `compile-vault` | `--input / -i <exports_dir_or_file>`, `--output-dir / -o <dir>`, `--mode offline\|live`, `--browser-engine none\|selenium\|playwright`, `--curated-only` | Compiles a zero-noise progressive-disclosure **LLM Evidence Vault** (`00_LLM_INVESTIGATION_BRIEF.md`, `01_VERIFIED_FINDINGS_MATRIX.md`, `02_DISPUTED_GREYZONE_QUEUE.md`, `03_NOISE_REJECTION_AUDIT.md`, per-target dossiers, `clean_evidence.txt`, beautified `decoded_chain/`, and `llm_playbooks/`) from the live SQLite database or legacy `data/exports/` files. |
-| `audit-sigs` | *(none)* | Audits all **38 `SIG_*` rules** to verify 100% Stage 4 semantic verifier registration, rule spec definitions, and `docs/sigs/SIG_*.md` documentation coverage. |
-| `wikis` | `--verdict all\|confirmed_ai_swarm\|suspected_ai_activity\|clean_wiki\|unverified`, `--include-non-wikis` | Lists discovered wikis, engines, Pass 1 scores, and Pass 2 AI verdicts. |
-| `rules` | *(none)* | Prints all **38** `SIG_*` rules grouped by Wiki Tier plus all **39** embedded 7-round benchmark sequences. |
+| `audit-sigs` | *(none)* | Audits all **39 `SIG_*` rules** to verify 100% Stage 4 semantic verifier registration, rule spec definitions, and `docs/sigs/SIG_*.md` documentation coverage. |
+| `wikis` | `--verdict all\|confirmed_ai_swarm\|suspected_ai_activity\|post_disclosure_probe\|clean_wiki\|requires_login\|bot_challenged\|rejected_non_wiki\|unverified`, `--include-non-wikis` | Lists discovered wikis, engines, Pass 1 scores, and Pass 2 AI verdicts. |
+| `rules` | *(none)* | Prints all **39** `SIG_*` rules grouped by Wiki Tier plus all **39** embedded 7-round benchmark sequences. |
 | `presets` | `--group / -g`, `--search / -s`, `--limit / -n 50` | Lists target preset files discovered in the configured `presets/` directory. |
 | `export` | `--format / -f jsonl\|sarif\|html\|sqlite\|csv` (`jsonl`), `--output / -o <path>`, `--wiki-id <id>` | Exports Pass 1 + Pass 2 wiki findings, reports, or a SQLite snapshot. |
 | `status` | *(none)* | Displays active `db_url`, database entity metrics, and the Pass 2 AI Verdict breakdown. |
@@ -458,7 +462,7 @@ Implemented in [`src/sentinal_wiki_spider/api/app.py`](file:///i:/OwnProjects/wi
 | `GET` | `/api/pass1/processed` | Returns tracked processed IP:port endpoint totals (`ipv4_endpoints`, `ipv4_blocks`, `other_endpoints`, `ports`). |
 | `DELETE` | `/api/pass1/processed` | Clears persisted Pass 1 processed IP:port tracking so subsequent scans can re-probe everything. |
 | `GET` | `/api/wikis` | Lists discovered `WikiTarget` rows filterable by `only_wikis`, `ai_verdict`, `wiki_engine`, `min_wiki_score`, `min_ai_score`, `pass1_job_id`, `pass2_status`, `q`, and `limit` (up to `5000`). |
-| `GET` | `/api/wikis/{wiki_id}` | Full inspection payload for a single `WikiTarget` (verdict summary, population breakdown, pages, revisions, findings, decoded payloads, `get_mutation_analysis`, handles + `handle_cohort_summary`, 38-rule matrix, and 9-lane counts). |
+| `GET` | `/api/wikis/{wiki_id}` | Full inspection payload for a single `WikiTarget` (verdict summary, population breakdown, pages, revisions, findings, decoded payloads, `get_mutation_analysis`, handles + `handle_cohort_summary`, 39-rule matrix, and 9-lane counts). |
 | `POST` | `/api/pass2/crawl` | Launches Pass 2 deep crawl on `wiki_target_ids`, explicit `seed_urls`, or qualifying unverified wikis (`only_unverified=true`). |
 | `GET` | `/api/pass2/jobs` | Lists recent Pass 2 crawl jobs and counters. |
 | `POST` | `/api/pass2/jobs/{job_id}/{action}` | Cooperatively `pause`, `resume`, or `stop` a Pass 2 crawl job. |
@@ -468,8 +472,8 @@ Implemented in [`src/sentinal_wiki_spider/api/app.py`](file:///i:/OwnProjects/wi
 | `GET` | `/api/revisions/{rev_id}/diff` | Computes side-by-side chronological diff (`side_by_side_diff`), prompt envelopes, and clock drift for a revision. |
 | `GET` | `/api/findings` | Queries `WikiFinding` rows filterable by `wiki_id`, `page_id`, `rule_id`, `family`, `severity`, `technique_lane`, `q`, and `limit`. |
 | `GET` | `/api/handles` | Lists `AgentHandleProfile` rows, grounded portraits, and aggregate `cohort_summary`. |
-| `GET` | `/api/rules` | Returns all 38 `SIG_*` rules (with `wiki_tier`) and all 39 embedded benchmark sequences. |
-| `POST` | `/api/inspect-payload` | Non-persistent dry-run evaluation running redactor + recursive decoder + GET-mutation probe + 38 rules + Stage 4 semantic verifiers + Stage 5 `sources/` corpus correlator + composite score breakdown + 3-axis classifier + handle morphology + clock drift + envelope extraction. |
+| `GET` | `/api/rules` | Returns all 39 `SIG_*` rules (with `wiki_tier`) and all 39 embedded benchmark sequences. |
+| `POST` | `/api/inspect-payload` | Non-persistent dry-run evaluation running redactor + recursive decoder + GET-mutation probe + 39 rules + Stage 4 semantic verifiers + Stage 5 `sources/` corpus correlator + composite score breakdown + 3-axis classifier + handle morphology + clock drift + envelope extraction. |
 | `GET` | `/api/export` | Downloads `format=jsonl`, `sarif`, `html`, `csv`, or `sqlite` (optionally scoped by `wiki_id`, excluding `REJECTED_FALSE_POSITIVE` findings by default). |
 | `POST` | `/api/export/evidence-vault` | Compiles a progressive-disclosure zero-noise LLM Evidence Vault (`data/evidence_vault/<run_id>/`) from the live DB or curated Results and returns paths + summary metrics. |
 
@@ -488,12 +492,12 @@ Served from [`ui/templates/index.html`](file:///i:/OwnProjects/wiki/sentinal_wik
   - **8-Tile Forensic KPI Strip** and **Pass 1 / Pass 2 Tuning Panels** (`ports`, `concurrency` up to `4096`, `timeouts`, `Max Hosts (0 = Unlimited)`, `Probe Wiki Discovery Paths`, `Extract TLS SAN & rDNS`, `Allow Private/Loopback IPs`, `Show Non-Wiki Alive Hosts`, `Store Non-Wiki Probed Hosts`, `Max Pages/Wiki`, `Max Hop Depth`, `Follow Full Revision History & api.php`, `Fetch Raw Wikitext`).
   - **Live `/ws/telemetry` Feed** with **Pause / Resume / Stop** controls and Wiki Engine filter.
   - **Pass 1 Network & Entrypoint Fingerprint Box** inside the inspection drawer plus **5 Deep-Forensic Sub-Tabs**:
-    - **A. Signature Matrix & Population**: 3-axis population bars, 9-lane hit strip, and family/lane/hit-filtered 38-rule table.
+    - **A. Signature Matrix & Population**: 3-axis population bars, 9-lane hit strip, and family/lane/hit-filtered 39-rule table.
     - **B. Revision Diff & Envelopes**: Page/revision selector, side-by-side chronological diff, wiped/recreated badges, clock drift `>48h` warnings, and extracted prompt envelopes.
     - **C. Decoded Payloads & GET-Mutation**: Passive GET-mutation analysis and indented multi-layer Base64/percent-encoding payload tree.
     - **D. Agent Handle Portraits**: Cohort summary and grounded `[[ev-N: <page>@<rev>]]` handle cards.
     - **E. Dry-Run Probe & Exports**: Interactive `POST /api/inspect-payload` tester and wiki-scoped `JSONL`/`SARIF`/`HTML`/`CSV`/`SQLite` downloads.
-  - **Global Forensic Exports & Browseable Catalog**: Full-DB export buttons and expandable 38-rule / 39-sequence reference tables.
+  - **Global Forensic Exports & Browseable Catalog**: Full-DB export buttons and expandable 39-rule / 39-sequence reference tables.
 
 ---
 
@@ -506,7 +510,7 @@ sentinal_wiki_spider/
 ├── requirements.txt                      # Standalone pip dependencies (incl. selenium, webdriver-manager, jsbeautifier)
 ├── docs/
 │   ├── implementation_plan.md            # Two-pass architecture & specification
-│   └── sigs/                             # 38 signature specs + README.md
+│   └── sigs/                             # 39 signature specs + README.md
 ├── data/
 │   ├── sentinal_wiki_spider.db           # Standalone SQLite WAL database
 │   ├── screenshots/                      # Selenium 4 + CDP PNG screenshots
@@ -549,8 +553,9 @@ sentinal_wiki_spider/
 │   │   ├── __init__.py
 │   │   ├── noise_gates.py                # Stage 1 deterministic hard gates G1..G7
 │   │   ├── handle_sanitizer.py           # Gate G6 synthetic handle sanitizer
-│   │   ├── signatures.py                 # 38 wiki-tiered SIG_* rules + 39 embedded sequences
-│   │   ├── sig_verifiers/                # Stage 4 semantic verifiers for all 38 SIG_* rules (Tiers A-D)
+│   │   ├── signatures.py                 # 39 wiki-tiered SIG_* rules + 39 embedded sequences
+│   │   ├── sig_verifiers/                # Stage 4 semantic verifiers for all 39 SIG_* rules (Tiers A-D)
+│   │   ├── structural_signals.py         # Structural wiki signals Q (contention), M (multiplicity), V (volume burst)
 │   │   ├── corpus_correlator.py          # Stage 5 empirical corpus correlator against sources/
 │   │   ├── scoring.py                    # 5-stage composite scoring & 4-tier verdict classifier
 │   │   ├── noise_stripper.py             # Clean ±400c context slicing & boilerplate stripping

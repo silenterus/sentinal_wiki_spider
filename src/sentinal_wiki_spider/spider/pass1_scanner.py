@@ -861,27 +861,36 @@ async def _probe_single_endpoint(
         return {"_blocked_private": True}
 
     # 1. Fast TCP reachability probe across all resolved candidate IPs (Happy Eyeballs)
+    # Explicit seed URLs receive an elevated connect budget and one transient retry so
+    # slow public wikis (e.g. pmwiki.org, publictestwiki.com) are not dropped prematurely.
+    eff_tcp_timeout = (
+        max(float(config.connect_timeout_sec), 6.0)
+        if (endpoint.seed_url and float(config.connect_timeout_sec) >= 1.5)
+        else float(config.connect_timeout_sec)
+    )
     last_exc: Exception | None = None
     connected_ip: str | None = None
 
+    def _is_loopback_ip(ip_str: str) -> bool:
+        try:
+            return ipaddress.ip_address(ip_str.strip("[]")).is_loopback
+        except ValueError:
+            return False
+
     async def _try_tcp_connect(cand_ip: str) -> str:
         writer = None
-        is_loopback = False
-        try:
-            is_loopback = ipaddress.ip_address(cand_ip.strip("[]")).is_loopback
-        except ValueError:
-            pass
+        is_loopback = _is_loopback_ip(cand_ip)
         try:
             if syn_pacer is not None and not is_loopback:
                 async with syn_pacer.slot():
                     _, writer = await asyncio.wait_for(
                         asyncio.open_connection(cand_ip, endpoint.port),
-                        timeout=config.connect_timeout_sec,
+                        timeout=eff_tcp_timeout,
                     )
             else:
                 _, writer = await asyncio.wait_for(
                     asyncio.open_connection(cand_ip, endpoint.port),
-                    timeout=config.connect_timeout_sec,
+                    timeout=eff_tcp_timeout,
                 )
             return cand_ip
         finally:
@@ -892,28 +901,46 @@ async def _probe_single_endpoint(
                 except Exception:
                     pass
 
-    if len(allowed_ips) == 1:
-        try:
-            connected_ip = await _try_tcp_connect(allowed_ips[0])
-        except Exception as exc:
-            last_exc = exc
-    else:
-        probe_tasks = {asyncio.create_task(_try_tcp_connect(ip_c)): ip_c for ip_c in allowed_ips[:4]}
-        pending = set(probe_tasks.keys())
-        while pending:
-            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-            for dt in done:
-                try:
-                    connected_ip = dt.result()
+    async def _probe_tcp_once() -> tuple[str | None, Exception | None]:
+        conn_ip: str | None = None
+        exc_out: Exception | None = None
+        if len(allowed_ips) == 1:
+            try:
+                conn_ip = await _try_tcp_connect(allowed_ips[0])
+            except Exception as exc:
+                exc_out = exc
+        else:
+            probe_tasks = {asyncio.create_task(_try_tcp_connect(ip_c)): ip_c for ip_c in allowed_ips[:4]}
+            pending = set(probe_tasks.keys())
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for dt in done:
+                    try:
+                        conn_ip = dt.result()
+                        break
+                    except Exception as exc:
+                        exc_out = exc
+                if conn_ip is not None:
+                    for p_task in pending:
+                        p_task.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
                     break
-                except Exception as exc:
-                    last_exc = exc
-            if connected_ip is not None:
-                for p_task in pending:
-                    p_task.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
-                break
+        return conn_ip, exc_out
+
+    connected_ip, last_exc = await _probe_tcp_once()
+    if (
+        connected_ip is None
+        and endpoint.seed_url
+        and not (
+            isinstance(last_exc, ConnectionRefusedError)
+            and all(_is_loopback_ip(ip_c) for ip_c in allowed_ips)
+        )
+    ):
+        await asyncio.sleep(0.35)
+        connected_ip, retry_exc = await _probe_tcp_once()
+        if retry_exc is not None:
+            last_exc = retry_exc
 
     if connected_ip is None:
         if endpoint.seed_url:

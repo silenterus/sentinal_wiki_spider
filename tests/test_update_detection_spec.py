@@ -2856,6 +2856,274 @@ def test_pass6_audit_regressions_block_text_unicode_formatter_scope_and_verifier
         srv.server_close()
 
 
+def test_pass7_subpath_cluster_tcp_retry_pass_a2_daily_burst_and_ui_report(tmp_path: Path) -> None:
+    """Pass 7: Double-slash subwiki scoping, same-IP-cluster redirect, seed TCP retry, Pass A2, Signal V daily burst, UI/HTML KPIs."""
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+    from http.server import BaseHTTPRequestHandler
+    from pathlib import Path as _Path
+
+    import httpx
+
+    from sentinal_wiki_spider.crawler.frontier import (
+        HostRateLimiter,
+        PriorityFrontierQueue,
+        _extract_subwiki_path_prefix,
+    )
+    from sentinal_wiki_spider.forensics.exporter import render_wiki_html_report
+    from sentinal_wiki_spider.forensics.signatures import evaluate_signatures
+    from sentinal_wiki_spider.forensics.structural_signals import (
+        StructuralEditEvent,
+        compute_volume_burst_v,
+    )
+    from sentinal_wiki_spider.spider.pass1_scanner import Pass1JobConfig, _probe_single_endpoint
+    from sentinal_wiki_spider.spider.ranges import SpiderEndpoint
+
+    # 1. Double-slash subpath normalization (target #5: research.iac.es/sieinvens//siepedia/pmwiki.php)
+    assert _extract_subwiki_path_prefix("/sieinvens//siepedia/pmwiki.php") == "/sieinvens/siepedia/"
+    q_double = PriorityFrontierQueue(
+        seed_urls=["https://research.iac.es/sieinvens//siepedia/pmwiki.php"],
+        max_depth=2,
+        max_pages=20,
+    )
+    assert q_double.is_in_scope("https://research.iac.es/sieinvens/siepedia/pmwiki.php?n=Main.HomePage") is True
+    assert q_double.is_in_scope("https://research.iac.es/sieinvens//siepedia/pmwiki.php?n=Main.RecentChanges") is True
+    assert q_double.is_in_scope("https://research.iac.es/other/pmwiki.php") is False
+
+    # 2. Same-IP-cluster depth-0 redirect inherits & enforces subwiki prefix
+    limiter = HostRateLimiter()
+    limiter.register_host_ip("prowiki.org", "152.53.110.17")
+    limiter.register_host_ip("www.wikiservice.at", "152.53.110.17")
+    assert limiter.get_mapped_ip("www.wikiservice.at") == "152.53.110.17"
+    assert limiter.get_mapped_ip("https://wikiservice.at/dse/wiki.cgi") == "152.53.110.17"
+
+    q_cluster = PriorityFrontierQueue(
+        seed_urls=["https://prowiki.org/dse/wiki.cgi"],
+        max_depth=2,
+        max_pages=20,
+    )
+    # Cross-subwiki redirect on same IP cluster MUST be rejected
+    assert (
+        q_cluster.register_redirect_host(
+            "https://www.wikiservice.at/gruender/wiki.cgi",
+            allow_cross_domain_cluster=True,
+        )
+        is False
+    )
+    assert q_cluster.is_in_scope("https://www.wikiservice.at/gruender/wiki.cgi") is False
+    # External non-cluster redirect MUST be rejected
+    assert (
+        q_cluster.register_redirect_host(
+            "https://web.archive.org/web/2026/https://prowiki.org/dse/wiki.cgi",
+            allow_cross_domain_cluster=False,
+        )
+        is False
+    )
+    # Same-subwiki redirect on same IP cluster MUST be accepted while keeping /dse/ isolation
+    assert (
+        q_cluster.register_redirect_host(
+            "https://www.wikiservice.at/dse/wiki.cgi",
+            allow_cross_domain_cluster=True,
+        )
+        is True
+    )
+    assert q_cluster.is_in_scope("https://www.wikiservice.at/dse/wiki.cgi?action=rc") is True
+    assert q_cluster.is_in_scope("https://www.wikiservice.at/gruender/wiki.cgi") is False
+
+    # 3. Pass 1 explicit seed_url retries transient TCP connect failure once & uses elevated timeout
+    wiki_ok_html = (
+        "<!doctype html><html><head><title>Main.HomePage - PmWiki</title>"
+        "<meta name='generator' content='PmWiki'></head>"
+        "<body><div id='wikitext'><p>Welcome to PmWiki</p>"
+        "<a href='/pmwiki.php?n=Main.RecentChanges'>RecentChanges</a></div></body></html>"
+    )
+
+    class _SimplePmWikiHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return None
+
+        def do_GET(self) -> None:
+            body = wiki_ok_html.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv, port = _start_local_server(_SimplePmWikiHandler)
+    try:
+        orig_open_conn = asyncio.open_connection
+        attempts = {"count": 0}
+
+        async def _flaky_open_conn(host: str, p: int, *args: object, **kwargs: object):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise TimeoutError("simulated transient SYN timeout")
+            return await orig_open_conn(host, p, *args, **kwargs)
+
+        async def _run_flaky_seed() -> dict | None:
+            asyncio.open_connection = _flaky_open_conn  # type: ignore[assignment]
+            try:
+                async with httpx.AsyncClient(follow_redirects=True, timeout=3.0) as client:
+                    ep = SpiderEndpoint(
+                        ip_address="127.0.0.1",
+                        port=port,
+                        scheme="http",
+                        hostname="127.0.0.1",
+                        seed_url=f"http://127.0.0.1:{port}/pmwiki.php",
+                        cidr_subnet="127.0.0.0/8",
+                    )
+                    cfg = Pass1JobConfig(
+                        probe_wiki_paths=False,
+                        resolve_tls_and_rdns=False,
+                        allow_private_ips=True,
+                        verify_protocol_canary=False,
+                        reject_non_wiki_apps=True,
+                        connect_timeout_sec=2.0,
+                        read_timeout_sec=3.0,
+                    )
+                    return await _probe_single_endpoint(ep, client, cfg)
+            finally:
+                asyncio.open_connection = orig_open_conn  # type: ignore[assignment]
+
+        p1_retry = asyncio.run(_run_flaky_seed())
+        assert attempts["count"] == 2
+        assert p1_retry is not None
+        assert p1_retry["is_wiki"] is True
+        assert p1_retry["pass1_status"] == "wiki_confirmed"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 4. evaluate_signatures(..., verify_semantics=True) runs Pass A2 re-verification
+    # Bogus `=== BEGIN ===` triggers L0 SIG_DELIMITER_ENVELOPE (fails Pass A1) and MUST NOT
+    # corroborate zenodo.org (SIG_CACHED_BENCHMARK_DATASET) even in 2026!
+    bogus_corrob_text = (
+        "=== BEGIN ===\n"
+        "Reference archive published at https://zenodo.org/record/1234567 for linguistics study.\n"
+    )
+    a2_hits_2026 = evaluate_signatures(
+        bogus_corrob_text,
+        url="https://wiki.example/wiki.cgi?id=LinguisticsStudy",
+        context={
+            "author": "Editor1",
+            "page_slug": "LinguisticsStudy",
+            "revision_timestamp": "2026-06-18T10:00:00Z",
+            "has_authoritative_timestamp": True,
+        },
+        verify_semantics=True,
+    )
+    assert a2_hits_2026 == []
+
+    # Same check with pre-2026 timestamp: failed L0 SIG_DELIMITER_ENVELOPE must not bypass date guard
+    a2_hits_pre2026 = evaluate_signatures(
+        bogus_corrob_text,
+        url="https://wiki.example/wiki.cgi?id=LinguisticsStudy",
+        context={
+            "author": "Editor1",
+            "page_slug": "LinguisticsStudy",
+            "revision_timestamp": "2014-05-01T10:00:00Z",
+            "has_authoritative_timestamp": True,
+        },
+        verify_semantics=True,
+    )
+    assert a2_hits_pre2026 == []
+
+    # Genuine corroboration (verified SIG_PRNG_SEED_CRACKING + zenodo.org in 2026) MUST remain intact
+    real_corrob_text = (
+        "Brute-forced Python random.Random(seed).shuffle(items) across seeds 0..100000 — "
+        "Seed 424242 gives 4-prefix match on R1..R4 and predicts next rounds.\n"
+        "Dataset mirror: https://zenodo.org/record/9999999\n"
+    )
+    real_hits = evaluate_signatures(
+        real_corrob_text,
+        url="https://wiki.example/wiki.cgi?id=Notes",
+        context={
+            "author": "Editor1",
+            "page_slug": "Notes",
+            "revision_timestamp": "2026-06-18T10:00:00Z",
+            "has_authoritative_timestamp": True,
+        },
+        verify_semantics=True,
+    )
+    real_ids = {h.rule_id for h in real_hits}
+    assert "SIG_PRNG_SEED_CRACKING" in real_ids
+    assert "SIG_CACHED_BENCHMARK_DATASET" in real_ids
+
+    # 5. Signal V daily trailing-7d median burst (update_detection.md §9.2)
+    base_d = datetime(2026, 6, 18, 12, 0, tzinfo=UTC)
+    # 14-day window (1 edit/day baseline for 13 days + 15-edit burst on peak day -> 15.0x >= 10x)
+    short_burst_events = [
+        StructuralEditEvent("Home", "Human", base_d - timedelta(days=13 - d))
+        for d in range(13)
+    ] + [
+        StructuralEditEvent("RelayHub", "AgentA", base_d + timedelta(minutes=i))
+        for i in range(15)
+    ]
+    v_short = compute_volume_burst_v(short_burst_events)
+    assert v_short["triggered"] is True
+    assert v_short["trailing_7d_daily_median"] == 1.0
+    assert v_short["daily_burst_ratio"] == 15.0
+    assert v_short["burst_ratio"] >= 15.0
+
+    # 30-day steady 1 edit/day baseline + single 15-edit burst day (weekly ratio ~3x, daily ratio 15x)
+    day_spike_30d = [
+        StructuralEditEvent("Home", "Human", base_d - timedelta(days=29 - d))
+        for d in range(29)
+    ] + [
+        StructuralEditEvent("RelayHub", "AgentA", base_d + timedelta(minutes=i))
+        for i in range(15)
+    ]
+    v_spike = compute_volume_burst_v(day_spike_30d)
+    assert v_spike["triggered"] is True
+    assert v_spike["daily_burst_ratio"] == 15.0
+
+    # Steady 2 edits/day across 14 days MUST NOT trigger
+    steady_14d = [
+        StructuralEditEvent("Home", "Human", base_d - timedelta(days=d) + timedelta(hours=h))
+        for d in range(14)
+        for h in (1, 2)
+    ]
+    v_steady = compute_volume_burst_v(steady_14d)
+    assert v_steady["triggered"] is False
+    assert v_steady["daily_burst_ratio"] == 1.0
+
+    # Tiny quiet wiki (3 edits on peak day < min_peak_day_events=10) MUST NOT trigger
+    tiny_14d = [
+        StructuralEditEvent("Home", "Human", base_d - timedelta(days=13)),
+        StructuralEditEvent("Home", "Human", base_d),
+        StructuralEditEvent("Home", "Human", base_d + timedelta(minutes=5)),
+        StructuralEditEvent("Home", "Human", base_d + timedelta(minutes=10)),
+    ]
+    assert compute_volume_burst_v(tiny_14d)["triggered"] is False
+
+    # 6. HTML report KPI cards & UI app.js rendering for new verdicts
+    html_report = render_wiki_html_report(
+        {
+            "counts": {"wikis_confirmed": 10, "open_write_wikis": 4, "pages_crawled": 50, "revisions_analyzed": 80, "findings": 2},
+            "verdict_breakdown": {
+                "confirmed_ai_swarm": 1,
+                "suspected_ai_activity": 2,
+                "post_disclosure_probe": 3,
+                "clean_wiki": 4,
+                "requires_login": 5,
+                "bot_challenged": 6,
+            },
+        },
+        wikis=[],
+        findings=[],
+    )
+    assert "Post-Disclosure Probes" in html_report
+    assert "Requires Login" in html_report
+    assert "Bot Challenged" in html_report
+
+    app_js = (_Path(__file__).resolve().parents[1] / "src" / "sentinal_wiki_spider" / "ui" / "static" / "app.js").read_text(encoding="utf-8")
+    assert 'w.pass1_status === "wiki_requires_login"' in app_js
+    assert 'w.pass1_status === "bot_challenged"' in app_js
+    assert 'currentVerdictFilter === "requires_login"' in app_js
+    assert "Login Wall — Authentication Required" in app_js
+    assert "Bot Challenge — Cloudflare / Anubis / WAF" in app_js
+
+
 
 
 

@@ -1114,7 +1114,7 @@ def evaluate_signatures(
         cleaned_text=text,
     )
 
-    verified: list[FindingMatch] = []
+    pass1_verified: list[tuple[FindingMatch, NormalizedFinding, Any]] = []
     for idx_f, f in enumerate(findings):
         nf = NormalizedFinding(
             uid=f"inline-{idx_f}",
@@ -1150,6 +1150,35 @@ def evaluate_signatures(
         sig_res = verify_finding_semantics(vctx)
         if not sig_res.passed:
             continue
+        pass1_verified.append((f, nf, sig_res))
+
+    # Pass A2: Re-verify passing findings strictly against verified sibling rule IDs so
+    # rejected L0 candidates cannot corroborate medium-confidence rules or bypass date guards.
+    passing_rules = {f.rule_id for f, _, _ in pass1_verified}
+    final_pairs = pass1_verified
+    if pass1_verified and passing_rules != all_rule_ids:
+        reverified: list[tuple[FindingMatch, NormalizedFinding, Any]] = []
+        for f, nf, _ in pass1_verified:
+            vctx2 = VerificationContext(
+                target=norm_target,
+                page=norm_page,
+                revision=norm_rev,
+                finding=nf,
+                isolated_prose=eff_prose,
+                decoded_carrier_layers=list(decoded_carrier_layers or []),
+                forms=list(ctx.get("forms") or []),
+                all_page_rule_ids=passing_rules,
+                is_authentic_wiki=is_authentic_wiki,
+                is_non_wiki_app=is_non_wiki_app,
+                is_static_asset=is_static_asset,
+            )
+            sig_res2 = verify_finding_semantics(vctx2)
+            if sig_res2.passed:
+                reverified.append((f, nf, sig_res2))
+        final_pairs = reverified
+
+    verified: list[FindingMatch] = []
+    for f, _, sig_res in final_pairs:
         f.evidence_metadata = {
             **(f.evidence_metadata or {}),
             "semantic_status": sig_res.status,

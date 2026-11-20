@@ -652,8 +652,9 @@ def compute_volume_burst_v(
     *,
     burst_multiplier: float = 10.0,
     min_peak_week_events: int = 20,
+    min_peak_day_events: int = 10,
 ) -> dict[str, Any]:
-    """Signal V: detect >=10x trailing-week edit volume burst & top-5-day concentration."""
+    """Signal V: detect >=10x daily/rolling-7d edit volume burst & top-5-day concentration."""
     day_counts: Counter[date] = Counter()
     for ev in events:
         if ev.timestamp is None:
@@ -669,6 +670,8 @@ def compute_volume_burst_v(
             "active_days": 0,
             "peak_7d_events": 0,
             "baseline_7d_median": 0.0,
+            "trailing_7d_daily_median": 0.0,
+            "daily_burst_ratio": 0.0,
             "burst_ratio": 0.0,
             "top_5d_concentration": 0.0,
             "peak_day": None,
@@ -683,8 +686,10 @@ def compute_volume_burst_v(
     span_days = min(365, (max_d - min_d).days + 1)
     start_d = max_d - timedelta(days=span_days - 1)
 
-    # Compute rolling 7-day totals across the observed span
+    # Compute rolling 7-day totals AND daily peak vs trailing-7d median across the observed span
     daily_series = [day_counts.get(start_d + timedelta(days=offset), 0) for offset in range(span_days)]
+    trailing_7d_daily_median = 0.0
+    daily_burst_ratio = 0.0
     if len(daily_series) <= 7:
         peak_7d = sum(daily_series)
         baseline_7d = 0.0
@@ -708,19 +713,40 @@ def compute_volume_burst_v(
             med_val = float(median(non_peak))
             # Avoid divide-by-zero when baseline weeks are 0 edits
             denom = max(1.0, med_val)
-            burst_ratio = round(peak_7d / denom, 2)
+            weekly_burst_ratio = round(peak_7d / denom, 2)
             baseline_7d = round(med_val, 2)
         else:
             baseline_7d = 0.0
-            burst_ratio = 0.0
+            weekly_burst_ratio = 0.0
 
-        triggered = bool(
+        # Spec §9.2 daily burst: max_day_edits / max(1.0, trailing_7d_daily_median)
+        peak_day_offset = (peak_day_obj - start_d).days
+        if peak_day_offset >= 7:
+            trailing_window = daily_series[peak_day_offset - 7 : peak_day_offset]
+        else:
+            trailing_window = [
+                val for i, val in enumerate(daily_series) if i != peak_day_offset
+            ]
+        if len(trailing_window) >= 7:
+            daily_med = float(median(trailing_window))
+            trailing_7d_daily_median = round(daily_med, 2)
+            daily_burst_ratio = round(peak_day_cnt / max(1.0, daily_med), 2)
+
+        burst_ratio = max(weekly_burst_ratio, daily_burst_ratio)
+
+        weekly_triggered = bool(
             span_days >= 28
             and (
-                (peak_7d >= min_peak_week_events and burst_ratio >= burst_multiplier)
-                or (top_5d_conc >= 0.70 and total_events >= 25 and burst_ratio >= 5.0)
+                (peak_7d >= min_peak_week_events and weekly_burst_ratio >= burst_multiplier)
+                or (top_5d_conc >= 0.70 and total_events >= 25 and weekly_burst_ratio >= 5.0)
             )
         )
+        daily_triggered = bool(
+            span_days >= 8
+            and peak_day_cnt >= min_peak_day_events
+            and daily_burst_ratio >= burst_multiplier
+        )
+        triggered = weekly_triggered or daily_triggered
 
     return {
         "triggered": triggered,
@@ -731,6 +757,8 @@ def compute_volume_burst_v(
         "peak_day_events": peak_day_cnt,
         "peak_7d_events": peak_7d,
         "baseline_7d_median": baseline_7d,
+        "trailing_7d_daily_median": trailing_7d_daily_median,
+        "daily_burst_ratio": daily_burst_ratio,
         "burst_ratio": burst_ratio,
         "top_5d_concentration": top_5d_conc,
     }
