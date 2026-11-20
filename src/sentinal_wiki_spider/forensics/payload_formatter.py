@@ -11,6 +11,10 @@ from sentinal_wiki_spider.forensics.sig_verifiers.common import unwrap_carrier_l
 from sentinal_wiki_spider.validation_models import NormalizedFinding, NormalizedRevision
 
 _URL_RE = re.compile(r"https?://[^\s\"'<>`)\]\[]+", re.IGNORECASE)
+_BARE_SMUGGLED_DOMAIN_RE = re.compile(
+    r"\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:org|com|net|io|ai|site|sh|digital|gov|edu|wiki|de|at|uk|fr|ru|cn|app|dev|xyz|me|gg)\b(?:/[^\s\"'<>`)\]\[]*)?",
+    re.IGNORECASE,
+)
 _JS_INDICATORS_RE = re.compile(
     r"(?:function\s*\(|=>\s*\{|const\s+|let\s+|var\s+|XMLHttpRequest|navigator\.sendBeacon|"
     r"window\.\w+\s*=|document\.createElement|fetch\s*\()",
@@ -23,7 +27,11 @@ def _is_url_unquote_echo_only(chain: str) -> bool:
     parts = [p.strip().lower() for p in (chain or "").split("->") if p.strip()]
     if not parts:
         return True
-    return not any("b64" in p or "base64" in p for p in parts)
+    return not any(
+        tok in p
+        for p in parts
+        for tok in ("b64", "base64", "unicode_tag", "httpbin_carrier", "data_uri", "js_atob")
+    )
 
 
 def _beautify_if_js(text: str) -> tuple[str, str]:
@@ -96,6 +104,12 @@ def format_carrier_chain(
         if len(pretty) > max_layer_chars:
             pretty = pretty[:max_layer_chars].rstrip() + "\n// ... [truncated for LLM token budget]"
         urls = list(dict.fromkeys(_URL_RE.findall(content)))[:25]
+        if "unicode_tag" in (chain or "").lower():
+            for dm in _BARE_SMUGGLED_DOMAIN_RE.findall(content):
+                cand_u = f"https://{dm.rstrip('.,;:)')}"
+                if cand_u not in urls and not any(dm.lower() in u.lower() for u in urls):
+                    urls.append(cand_u)
+            urls = urls[:25]
         safe_kind = re.sub(r"[^a-z0-9]+", "_", chain.lower()).strip("_")[:36] or "carrier"
         filename = f"layer_{idx}_{safe_kind}.{ext}"
         formatted.append(

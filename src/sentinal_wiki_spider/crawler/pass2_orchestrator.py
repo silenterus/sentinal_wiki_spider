@@ -2273,13 +2273,17 @@ async def _crawl_single_wiki_async(
                     )
                     if allow_depth0_same_host:
                         frontier.register_redirect_host(snapshot.final_url)
-                    else:
+                    if not frontier.is_in_scope(snapshot.final_url):
                         # Permit same-registrable-domain SSO login redirects (not cross-subwiki escapes)
                         # to reach classify_access_restriction() so they are counted as requires_login.
+                        effective_prefixes = (
+                            frontier.allowed_path_prefixes.get(final_host)
+                            or frontier._reg_path_prefixes.get(registrable_domain(final_host))
+                        )
                         allow_sso_login_check = bool(
                             is_same_reg_domain
                             and (
-                                not frontier.allowed_path_prefixes.get(final_host)
+                                not effective_prefixes
                                 or bool(_DIFF_OR_EDIT_ONLY_WALL_URL_RE.search(snapshot.final_url))
                             )
                         )
@@ -2334,9 +2338,13 @@ async def _crawl_single_wiki_async(
                         diff_only_login_walled_pages += 1
                     else:
                         login_walled_pages += 1
-                        if item.depth == 0:
+                        is_primary_index_url = bool(
+                            _PRIMARY_INDEX_URL_RE.search(eff_url)
+                            or _PRIMARY_INDEX_URL_RE.search(item.url)
+                        )
+                        if item.depth == 0 and not is_primary_index_url:
                             landing_login_walled = True
-                        if _PRIMARY_INDEX_URL_RE.search(eff_url):
+                        if is_primary_index_url:
                             primary_index_login_walled = True
                     gate_rejections["G3_LOGIN_OR_PERMISSION_WALL"] += 1
                     emit(

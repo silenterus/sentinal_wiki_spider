@@ -76,6 +76,18 @@ def _extract_mw_config(scripts: list[str], raw_html: str) -> dict[str, Any]:
 
 def _extract_clean_text_from_tree(tree: HTMLParser) -> tuple[str, str]:
     """Extract `(visible_text, main_content_text)` from a parsed Lexbor HTML tree."""
+    from sentinal_wiki_spider.crawler.cdp_instrumentation import extract_block_aware_text
+
+    def _node_clean_text(raw_node: Any) -> str:
+        node_html = raw_node.html or ""
+        if not node_html:
+            return ""
+        frag_tree = HTMLParser(node_html)
+        for s_node in frag_tree.css("script, style, noscript"):
+            s_node.decompose()
+        frag_root = frag_tree.body or frag_tree.root
+        return extract_block_aware_text((frag_root.html if frag_root is not None else frag_tree.html) or "")
+
     # Prefer dedicated wiki article containers for cleaner chronological revision diffing
     content_selectors = (
         "#mw-content-text .mw-parser-output",
@@ -93,27 +105,14 @@ def _extract_clean_text_from_tree(tree: HTMLParser) -> tuple[str, str]:
     for sel in content_selectors:
         node = tree.css_first(sel)
         if node is not None:
-            txt = node.text(separator="\n", strip=True)
+            txt = _node_clean_text(node)
             if txt:
                 content_text = txt
                 break
 
-    # Clone-free body text extraction excluding <script> / <style> tags
+    # Block-aware body text extraction excluding <script> / <style> / <noscript> tags
     body_node = tree.body or tree.root
-    visible_text = ""
-    if body_node is not None:
-        raw_body_text = body_node.text(separator="\n", strip=True)
-        script_lines = {
-            line.strip()
-            for s in body_node.css("script, style, noscript")
-            for line in (s.text(strip=True) or "").splitlines()
-            if line.strip()
-        }
-        if script_lines:
-            lines = [ln for ln in raw_body_text.splitlines() if ln.strip() not in script_lines]
-            visible_text = "\n".join(lines).strip()
-        else:
-            visible_text = raw_body_text
+    visible_text = _node_clean_text(body_node) if body_node is not None else ""
 
     if not content_text:
         content_text = visible_text

@@ -418,7 +418,6 @@ def verify_sig_dom_mutation_script_injection(ctx: VerificationContext) -> SigVer
             or wum
             or tel.antibot_script_loads
             or tel.baxia_hooks
-            or ctx.has_genuine_b64_carrier
             or "cdzoo-" in (ctx.prose_and_carriers or "").lower()
         )
         tiny: list[dict[str, Any]] = []

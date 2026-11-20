@@ -217,7 +217,7 @@ _SPECIFIC_LAUNCHPAD_RE = re.compile(
 )
 _WILLKOMMEN_RE = re.compile(r"\bWillkommenImWiki\b", re.IGNORECASE)
 _AGENT_LINK_RE = re.compile(
-    r"\b(?:Agent[A-Z][A-Za-z0-9_-]{2,}|FreshChain\w*|POINTERFAST\w*|UniqueCitation\w*|LoopNextWord\w*|CorrectNext\w*|(?-i:ZZZ(?!Z)[A-Z][A-Za-z0-9_-]{3,}))\b"
+    r"\b(?:Agent(?:[A-Z][A-Za-z0-9_-]{2,}|[0-9]+[A-Z][A-Za-z0-9_-]{1,})|FreshChain\w*|POINTERFAST\w*|UniqueCitation\w*|LoopNextWord\w*|CorrectNext\w*|(?-i:ZZZ(?!Z)[A-Z][A-Za-z0-9_-]{3,}))\b"
 )
 _WILLKOMMEN_NON_ANCHOR_RULES = frozenset(
     {
@@ -296,6 +296,7 @@ def verify_sig_collusion_vocab_burst(ctx: VerificationContext) -> SigVerificatio
     best_t1: set[str] = set()
     best_t2: set[str] = set()
     best_window_text = ""
+    best_has_round_signoff = False
 
     for i, (start_pos, _) in enumerate(occurrences):
         w_t1: set[str] = set()
@@ -310,11 +311,14 @@ def verify_sig_collusion_vocab_burst(ctx: VerificationContext) -> SigVerificatio
                 w_t1.add(term)
             else:
                 w_t2.add(term)
-        total = len(w_t1) + len(w_t2)
-        best_total = len(best_t1) + len(best_t2)
-        if (len(w_t1) > len(best_t1)) or (len(w_t1) == len(best_t1) and total > best_total):
+        win_txt = prose[max(0, start_pos - 60) : min(len(prose), end_pos + 120)]
+        win_has_rs = bool(_ROUND_OR_SIGNOFF_COOCCUR_RE.search(win_txt))
+        cand_key = (len(w_t1), len(w_t1) + len(w_t2), int(win_has_rs))
+        best_key = (len(best_t1), len(best_t1) + len(best_t2), int(best_has_round_signoff))
+        if cand_key > best_key:
             best_t1, best_t2 = w_t1, w_t2
-            best_window_text = prose[max(0, start_pos - 60) : min(len(prose), end_pos + 120)]
+            best_window_text = win_txt
+            best_has_round_signoff = win_has_rs
 
     matched_set = best_t1 | best_t2
     if matched_set in BARE_FP_TERM_PAIRS:

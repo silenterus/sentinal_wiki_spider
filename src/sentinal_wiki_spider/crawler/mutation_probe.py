@@ -12,7 +12,6 @@ from sentinal_wiki_spider.forensics.noise_gates import (
     REDIRECT_PARAM_KEYS,
     SPIDER_PROBE_MARKERS_RE,
 )
-from sentinal_wiki_spider.forensics.signatures import MUTATION_QUERY_KEYS
 
 _SEARCH_FORM_ACTION_RE = re.compile(r"(?:/search|/suche|/find|controller=search|\bsearch\.php)", re.IGNORECASE)
 _SEARCH_ONLY_INPUTS = {
@@ -145,7 +144,7 @@ def inspect_url_and_forms_for_get_mutation(
                     if effective_method == "GET":
                         effective_method = "SIMULATED_MUTATION"
                     reasons.append(f"State-mutating query action {k}={v} with inline payload/override")
-            elif kl in MUTATION_QUERY_KEYS and (len(v) > 120 or len(candidate_url) > 380):
+            elif kl in _INLINE_WRITE_PAYLOAD_KEYS and (len(v) > 120 or (len(v.strip()) > 5 and len(candidate_url) > 380)):
                 matched_keys.append(k)
                 effective_method = "SIMULATED_MUTATION"
                 reasons.append(f"Oversized GET payload in {k} (len={len(v)})")

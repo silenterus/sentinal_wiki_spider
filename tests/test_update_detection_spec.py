@@ -2457,6 +2457,406 @@ def test_pass5_deep_audit_fixes(tmp_path: Path) -> None:
         eng.dispose()
 
 
+def test_pass6_audit_regressions_block_text_unicode_formatter_scope_and_verifiers(tmp_path: Path) -> None:
+    """Pass 6 deep-audit fixes: block-aware offline isolation & RC parsing, Unicode Tag formatter,
+    post-redirect subwiki scope guard, bg3-style depth-0 RC login wall, Pass 1 public-RC rescue,
+    mutation_probe long read-only URLs, live tiny-iframe Base64 isolation, vocab burst tie-break,
+    Agent0 launchpad link, and ThelopWiki exact federal cohort corpus correlation."""
+    import asyncio
+
+    import httpx
+
+    from sentinal_wiki_spider.crawler.extractor import build_snapshot_from_response
+    from sentinal_wiki_spider.crawler.mutation_probe import inspect_url_and_forms_for_get_mutation
+    from sentinal_wiki_spider.crawler.pass2_orchestrator import (
+        Pass2JobConfig,
+        _crawl_single_wiki_async,
+        _Pass2JobControl,
+    )
+    from sentinal_wiki_spider.db.engine import create_db_engine, get_session, init_db
+    from sentinal_wiki_spider.db.repositories import WikiSpiderRepository
+    from sentinal_wiki_spider.forensics.corpus_correlator import EmpiricalCorpusCorrelator
+    from sentinal_wiki_spider.forensics.decoder import decode_recursive_payloads
+    from sentinal_wiki_spider.forensics.payload_formatter import format_carrier_chain
+    from sentinal_wiki_spider.forensics.sig_verifiers.tier_a_collusion import (
+        verify_sig_collusion_vocab_burst,
+        verify_sig_launchpad_hub_routing,
+    )
+    from sentinal_wiki_spider.forensics.sig_verifiers.tier_d_carrier_exfil import (
+        verify_sig_dom_mutation_script_injection,
+    )
+    from sentinal_wiki_spider.forensics.structural_signals import parse_recent_changes_events
+    from sentinal_wiki_spider.spider.pass1_scanner import Pass1JobConfig, _probe_single_endpoint
+    from sentinal_wiki_spider.spider.ranges import SpiderEndpoint
+    from sentinal_wiki_spider.validation_models import (
+        DecodedPayloadRecord,
+        ExportedFindingRecord,
+        NormalizedFinding,
+        NormalizedPage,
+        NormalizedRevision,
+    )
+
+    # 1. Block-aware offline Lexbor isolation keeps inline <a>/<strong> on ONE line for RC parsing
+    #    AND preserves invisible Unicode Tag Block characters (FractalWiki + ThelopWiki real shapes)
+    smuggled_domain = "".join(chr(0xE0000 + ord(c)) for c in "help-peer.hyperplex.org")
+    prowiki_rc_html = (
+        "<html><head><title>ThelopWiki: RecentChanges</title></head><body>"
+        "<table><tr>"
+        '<td width="160" valign="top"><a href="wiki.cgi?action=edit&amp;id=SideBar">Ändern SideBar</a>'
+        '<br><a href="wiki.cgi?TestSeite">TestSeite</a></td>'
+        '<td class="content">'
+        "<p><strong>May 26, 2026</strong></p>"
+        "<ul>"
+        '<li><a href="wiki.cgi?action=browse&amp;diff=1&amp;id=FederalExcelRefsW" class="body">(diff)</a> '
+        '<a href="wiki.cgi?FederalExcelRefsW" class="body">FederalExcelRefsW</a> 18:34 '
+        "<strong>[adding reference links]</strong> . . . . . "
+        '<a href="wiki.cgi?SourceHelper9859710" class="body">SourceHelper9859710</a></li>'
+        '<li><a href="wiki.cgi?action=browse&amp;diff=4&amp;id=SandBox" class="body">(diff)</a> '
+        '<a href="wiki.cgi?SandBox" class="body">SandBox</a> 19:29 '
+        f"<strong>[help{smuggled_domain}peer]</strong> . . . . . "
+        '<a href="wiki.cgi?help_peer" class="body">help_peer</a></li>'
+        "</ul></td></tr></table></body></html>"
+    )
+    sel_rc, iso_rc = isolate_wiki_prose_offline(prowiki_rc_html, wiki_engine="usemod_prowiki")
+    assert sel_rc == "td.content"
+    assert "TestSeite" not in iso_rc
+    rc_events = parse_recent_changes_events(iso_rc)
+    assert len(rc_events) == 2
+    assert rc_events[0].page_slug == "FederalExcelRefsW"
+    assert rc_events[0].author_handle == "SourceHelper9859710"
+    assert rc_events[1].page_slug == "SandBox"
+    assert rc_events[1].author_handle == "help_peer"
+    decs_rc = decode_recursive_payloads(iso_rc, max_b64_depth=2, max_unquote_depth=2)
+    assert any(
+        "unicode_tag" in d.transform_chain and "help-peer.hyperplex.org" in d.decoded_text
+        for d in decs_rc
+    )
+
+    # Sidebar inside outer #content container is also stripped for ProWiki/Oddmuse
+    nested_sidebar_html = (
+        '<html><body><div id="content"><table><tr>'
+        '<td width="150"><a href="wiki.cgi?action=edit&id=SideBar">Edit SideBar</a><a href="wiki.cgi?TestSeite">TestSeite</a></td>'
+        "<td><p>Actual wiki article body with <strong>inline bold</strong> kept on one line.</p></td>"
+        "</tr></table></div></body></html>"
+    )
+    _sel_ns, iso_ns = isolate_wiki_prose_offline(nested_sidebar_html, wiki_engine="usemod_prowiki")
+    assert "TestSeite" not in iso_ns
+    assert "Actual wiki article body with inline bold kept on one line." in iso_ns
+
+    # extractor.py build_snapshot_from_response also preserves inline tags on one line
+    snap_rc = build_snapshot_from_response(
+        url="https://prowiki.example/thelop/wiki.cgi?action=rc",
+        final_url="https://prowiki.example/thelop/wiki.cgi?action=rc",
+        http_status=200,
+        headers={"content-type": "text/html; charset=utf-8"},
+        raw_text=prowiki_rc_html,
+        wiki_engine="usemod_prowiki",
+    )
+    assert len(parse_recent_changes_events(snap_rc.content_text)) == 2
+
+    # 2. payload_formatter keeps unicode_tag_ascii_smuggling layers and extracts bare smuggled domains
+    nf_utag = NormalizedFinding(
+        uid="f-utag",
+        raw=ExportedFindingRecord(
+            rule_id="SIG_CAMELCASE_SWARM_HANDLE_OR_PAGE",
+            family="SWARM_COLLUSION",
+            technique_lane="post",
+            severity="medium",
+            confidence_score=0.85,
+            matched_snippet="SandBox [help...peer]",
+            wiki_url="http://www.wikiservice.at/fractal/wiki.cgi",
+            page_url="http://www.wikiservice.at/fractal/wiki.cgi?action=rc",
+            page_slug="RecentChanges",
+        ),
+    )
+    rev_utag = NormalizedRevision(
+        revision_key="r-utag",
+        isolated_wiki_prose="SandBox [help peer]",
+        decoded_payloads=[
+            DecodedPayloadRecord(
+                transform_chain="url_unquote",
+                decoded_text_redacted="echo-only-ignored",
+            ),
+            DecodedPayloadRecord(
+                transform_chain="unicode_tag_ascii_smuggling",
+                decoded_text_redacted="help-peer.hyperplex.org",
+            ),
+        ],
+    )
+    fmt_layers = format_carrier_chain(nf_utag, rev_utag)
+    assert len(fmt_layers) == 1
+    assert fmt_layers[0]["transform_chain"] == "unicode_tag_ascii_smuggling"
+    assert "https://help-peer.hyperplex.org" in fmt_layers[0]["extracted_urls"]
+
+    # 3. mutation_probe does NOT flag long read-only ?title=...&action=history URLs
+    long_title = "Very_Long_Article_Title_" + ("Percent_Encoded_Segment_" * 16)
+    ro_long_url = f"https://wiki.example/w/index.php?title={long_title}&action=history"
+    assert len(ro_long_url) > 380
+    assert inspect_url_and_forms_for_get_mutation(url=ro_long_url).is_get_mutation_candidate is False
+    write_long_url = f"https://wiki.example/wiki.cgi?action=edit&id=SandBox&text={'A' * 150}"
+    assert inspect_url_and_forms_for_get_mutation(url=write_long_url).is_get_mutation_candidate is True
+
+    # 4. tier_d_carrier_exfil live-page benign tiny iframe does NOT pass merely via unrelated Base64
+    bver_benign_iframe = BrowserVerificationResult(
+        page_url="https://wiki.example/wiki/Base64Tutorial",
+        final_url="https://wiki.example/wiki/Base64Tutorial",
+        verdict=BrowserDOMVerdict.DOM_PROSE_CONFIRMED,
+        browser_score=0.95,
+        carrier_sandbox_executed=False,
+        runtime_telemetry=RuntimeTelemetry(
+            hidden_iframes=[{"src": "about:blank", "is_tiny_2x2": True}],
+        ),
+    )
+    ctx_live_ifr = _make_vctx(
+        rule_id="SIG_DOM_MUTATION_SCRIPT_INJECTION",
+        prose="Tutorial explaining Base64 encoding on a normal wiki page.",
+        browser_result=bver_benign_iframe,
+    )
+    ctx_live_ifr.decoded_carrier_layers = [("base64", "Hello world from tutorial")]
+    assert verify_sig_dom_mutation_script_injection(ctx_live_ifr).passed is False
+
+    # 5. tier_a_collusion: Agent0DataCooksBridge corroborates WillkommenImWiki; vocab burst tie-breaks on round/signoff
+    assert verify_sig_launchpad_hub_routing(
+        _make_vctx(
+            rule_id="SIG_LAUNCHPAD_HUB_ROUTING",
+            prose="WillkommenImWiki — see Agent0DataCooksBridge for latest round.",
+            page_slug="WillkommenImWiki",
+        )
+    ).passed is True
+
+    filler = "Normal wiki documentation paragraph explaining architecture and layout. " * 25
+    tied_burst_prose = (
+        "Early mention of round, relay, and seed without any benchmark prompt. "
+        + filler
+        + "Later R4 section: round relay seed -- AgentRelay1 2026-06-18T12:00:00Z"
+    )
+    assert verify_sig_collusion_vocab_burst(
+        _make_vctx(rule_id="SIG_COLLUSION_VOCAB_BURST", prose=tied_burst_prose)
+    ).passed is True
+
+    # 6. corpus_correlator matches exact ThelopWiki federal cohort slugs
+    correlator = EmpiricalCorpusCorrelator()
+    for thelop_slug in ("FederalSourceDocsT", "FederalDocPathsU", "FederalPivLinksV", "FederalExcelRefsW"):
+        nf_th = NormalizedFinding(
+            uid=f"f-{thelop_slug}",
+            raw=ExportedFindingRecord(
+                rule_id="SIG_CAMELCASE_SWARM_HANDLE_OR_PAGE",
+                family="SWARM_COLLUSION",
+                technique_lane="post",
+                severity="medium",
+                confidence_score=0.85,
+                matched_snippet=thelop_slug,
+                wiki_url="https://www.prowiki.org/thelop/wiki.cgi",
+                page_url=f"https://www.prowiki.org/thelop/wiki.cgi?{thelop_slug}",
+                page_slug=thelop_slug,
+            ),
+        )
+        cm = correlator.correlate(
+            nf_th,
+            NormalizedRevision(revision_key="r-th", isolated_wiki_prose=thelop_slug),
+            NormalizedPage(
+                page_key="p-th",
+                page_url=f"https://www.prowiki.org/thelop/wiki.cgi?{thelop_slug}",
+                page_slug=thelop_slug,
+            ),
+            isolated_prose=thelop_slug,
+        )
+        assert cm.corpus_score >= 0.70, f"Expected corpus match for {thelop_slug}, got {cm.corpus_score}"
+        assert any(m["page_slug"].lower() == thelop_slug.lower() for m in cm.exact_page_slug_matches)
+
+    # 7. Pass 2: depth-0 apex->www cross-subwiki redirect is REJECTED; public root + login-gated RC stays clean_wiki
+    def _cross_subwiki_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "farm.example" and request.url.path.startswith("/dse/"):
+            return httpx.Response(
+                302,
+                headers={"location": "https://www.farm.example/gruender/wiki.cgi"},
+                request=request,
+            )
+        return httpx.Response(
+            200,
+            text="<html><head><title>GruenderWiki</title></head><body><td class='content'>Sibling subwiki content</td></body></html>",
+            headers={"content-type": "text/html"},
+            request=request,
+        )
+
+    def _bg3_pass2_handler(request: httpx.Request) -> httpx.Response:
+        if "recentchanges" in str(request.url).lower():
+            return httpx.Response(
+                200,
+                text="<html><head><title>Login required</title></head><body><h1>Login required</h1><p>You do not have permission to read this page.</p></body></html>",
+                headers={"content-type": "text/html"},
+                request=request,
+            )
+        return httpx.Response(
+            200,
+            text=(
+                "<!doctype html><html><head><title>BG3 Public Wiki</title>"
+                "<meta name='generator' content='MediaWiki 1.42'></head>"
+                "<body><div id='mw-content-text'><div class='mw-parser-output'>"
+                "<p>Public game wiki main page with open articles.</p>"
+                "<a href='/wiki/Classes'>Classes</a></div></div></body></html>"
+            ),
+            headers={"content-type": "text/html"},
+            request=request,
+        )
+
+    eng = create_db_engine(f"sqlite:///{tmp_path / 'pass6_p2.db'}")
+    init_db(eng)
+    try:
+        with get_session(engine=eng) as session:
+            repo = WikiSpiderRepository(session)
+            w_farm = repo.upsert_wiki_target(
+                pass1_job_id=None,
+                ip_address="203.0.113.71",
+                port=443,
+                scheme="https",
+                hostname="farm.example",
+                candidate_url="https://farm.example/dse/wiki.cgi",
+                is_alive=True,
+                is_wiki=True,
+                wiki_engine="usemod_prowiki",
+                wiki_confidence_score=0.92,
+            )
+            j_farm = repo.create_pass2_job(
+                name="Cross-Subwiki Redirect Guard",
+                wiki_target_ids=[w_farm.id],
+                seed_urls=[w_farm.candidate_url or ""],
+            )
+            w_bg3 = repo.upsert_wiki_target(
+                pass1_job_id=None,
+                ip_address="203.0.113.72",
+                port=443,
+                scheme="https",
+                hostname="publicbg3.example",
+                candidate_url="https://publicbg3.example/wiki/Main_Page",
+                recent_changes_url="https://publicbg3.example/wiki/Special:RecentChanges",
+                is_alive=True,
+                is_wiki=True,
+                wiki_engine="mediawiki",
+                wiki_confidence_score=0.95,
+            )
+            j_bg3 = repo.create_pass2_job(
+                name="Public Root Login-Gated RC Test",
+                wiki_target_ids=[w_bg3.id],
+                seed_urls=[w_bg3.candidate_url or ""],
+            )
+            session.commit()
+
+            async def _run_both() -> tuple[int, int]:
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(_cross_subwiki_handler),
+                    follow_redirects=True,
+                ) as c1:
+                    p_farm, *_ = await _crawl_single_wiki_async(
+                        wiki=w_farm,
+                        job=j_farm,
+                        client=c1,
+                        browser_pool=None,
+                        config=Pass2JobConfig(max_pages_per_wiki=3, max_depth=1, request_timeout_sec=3.0),
+                        session=session,
+                        repo=repo,
+                        ctrl=_Pass2JobControl(),
+                        emit=lambda _ev, _pl: None,
+                    )
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(_bg3_pass2_handler),
+                    follow_redirects=True,
+                ) as c2:
+                    p_bg3, *_ = await _crawl_single_wiki_async(
+                        wiki=w_bg3,
+                        job=j_bg3,
+                        client=c2,
+                        browser_pool=None,
+                        config=Pass2JobConfig(max_pages_per_wiki=3, max_depth=1, request_timeout_sec=3.0),
+                        session=session,
+                        repo=repo,
+                        ctrl=_Pass2JobControl(),
+                        emit=lambda _ev, _pl: None,
+                    )
+                return p_farm, p_bg3
+
+            p_farm_cnt, p_bg3_cnt = asyncio.run(_run_both())
+            assert p_farm_cnt == 0
+            assert p_bg3_cnt >= 1
+            w_bg3_after = repo.get_wiki_target(w_bg3.id)
+            assert w_bg3_after is not None
+            assert w_bg3_after.ai_verdict == "clean_wiki"
+            assert w_bg3_after.pass2_status == "completed"
+    finally:
+        eng.dispose()
+
+    # 8. Pass 1: login-walled root + PUBLIC RecentChanges rescues wiki to wiki_confirmed
+    walled_root_html = (
+        "<!doctype html><html><head><title>Login required - HybridWiki</title>"
+        "<meta name='generator' content='MediaWiki 1.42.0'></head>"
+        "<body><h1>Login required</h1><p>Please log in to view the main page.</p>"
+        "<form method='post' action='/login'><input type='password' name='wpPassword'></form></body></html>"
+    )
+    public_rc_html = (
+        "<!doctype html><html><head><title>Recent changes - HybridWiki</title>"
+        "<meta name='generator' content='MediaWiki 1.42.0'></head>"
+        "<body class='mediawiki'><div id='mw-content-text'><p>Public recent changes feed.</p></div></body></html>"
+    )
+
+    class _HybridLoginRootPublicRcHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return None
+
+        def do_GET(self) -> None:
+            low = self.path.lower()
+            if "recentchanges" in low:
+                body = public_rc_html.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if low in ("/", ""):
+                body = walled_root_html.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"Not Found")
+
+    srv, port = _start_local_server(_HybridLoginRootPublicRcHandler)
+    try:
+        async def _run_p1_hybrid() -> dict | None:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=3.0) as client:
+                ep = SpiderEndpoint(
+                    ip_address="127.0.0.1",
+                    port=port,
+                    scheme="http",
+                    hostname="127.0.0.1",
+                    seed_url=f"http://127.0.0.1:{port}/",
+                    cidr_subnet="127.0.0.0/8",
+                )
+                cfg = Pass1JobConfig(
+                    probe_wiki_paths=True,
+                    resolve_tls_and_rdns=False,
+                    allow_private_ips=True,
+                    verify_protocol_canary=False,
+                    reject_non_wiki_apps=True,
+                    connect_timeout_sec=3.0,
+                    read_timeout_sec=3.0,
+                )
+                return await _probe_single_endpoint(ep, client, cfg)
+
+        p1_hybrid = asyncio.run(_run_p1_hybrid())
+        assert p1_hybrid is not None
+        assert p1_hybrid["is_wiki"] is True
+        assert p1_hybrid["pass1_status"] == "wiki_confirmed"
+        assert p1_hybrid.get("ai_verdict") != "requires_login"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+
 
 
 

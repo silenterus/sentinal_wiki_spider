@@ -1285,6 +1285,7 @@ async def _probe_single_endpoint(
 
         extra_robot_paths: list[str] = []
         promoted_subpath_html = False
+        public_subpath_rescued_restricted_root = False
         consecutive_none = 0
         for subpath in paths_to_probe:
             p_req = f"{base_req}{subpath}"
@@ -1340,10 +1341,16 @@ async def _probe_single_endpoint(
                 # Do not let a restricted subpath (e.g. login-gated Special:RecentChanges on an
                 # otherwise public wiki like bg3.wiki) poison `combined_body` into wiki_requires_login.
                 root_is_public_wiki = fp_initial.is_wiki and fp_initial.access_restriction is None
-                if p_restriction is not None and root_is_public_wiki:
+                if p_restriction is not None and (root_is_public_wiki or public_subpath_rescued_restricted_root):
                     continue
+                rescues_restricted_root = (
+                    fp_initial.access_restriction is not None
+                    and p_restriction is None
+                    and p_status < 400
+                )
                 if p_status < 400 and (
                     root_status >= 400
+                    or rescues_restricted_root
                     or (
                         not promoted_subpath_html
                         and "api.php" not in subpath.lower()
@@ -1355,6 +1362,8 @@ async def _probe_single_endpoint(
                     root_status = p_status
                     if "api.php" not in subpath.lower():
                         promoted_subpath_html = True
+                    if rescues_restricted_root:
+                        public_subpath_rescued_restricted_root = True
                     if p_text:
                         leading_probe_snippets.insert(0, f"--- [{subpath}] ---\n{p_text}")
                 elif p_text:
@@ -1382,10 +1391,19 @@ async def _probe_single_endpoint(
                     final_url=p_disp,
                     headers=dict(p_resp.headers),
                 )
-                if p_restriction is not None and fp_initial.is_wiki and fp_initial.access_restriction is None:
+                if p_restriction is not None and (
+                    (fp_initial.is_wiki and fp_initial.access_restriction is None)
+                    or public_subpath_rescued_restricted_root
+                ):
                     continue
+                rescues_restricted_root = (
+                    fp_initial.access_restriction is not None
+                    and p_restriction is None
+                    and p_status < 400
+                )
                 if p_status < 400 and (
                     root_status >= 400
+                    or rescues_restricted_root
                     or (not fp_initial.is_wiki and not promoted_subpath_html and "api.php" not in r_path.lower())
                 ):
                     best_resp = p_resp
@@ -1393,6 +1411,8 @@ async def _probe_single_endpoint(
                     root_status = p_status
                     if "api.php" not in r_path.lower():
                         promoted_subpath_html = True
+                    if rescues_restricted_root:
+                        public_subpath_rescued_restricted_root = True
                     if p_text:
                         leading_probe_snippets.insert(0, f"--- [{r_path}] ---\n{p_text}")
                 elif p_text:
@@ -1441,14 +1461,19 @@ async def _probe_single_endpoint(
         return None
 
     if leading_probe_snippets or trailing_probe_snippets:
-        root_head = root_text_cap[:16384]
-        root_tail = root_text_cap[16384:]
-        body_parts = [
-            *leading_probe_snippets,
-            root_head,
-            *trailing_probe_snippets,
-            root_tail,
-        ]
+        if public_subpath_rescued_restricted_root:
+            # Exclude login-walled/challenged root HTML when a public wiki subpath (e.g. RecentChanges)
+            # rescued the target so classify_access_restriction() evaluates the readable public surface.
+            body_parts = [*leading_probe_snippets]
+        else:
+            root_head = root_text_cap[:16384]
+            root_tail = root_text_cap[16384:]
+            body_parts = [
+                *leading_probe_snippets,
+                root_head,
+                *trailing_probe_snippets,
+                root_tail,
+            ]
         combined_body = "\n".join(part for part in body_parts if part)[:_MAX_SNIPPET_BYTES]
     else:
         combined_body = root_text_cap
@@ -1838,6 +1863,7 @@ async def execute_pass1_scan_async(
                 .where(
                     WikiTarget.pass1_job_id == active_job_id,
                     WikiTarget.is_wiki.is_(True),
+                    WikiTarget.pass1_status.notin_(("wiki_requires_login", "bot_challenged")),
                 )
                 .order_by(WikiTarget.id.asc())
                 .limit(100_000)
@@ -2028,6 +2054,7 @@ async def execute_pass1_scan_async(
                                                 WikiTarget.hostname == ep.hostname.lower(),
                                                 WikiTarget.port == int(ep.port),
                                                 WikiTarget.is_wiki.is_(True),
+                                                WikiTarget.pass1_status.notin_(("wiki_requires_login", "bot_challenged")),
                                             )
                                             .order_by(WikiTarget.id.asc())
                                             .limit(1)
@@ -2039,6 +2066,7 @@ async def execute_pass1_scan_async(
                                                 WikiTarget.ip_address == ep.ip_address,
                                                 WikiTarget.port == int(ep.port),
                                                 WikiTarget.is_wiki.is_(True),
+                                                WikiTarget.pass1_status.notin_(("wiki_requires_login", "bot_challenged")),
                                             )
                                             .order_by(WikiTarget.id.asc())
                                             .limit(1)

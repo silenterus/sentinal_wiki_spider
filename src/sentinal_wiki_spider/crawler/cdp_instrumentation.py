@@ -604,9 +604,12 @@ return ((wikiEngine) => {
     return vis;
   }
 
-  function cleanCloneText(el) {
+  function cleanCloneText(el, stripSidebars) {
     if (!el) return "";
     const clone = el.cloneNode(true);
+    if (stripSidebars) {
+      stripProWikiSidebars(clone);
+    }
     clone.querySelectorAll(STRIP_SELECTOR).forEach(n => n.remove());
     return extractTextPreservingUnicodeTags(clone);
   }
@@ -629,11 +632,12 @@ return ((wikiEngine) => {
     candidates.push("#mw-content-text .mw-parser-output", "#mw-content-text", "#dokuwiki__content .page", "#dokuwiki__content", "#wikitext", "#content #page", "div.content", "td.content");
   }
 
+  const shouldStripProWikiSidebars = (engine === "usemod_prowiki" || engine === "oddmuse" || engine === "generic_wiki" || engine === "unknown");
   for (const sel of candidates) {
     const el = document.querySelector(sel);
     if (el) {
       matchedSelector = sel;
-      isolatedProse = cleanCloneText(el);
+      isolatedProse = cleanCloneText(el, shouldStripProWikiSidebars);
       break;
     }
   }
@@ -708,10 +712,33 @@ return ((wikiEngine) => {
           }
         } catch (_) {}
       } else if (hrs.length === 1) {
-        const txt = extractTextPreservingUnicodeTags(bodyClone);
-        if (txt) {
-          matchedSelector = "body>prowiki-single-hr";
-          isolatedProse = txt;
+        const singleHr = hrs[0];
+        try {
+          const r0 = document.createRange();
+          r0.setStart(bodyClone, 0);
+          r0.setEndBefore(singleHr);
+          const w0 = document.createElement("div");
+          w0.appendChild(r0.cloneContents());
+          const p0 = extractTextPreservingUnicodeTags(w0);
+
+          const r1 = document.createRange();
+          r1.setStartAfter(singleHr);
+          r1.setEnd(bodyClone, bodyClone.childNodes.length);
+          const w1 = document.createElement("div");
+          w1.appendChild(r1.cloneContents());
+          const p1 = extractTextPreservingUnicodeTags(w1);
+
+          const txt = p0.length >= p1.length ? p0 : p1;
+          if (txt) {
+            matchedSelector = "body>prowiki-single-hr";
+            isolatedProse = txt;
+          }
+        } catch (_) {
+          const txt = extractTextPreservingUnicodeTags(bodyClone);
+          if (txt) {
+            matchedSelector = "body>prowiki-single-hr";
+            isolatedProse = txt;
+          }
         }
       }
     }
@@ -859,14 +886,45 @@ def _decompose_prowiki_sidebars(root_node: Any) -> None:
             continue
 
 
-def _clean_lexbor_fragment(html_fragment: str) -> str:
+_BLOCK_TAG_BOUNDARY_RE = re.compile(
+    r"</?(?:p|div|li|tr|h[1-6]|ul|ol|dl|dt|dd|blockquote|pre|table|thead|tbody|tfoot|section|article|header|footer|aside|main|nav)\b[^>]*>",
+    re.IGNORECASE,
+)
+_BR_HR_TAG_RE = re.compile(r"<(?:br|hr)\b[^>]*/?>", re.IGNORECASE)
+_CELL_TAG_BOUNDARY_RE = re.compile(r"</?(?:td|th)\b[^>]*>", re.IGNORECASE)
+
+
+def extract_block_aware_text(html_fragment: str) -> str:
+    """Extract browser-like innerText from an HTML fragment without splitting inline tags onto new lines."""
+    if not html_fragment:
+        return ""
+    spaced = _BR_HR_TAG_RE.sub("\n", html_fragment)
+    spaced = _BLOCK_TAG_BOUNDARY_RE.sub(lambda m: f"\n{m.group(0)}\n", spaced)
+    spaced = _CELL_TAG_BOUNDARY_RE.sub(lambda m: f" {m.group(0)} ", spaced)
+    text = LexborHTMLParser(spaced).text(separator="", strip=False)
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in text.splitlines()]
+    out_lines: list[str] = []
+    blank_run = 0
+    for ln in lines:
+        if not ln:
+            blank_run += 1
+            if blank_run == 1 and out_lines:
+                out_lines.append("")
+        else:
+            blank_run = 0
+            out_lines.append(ln)
+    return "\n".join(out_lines).strip()
+
+
+def _clean_lexbor_fragment(html_fragment: str, *, strip_prowiki_sidebars: bool = False) -> str:
     tree = LexborHTMLParser(html_fragment)
+    if strip_prowiki_sidebars:
+        _decompose_prowiki_sidebars(tree.body or tree.root)
     for node in tree.css(_STRIP_NODES_CSS):
         node.decompose()
-    text = tree.text(separator="\n", strip=False)
-    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in text.splitlines()]
-    joined = "\n".join(lines)
-    return re.sub(r"\n{3,}", "\n\n", joined).strip()
+    root = tree.body or tree.root
+    cleaned_html = (root.html if root is not None else tree.html) or ""
+    return extract_block_aware_text(cleaned_html)
 
 
 def isolate_wiki_prose_offline(raw_html: str, wiki_engine: str = "unknown") -> tuple[str | None, str]:
@@ -910,10 +968,14 @@ def isolate_wiki_prose_offline(raw_html: str, wiki_engine: str = "unknown") -> t
             "td.content",
         ]
 
+    strip_sidebars_in_sel = engine in ("usemod_prowiki", "oddmuse", "generic_wiki", "unknown")
     for sel in selector_order:
         node = tree.css_first(sel)
         if node is not None:
-            cleaned = _clean_lexbor_fragment(node.html or "")
+            cleaned = _clean_lexbor_fragment(
+                node.html or "",
+                strip_prowiki_sidebars=strip_sidebars_in_sel,
+            )
             if cleaned:
                 return sel, cleaned
 
