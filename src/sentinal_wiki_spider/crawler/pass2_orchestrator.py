@@ -43,6 +43,7 @@ from sentinal_wiki_spider.crawler.frontier import (
     is_access_locked_response,
     is_loopback_host,
     is_rate_limited_response,
+    registrable_domain,
     safe_urlsplit,
 )
 from sentinal_wiki_spider.crawler.mutation_probe import inspect_url_and_forms_for_get_mutation
@@ -96,6 +97,10 @@ from sentinal_wiki_spider.forensics.signatures import (
     detect_clock_drift,
     evaluate_signatures,
 )
+from sentinal_wiki_spider.forensics.structural_signals import (
+    StructuralEditEvent,
+    parse_recent_changes_events,
+)
 from sentinal_wiki_spider.validation_models import (
     BrowserDOMVerdict,
     BrowserVerificationResult,
@@ -112,6 +117,14 @@ from sentinal_wiki_spider.validation_models import (
 _RAW_WIKITEXT_URL_RE = re.compile(r"(?:[?&;](?:raw=1|action=raw|do=export_raw|action=source)\b)", re.IGNORECASE)
 _HISTORY_URL_RE = re.compile(
     r"(?:[?&;](?:action=(?:history|diff|info)|do=revisions|revision=\d+|oldid=\d+|rev=\d+|prop=revisions))",
+    re.IGNORECASE,
+)
+_DIFF_OR_EDIT_ONLY_WALL_URL_RE = re.compile(
+    r"(?:[?&;](?:action=(?:diff|history|edit|attr|upload|crypt)|diff=\d+|do=(?:diff|revisions|edit))\b)",
+    re.IGNORECASE,
+)
+_PRIMARY_INDEX_URL_RE = re.compile(
+    r"(?:RecentChanges|AllRecentChanges|PageIndex|Special:AllPages|[?&;]action=(?:rc|index)\b|list=recentchanges|list=allpages|[?&;]do=(?:recent|index)\b)",
     re.IGNORECASE,
 )
 
@@ -370,7 +383,7 @@ def _build_wiki_seed_urls(wiki: WikiTarget) -> list[str]:
         api_base = wiki.api_endpoint_url.split("?", 1)[0]
         rc_api = (
             f"{api_base}?action=query&list=recentchanges"
-            f"&rcprop=title|ids|sizes|flags|user|timestamp|comment&rclimit=50&format=json"
+            f"&rcprop=title|ids|sizes|flags|user|timestamp|comment&rclimit=500&format=json"
         )
         ap_api = f"{api_base}?action=query&list=allpages&aplimit=50&format=json"
         for api_u in (rc_api, ap_api):
@@ -526,6 +539,16 @@ def _synthesize_runtime_and_script_candidates(
 
     page_ref_url = bver.final_url or snapshot.final_url or snapshot.url
     in_sandbox = bool(bver.carrier_sandbox_executed)
+    iso_prose_low = (snapshot.isolated_wiki_prose or "").lower()
+
+    def _url_or_host_in_isolated_prose(target_url: str) -> bool:
+        if not target_url or not iso_prose_low:
+            return False
+        low_u = target_url.strip().lower()
+        if low_u in iso_prose_low:
+            return True
+        host = (safe_urlsplit(low_u).hostname or "").lower().removeprefix("www.")
+        return bool(host and len(host) >= 4 and "." in host and host in iso_prose_low)
 
     wum_scripts = [
         sc for sc in tel.dynamic_scripts if "sg-wum.alibaba.com" in str(sc.get("src") or "").lower()
@@ -535,7 +558,7 @@ def _synthesize_runtime_and_script_candidates(
         or wum_scripts
         or tel.antibot_script_loads
         or tel.baxia_hooks
-        or "cdzoo-" in (snapshot.isolated_wiki_prose or "").lower()
+        or "cdzoo-" in iso_prose_low
     )
     tiny_iframes: list[dict[str, Any]] = []
     for ifr in tel.hidden_iframes:
@@ -556,6 +579,7 @@ def _synthesize_runtime_and_script_candidates(
             and not is_blank_or_inline
             and (
                 is_exfil_host_url(src)
+                or _url_or_host_in_isolated_prose(src)
                 or any(tok in src.lower() for tok in ("alibaba.com", "alicdn.com", "amap.com", "cdzoo-"))
             )
         )
@@ -580,7 +604,14 @@ def _synthesize_runtime_and_script_candidates(
             continue
         if is_benign_analytics_url(b_url) or is_same_origin_or_subdomain(b_url, page_ref_url):
             continue
-        if in_sandbox or is_exfil_host_url(b_url) or tel.baxia_hooks or tel.antibot_script_loads:
+        if (
+            in_sandbox
+            or bool(b.get("exfil_host"))
+            or is_exfil_host_url(b_url)
+            or _url_or_host_in_isolated_prose(b_url)
+            or tel.baxia_hooks
+            or tel.antibot_script_loads
+        ):
             genuine_beacons.append(b)
 
     if genuine_beacons:
@@ -952,8 +983,39 @@ def _verify_and_score_revision_candidates(
                 "nf": nf,
                 "sig_res": sig_res,
                 "effective_browser": effective_browser,
+                "vctx": vctx,
             }
         )
+
+    # Pass A2: If any raw candidates were rejected in Pass A, re-verify passing rules
+    # strictly against `passing_rules` so rejected false-positive candidates can never
+    # bypass the pre-incident timestamp guard or spuriously corroborate another rule.
+    if passing_rules and passing_rules != all_candidate_rules:
+        refined_passing: set[str] = set()
+        for item in stage4_items:
+            if not item["sig_res"].passed:
+                continue
+            vctx_prev: VerificationContext = item["vctx"]
+            vctx_clean = VerificationContext(
+                target=vctx_prev.target,
+                page=vctx_prev.page,
+                revision=vctx_prev.revision,
+                finding=vctx_prev.finding,
+                isolated_prose=vctx_prev.isolated_prose,
+                decoded_carrier_layers=vctx_prev.decoded_carrier_layers,
+                forms=vctx_prev.forms,
+                all_page_rule_ids=set(passing_rules),
+                browser_result=vctx_prev.browser_result,
+                is_authentic_wiki=vctx_prev.is_authentic_wiki,
+                is_non_wiki_app=vctx_prev.is_non_wiki_app,
+                is_static_asset=vctx_prev.is_static_asset,
+            )
+            recheck_res = verify_finding_semantics(vctx_clean)
+            item["sig_res"] = recheck_res
+            item["nf"].sig_result = recheck_res
+            if recheck_res.passed:
+                refined_passing.add(item["match"].rule_id)
+        passing_rules = refined_passing
 
     b_cooccur = compute_cooccurrence_bonus(passing_rules)
 
@@ -1134,7 +1196,12 @@ async def _crawl_single_wiki_async(
     error_pages = 0
     page_processing_errors = 0
     login_walled_pages = 0
+    diff_only_login_walled_pages = 0
     bot_challenged_pages = 0
+    landing_login_walled = False
+    primary_index_login_walled = False
+    primary_index_usable = False
+    unredacted_rc_events_by_url: dict[str, list[StructuralEditEvent]] = {}
     touched_profile_ids: set[int] = set()
     retried_urls: set[str] = set()
     seen_body_sha_urls: dict[str, list[str]] = {}
@@ -1451,6 +1518,22 @@ async def _crawl_single_wiki_async(
 
             for _rkind, rev_rec in grouped_revs:
                 norm_body, repaired_latin1, raw_sha256 = normalize_encoding(rev_rec.body_text)
+                if not is_error_or_tombstone and (
+                    (_rkind or first_kind or "").lower() in ("recent_changes", "history")
+                    or "list=recentchanges" in (snapshot.final_url or "").lower()
+                ):
+                    rc_url_key = snapshot.final_url or canon_page_url
+                    if rc_url_key not in unredacted_rc_events_by_url:
+                        raw_rc_surface = (
+                            snapshot.raw_html
+                            if "list=recentchanges" in (snapshot.final_url or "").lower()
+                            and (snapshot.raw_html or "").lstrip().startswith("{")
+                            else (norm_body or snapshot.visible_text or "")
+                        )
+                        if raw_rc_surface:
+                            parsed_rc = parse_recent_changes_events(raw_rc_surface)
+                            if parsed_rc:
+                                unredacted_rc_events_by_url[rc_url_key] = parsed_rc
                 prev_rev = repo.get_predecessor_revision(page_row.id, rev_rec.sequence_num)
                 prev_body = prev_rev.cleaned_text_redacted if prev_rev else None
                 prev_seq = prev_rev.sequence_num if prev_rev else None
@@ -2172,14 +2255,23 @@ async def _crawl_single_wiki_async(
                     )
                     continue
                 if restr_kind == "requires_login":
-                    login_walled_pages += 1
+                    eff_url = snapshot.final_url or item.url
+                    is_diff_or_edit_wall = bool(_DIFF_OR_EDIT_ONLY_WALL_URL_RE.search(eff_url))
+                    if is_diff_or_edit_wall:
+                        diff_only_login_walled_pages += 1
+                    else:
+                        login_walled_pages += 1
+                        if item.depth == 0:
+                            landing_login_walled = True
+                        if _PRIMARY_INDEX_URL_RE.search(eff_url):
+                            primary_index_login_walled = True
                     gate_rejections["G3_LOGIN_OR_PERMISSION_WALL"] += 1
                     emit(
                         "pass2_page_error",
                         {
                             "pass2_job_id": job.id,
                             "wiki_id": wiki.id,
-                            "url": snapshot.final_url or item.url,
+                            "url": eff_url,
                             "error": f"Login or permission wall (HTTP {snapshot.http_status})",
                         },
                     )
@@ -2203,20 +2295,39 @@ async def _crawl_single_wiki_async(
                     )
                     continue
 
-                if item.depth == 0:
+                if item.depth == 0 and snapshot.final_url:
                     frontier.register_redirect_host(snapshot.final_url)
-                elif snapshot.final_url and not frontier.is_in_scope(snapshot.final_url):
-                    error_pages += 1
-                    emit(
-                        "pass2_page_error",
-                        {
-                            "pass2_job_id": job.id,
-                            "wiki_id": wiki.id,
-                            "url": snapshot.final_url,
-                            "error": f"Off-scope post-redirect URL rejected: {snapshot.final_url[:180]}",
-                        },
+                if snapshot.final_url and not frontier.is_in_scope(snapshot.final_url):
+                    final_host = (safe_urlsplit(snapshot.final_url).hostname or "").lower()
+                    wiki_hosts = {
+                        h.lower()
+                        for h in (wiki.hostname or "", wiki.ip_address or "")
+                        if h
+                    }
+                    # Allow only clean same-registrable-domain/same-host root redirects at depth 0
+                    # (never off-host redirects such as web.archive.org or cross-subwiki redirects).
+                    allow_depth0_same_host = bool(
+                        item.depth == 0
+                        and final_host
+                        and (
+                            registrable_domain(final_host) in frontier.seed_reg_domains
+                            or final_host in wiki_hosts
+                        )
+                        and not _DIFF_OR_EDIT_ONLY_WALL_URL_RE.search(snapshot.final_url)
+                        and not frontier.allowed_path_prefixes.get(final_host)
                     )
-                    continue
+                    if not allow_depth0_same_host:
+                        error_pages += 1
+                        emit(
+                            "pass2_page_error",
+                            {
+                                "pass2_job_id": job.id,
+                                "wiki_id": wiki.id,
+                                "url": snapshot.final_url,
+                                "error": f"Off-scope post-redirect URL rejected: {snapshot.final_url[:180]}",
+                            },
+                        )
+                        continue
 
                 # Execute Stage 3 carrier sandbox asynchronously BEFORE entering sync SQLite transaction
                 await _run_carrier_sandboxes_for_snapshot(
@@ -2308,6 +2419,8 @@ async def _crawl_single_wiki_async(
                 pages_crawled += 1
                 if snapshot.http_status < 400:
                     usable_pages_crawled += 1
+                    if _PRIMARY_INDEX_URL_RE.search(snapshot.final_url or item.url):
+                        primary_index_usable = True
                 revs_extracted += r_delta
                 findings_created += f_delta
                 rejected_findings_total += rej_delta
@@ -2338,11 +2451,40 @@ async def _crawl_single_wiki_async(
                 except Exception:
                     pass
 
+        # Merge unredacted RC/history edit events across distinct RC windows (e.g. 30d & 365d)
+        # via multiset union (max count per exact tuple) to avoid double-counting overlapping windows
+        # while preserving legitimate multiple edits within the same minute on a single RC page.
+        unredacted_structural_events: list[StructuralEditEvent] = []
+        if unredacted_rc_events_by_url:
+            merged_rc_counts: Counter[tuple[str, str, datetime | None, str | None, str | None]] = Counter()
+            for ev_list in unredacted_rc_events_by_url.values():
+                page_counts: Counter[tuple[str, str, datetime | None, str | None, str | None]] = Counter(
+                    (ev.page_slug, ev.author_handle, ev.timestamp, ev.ip_address, ev.cloud_host)
+                    for ev in ev_list
+                )
+                for key, cnt in page_counts.items():
+                    if cnt > merged_rc_counts[key]:
+                        merged_rc_counts[key] = cnt
+            for (slug, author, ts, ip_addr, c_host), cnt in merged_rc_counts.items():
+                for _ in range(cnt):
+                    unredacted_structural_events.append(
+                        StructuralEditEvent(
+                            page_slug=slug,
+                            author_handle=author,
+                            timestamp=ts,
+                            ip_address=ip_addr,
+                            cloud_host=c_host,
+                        )
+                    )
+
         persisted_pages_count = int(
             session.scalar(select(func.count(WikiPage.id)).where(WikiPage.wiki_target_id == wiki.id)) or 0
         )
         if aborted_as_catchall:
-            updated_wiki = repo.rollup_wiki_target_verdict(wiki.id)
+            updated_wiki = repo.rollup_wiki_target_verdict(
+                wiki.id,
+                extra_structural_events=unredacted_structural_events or None,
+            )
             if updated_wiki is not None:
                 updated_wiki.pass2_status = "rejected_catchall"
                 updated_wiki.is_wiki = False
@@ -2354,20 +2496,25 @@ async def _crawl_single_wiki_async(
             wiki = repo.get_wiki_target(wiki.id) or wiki
             if gate_rejections:
                 wiki.gate_rejection_counts_json = dict(gate_rejections)
-            if bot_challenged_pages > 0 and bot_challenged_pages >= login_walled_pages:
+            total_login_hits = login_walled_pages + diff_only_login_walled_pages
+            if bot_challenged_pages > 0 and bot_challenged_pages >= total_login_hits:
                 wiki.pass2_status = "bot_challenged"
                 wiki.ai_verdict = "bot_challenged"
+                wiki.ai_activity_score = 0.0
+                wiki.dominant_population = "benign"
                 wiki.error_reason = (
-                    f"Blocked by bot challenge interstitial ({bot_challenged_pages} page(s))"
+                    f"Blocked by Cloudflare / anti-bot challenge interstitial ({bot_challenged_pages} page(s))"
                 )[:512]
                 wiki.last_crawled_at = datetime.now(UTC)
                 updated_wiki = wiki
-            elif login_walled_pages > 0:
+            elif total_login_hits > 0:
                 wiki.pass2_status = "requires_login"
                 wiki.ai_verdict = "requires_login"
+                wiki.ai_activity_score = 0.0
+                wiki.dominant_population = "benign"
                 wiki.has_open_write_surface = False
                 wiki.error_reason = (
-                    f"Wiki requires authentication to read content ({login_walled_pages} login-walled page(s))"
+                    f"Wiki requires authentication ({total_login_hits}/{max(1, total_login_hits)} pages returned login/permission wall)"
                 )[:512]
                 wiki.last_crawled_at = datetime.now(UTC)
                 updated_wiki = wiki
@@ -2397,7 +2544,10 @@ async def _crawl_single_wiki_async(
                     },
                 )
         else:
-            updated_wiki = repo.rollup_wiki_target_verdict(wiki.id)
+            updated_wiki = repo.rollup_wiki_target_verdict(
+                wiki.id,
+                extra_structural_events=unredacted_structural_events or None,
+            )
             if updated_wiki is not None:
                 updated_wiki.gate_rejection_counts_json = dict(gate_rejections)
                 total_attempted = usable_pages_crawled + login_walled_pages + bot_challenged_pages
@@ -2405,10 +2555,24 @@ async def _crawl_single_wiki_async(
                     if bot_challenged_pages > 0 and (bot_challenged_pages / total_attempted) >= 0.50:
                         updated_wiki.pass2_status = "bot_challenged"
                         updated_wiki.ai_verdict = "bot_challenged"
-                    elif login_walled_pages > 0 and (login_walled_pages / total_attempted) >= 0.50:
+                        updated_wiki.ai_activity_score = 0.0
+                        updated_wiki.dominant_population = "benign"
+                        updated_wiki.error_reason = (
+                            f"Blocked by Cloudflare / anti-bot challenge interstitial "
+                            f"({bot_challenged_pages}/{total_attempted} pages)"
+                        )[:512]
+                    elif (
+                        (login_walled_pages > 0 and (login_walled_pages / total_attempted) >= 0.50)
+                        or (landing_login_walled and primary_index_login_walled and not primary_index_usable)
+                    ):
                         updated_wiki.pass2_status = "requires_login"
                         updated_wiki.ai_verdict = "requires_login"
+                        updated_wiki.ai_activity_score = 0.0
+                        updated_wiki.dominant_population = "benign"
                         updated_wiki.has_open_write_surface = False
+                        updated_wiki.error_reason = (
+                            f"Wiki requires authentication ({login_walled_pages}/{total_attempted} pages returned login/permission wall)"
+                        )[:512]
             if was_stopped and updated_wiki:
                 updated_wiki.pass2_status = "failed"
         session.commit()
@@ -2733,10 +2897,15 @@ async def execute_pass2_crawl_async(
                             and target_id in cluster_aliases_by_primary
                             and not stopped_mid
                         ):
+                            was_rate_limited_fail = "rate_limited=" in (refreshed.error_reason or "").lower() and "rate_limited=0" not in (refreshed.error_reason or "").lower()
                             for alias_id in cluster_aliases_by_primary[target_id]:
                                 alias_row = repo.get_wiki_target(alias_id)
                                 if alias_row is None:
                                     continue
+                                if was_rate_limited_fail and alias_row.candidate_url:
+                                    wait_s = host_limiter.cooldown(alias_row.candidate_url)
+                                    if wait_s > 0:
+                                        await asyncio.sleep(wait_s)
                                 try:
                                     ap_cnt, ar_cnt, af_cnt, arej_cnt, ag_counts, a_stopped = await _crawl_single_wiki_async(
                                         wiki=alias_row,

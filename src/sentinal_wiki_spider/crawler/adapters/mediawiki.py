@@ -112,7 +112,7 @@ class MediaWikiAdapter(BaseWikiAdapter):
         priority_urls = [
             build_article_url("Special:RecentChanges"),
             build_article_url("Special:AllPages"),
-            f"{script_prefix}/api.php?action=query&list=recentchanges&rcprop=title|ids|sizes|flags|user|timestamp|comment&rclimit=50&format=json",
+            f"{script_prefix}/api.php?action=query&list=recentchanges&rcprop=title|ids|sizes|flags|user|timestamp|comment&rclimit=500&format=json",
             f"{script_prefix}/api.php?action=query&list=allpages&aplimit=50&format=json",
             f"{script_prefix}/api.php?action=query&list=logevents&letype=delete&leprop=title|user|timestamp|comment|ids&lelimit=200&format=json",
         ]
@@ -231,6 +231,9 @@ class MediaWikiAdapter(BaseWikiAdapter):
                 # swarm-artifact titles & comments even after wiki admins purge the pages)
                 for ev_idx, ev in enumerate(query_obj.get("logevents") or [], 1):
                     if not isinstance(ev, dict):
+                        continue
+                    ev_action = str(ev.get("action") or "").strip().lower()
+                    if ev_action and ev_action != "delete":
                         continue
                     ev_title = str(ev.get("title") or "").strip()
                     if not ev_title:

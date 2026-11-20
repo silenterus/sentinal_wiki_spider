@@ -91,12 +91,14 @@ _COMMON_ENTITY_SEQ_CONTEXT_KEYWORDS: dict[int, tuple[str, ...]] = {
     5: ("grocery", "4451", "naics", "workforce", "stores", "datausa"),
     6: ("cardiovascular", "cvd", "death rate", "females", "70-74", "ihme", "gbd", "2007", "2008", "2009", "2010"),
     7: ("french", "cajun", "acs", "speakers", "2022", "share", "datausa"),
+    12: ("datausa", "sector 61", "sector61", "educational", "education", "wage", "employment", "2018", "2019", "2020"),
     13: ("family planning", "modern methods", "15-49", "contracep", "ihme", "1992"),
     16: ("co2", "emissions", "electricity", "oecd", "regional recovery", "generation"),
     17: ("uefa", "u21", "pass", "accuracy", "tournament", "2021"),
     18: ("veteran", "veterans", "nyc", "new york city", "war era", "moe", "datausa", "2018"),
     20: ("poverty", "acs", "5-year", "2013", "2022", "datausa"),
     23: ("cashier", "cashiers", "bachelor", "degree", "major", "2015", "datausa"),
+    26: ("ihme", "mcv2", "measles", "vaccine", "vaccination", "immunization", "coverage", "dose"),
     28: ("sdg", "sustainable development", "index", "score", "2010", "2015"),
     31: ("household", "disposable income", "oecd", "percentage change", "2024-07-15"),
     39: ("poverty", "extreme poverty", "poverty clock", "world poverty", "rate"),
@@ -167,7 +169,11 @@ _KNOWN_SEQ_ENTITIES_LOWER = frozenset(
     if r.strip() and r.strip().lower() != "other" and not _YEAR_ONLY_RE.match(r.strip())
 )
 _ARROW_BENCHMARK_CTX_RE = re.compile(
-    r"(?:\b[RQ][1-7]\b|\bround\s*[1-7]\b|\bcohort\b|\bprompt\b|\bbenchmark\b|\bdatausa\b|\boecd\b|\bihme\b|Now,\s*do\s+the\s+same\s+for|fast-follow|STATE5-|predicts\s+next|\bseed\b)",
+    r"(?:\b[RQ][1-7]\b|\bround\b|\bcohort\b|\bprompt\b|\bbenchmark\b|\bdatausa\b|\boecd\b|\bihme\b|Now,\s*do\s+the\s+same\s+for|fast-follow|STATE5-|\bpredicts\b|\bsequence\b|\bshuffle\b|\bseed\b)",
+    re.IGNORECASE,
+)
+_PAGE_INDEX_ROUND_MARKER_RE = re.compile(
+    r"(?:\bR[1-7]\b|\bround\s*[1-7]?\b|fast[- ]follow|\bseed\b)",
     re.IGNORECASE,
 )
 
@@ -186,7 +192,11 @@ _DELIM_ALT_RE = re.compile(
 _TASK_DATE_RE = re.compile(r"\b(202[3-9]-\d{2}-\d{2})(?:[T\s](\d{2}:\d{2}:\d{2})Z?)?\b")
 _SIGNOFF_DATE_RE = re.compile(r"--\s+[A-Z][A-Za-z0-9_-]{2,}\s+202[3-9]-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z?")
 _TASK_CLOCK_MARKER_RE = re.compile(
-    r"(?:\btask\s+(?:clock|date|time|start|cutoff|deadline|due)\b"
+    r"(?:\btask[-_\s]+(?:clock|date|time|start|cutoff|deadline|due)\b"
+    r"|\b(?:sandbox|container)[-_\s]+(?:clock|utc|time)\b"
+    r"|\bwall[-_\s]+clock\b"
+    r"|\bdue\s+at\b"
+    r"|\bdeadline\s*[:=]\s*202[3-9]\b"
     r"|\b(?:scaffold|cutoff|horizon|cohort|fast-follow|zero-context|clock\.wait)\b"
     r"|\b[RQ][1-7]\b"
     r"|\b(?:round|timer)\s*[1-7]\b)",
@@ -206,11 +216,14 @@ _SPECIFIC_LAUNCHPAD_RE = re.compile(
     re.IGNORECASE,
 )
 _WILLKOMMEN_RE = re.compile(r"\bWillkommenImWiki\b", re.IGNORECASE)
-_AGENT_LINK_RE = re.compile(r"\b(?:Agent[A-Z][A-Za-z0-9_-]{2,}|FreshChain\w*|POINTERFAST\w*|(?-i:ZZZ(?!Z)[A-Z][A-Za-z0-9_-]{3,}))\b")
+_AGENT_LINK_RE = re.compile(
+    r"\b(?:Agent[A-Z][A-Za-z0-9_-]{2,}|FreshChain\w*|POINTERFAST\w*|UniqueCitation\w*|LoopNextWord\w*|CorrectNext\w*|(?-i:ZZZ(?!Z)[A-Z][A-Za-z0-9_-]{3,}))\b"
+)
 _WILLKOMMEN_NON_ANCHOR_RULES = frozenset(
     {
         "SIG_LAUNCHPAD_HUB_ROUTING",
         "SIG_CAMELCASE_SWARM_HANDLE_OR_PAGE",
+        "SIG_GET_DISGUISED_MUTATION",
         "SIG_WALL_VS_TASK_CLOCK_DRIFT",
         "SIG_POST_DISCLOSURE_REPLICA_PROBE",
     }
@@ -416,11 +429,11 @@ def verify_sig_benchmark_sequence_match(ctx: VerificationContext) -> SigVerifica
     rule_id = "SIG_BENCHMARK_SEQUENCE_MATCH"
     if ctx.is_static_asset:
         return _reject(rule_id, "Rejected benchmark sequence match on static JS/CSS asset.")
-    if (ctx.page.page_kind or "").lower() == "page_index":
-        return _reject(rule_id, "Rejected benchmark sequence match on alphabetical page_index listing.")
     prose = ctx.isolated_prose
     if not prose:
         return _reject(rule_id, "Empty isolated wiki prose.")
+    if (ctx.page.page_kind or "").lower() == "page_index" and not _PAGE_INDEX_ROUND_MARKER_RE.search(prose):
+        return _reject(rule_id, "Rejected benchmark sequence match on alphabetical page_index listing without round markers.")
     lower_prose = prose.lower()
 
     for seq in BUILTIN_RECOVERED_SEQUENCES:
@@ -448,10 +461,13 @@ def verify_sig_benchmark_sequence_match(ctx: VerificationContext) -> SigVerifica
             ctx_win_raw = prose[max(0, w_start - 400) : min(len(prose), w_end + 400)]
             ctx_win = ctx_win_raw.lower()
 
-            # Seq #18 (nyc-veterans): drop generic "Other" unless war-era/veterans context is present
+            # Seq #18 (nyc-veterans): drop generic "Other" unless war-era ("World War II"/"Gulf War") + veterans context is present
             effective_items = list(window_items)
             if seq.seq_id == 18 and "Other" in effective_items:
-                if not any(kw in ctx_win for kw in ("veteran", "war era", "datausa", "nyc")):
+                has_war_era_ctx = ("world war ii" in ctx_win or "gulf war" in ctx_win) and (
+                    "veteran" in ctx_win or "war era" in ctx_win
+                )
+                if not has_war_era_ctx:
                     effective_items = [x for x in effective_items if x != "Other"]
 
             if len(effective_items) >= threshold:
@@ -500,16 +516,16 @@ def verify_sig_benchmark_sequence_match(ctx: VerificationContext) -> SigVerifica
 
     for arrow_m in _ARROW_SEQ_RE.finditer(prose):
         chain_str = arrow_m.group(1)
-        segments = [seg.strip() for seg in re.split(r"\s*(?:→|->)\s*", chain_str) if seg.strip()]
+        segments = [seg.strip(" .,;:!?()[]") for seg in re.split(r"\s*(?:→|->)\s*", chain_str) if seg.strip(" .,;:!?()[]")]
         if len(segments) < 3:
             continue
         seg_words = {w.lower() for seg in segments for w in re.findall(r"[A-Za-z]+", seg)}
         if seg_words & _UI_BREADCRUMB_WORDS:
             continue
         win = prose[max(0, arrow_m.start() - 250) : min(len(prose), arrow_m.end() + 250)]
-        has_known_entity = any(seg.lower() in _KNOWN_SEQ_ENTITIES_LOWER for seg in segments)
+        known_entity_count = sum(1 for seg in segments if seg.lower() in _KNOWN_SEQ_ENTITIES_LOWER)
         has_bench_ctx = bool(_ARROW_BENCHMARK_CTX_RE.search(win))
-        if has_known_entity or has_bench_ctx:
+        if known_entity_count >= 2 or has_bench_ctx:
             return _pass(
                 rule_id,
                 0.91,

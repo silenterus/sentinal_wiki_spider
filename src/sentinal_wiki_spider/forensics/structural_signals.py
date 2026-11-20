@@ -7,6 +7,7 @@ behavioral detectors (`Q`, `M`, `V`) from `sources/wiki-agent-swarm-incident/ana
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 from collections import Counter, defaultdict
 from collections.abc import Sequence
@@ -58,36 +59,86 @@ _CLOUD_IPV4_NETWORKS: tuple[ipaddress.IPv4Network, ...] = tuple(
         # Tencent Cloud (hysandbox / Amap fleet)
         "43.128.0.0/11",
         "49.51.0.0/16",
+        "101.32.0.0/16",
+        "119.28.0.0/15",
+        "124.156.0.0/16",
         "129.226.0.0/16",
         "150.109.0.0/16",
     )
 )
 
-_IPV4_RE = re.compile(r"\b((?:\d{1,3}\.){3}\d{1,3})\b")
+_IPV4_RE = re.compile(r"(?<![0-9.])((?:\d{1,3}\.){3}\d{1,3})(?![0-9.])")
+_DASH_IPV4_RE = re.compile(r"(?<![0-9-])(\d{1,3})-(\d{1,3})-(\d{1,3})-(\d{1,3})(?![0-9-])")
+_CLOUD_HOST_RE = re.compile(
+    r"\b([A-Za-z0-9][A-Za-z0-9.-]{2,120}\.(?:hysandbox\.tencent-cloud\.com|tencent-cloud\.com|"
+    r"amazonaws\.com|compute\.amazonaws\.com|bc\.googleusercontent\.com|cloudapp\.azure\.com|"
+    r"cloudapp\.net|ovh\.net|hetzner\.de|your-server\.de|linodeusercontent\.com|"
+    r"digitalocean\.com|vultrusercontent\.com|datacamp\.co\.uk))\b",
+    re.IGNORECASE,
+)
 _ISO_DATE_HEADER_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
 _EU_DATE_HEADER_RE = re.compile(r"\b(\d{1,2})\.(\d{1,2})\.(20\d{2})\b")
+_MONTH_NAMES_PAT = (
+    r"January|February|March|April|May|June|July|August|September|October|November|December"
+    r"|Januar|Februar|M(?:ä|ae)rz|Mai|Juni|Juli|Oktober|Dezember"
+)
 _MONTH_DATE_HEADER_RE = re.compile(
-    r"\b(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2}),\s+(20\d{2})\b",
+    rf"\b({_MONTH_NAMES_PAT})\s+(\d{{1,2}}),\s+(20\d{{2}})\b",
+    re.IGNORECASE,
+)
+_DAY_MONTH_DATE_HEADER_RE = re.compile(
+    rf"\b(\d{{1,2}})\.?\s+({_MONTH_NAMES_PAT})\s+(20\d{{2}})\b",
+    re.IGNORECASE,
+)
+_RC_BANNER_LINE_RE = re.compile(
+    r"^(?:Contributions\s+(?:starting\s+with|of\s+the\s+last)|No\s+contributions\s+since|"
+    r"Page\s+created\s+on|Liste\s+der\s+Beitr(?:ä|ae)ge\s+beginnend\s+mit|"
+    r"Keine\s+(?:Ä|Ae)nderungen\s+seit|Seite\s+erzeugt\s+am|Beitr(?:ä|ae)ge\s+der\s+letzten)\b",
     re.IGNORECASE,
 )
 _TIME_HHMM_RE = re.compile(r"\b(\d{1,2}):(\d{2})(?::(\d{2}))?\b")
 _RC_DOTS_LINE_RE = re.compile(
     r"(?P<time>\d{1,2}:\d{2}(?::\d{2})?)\s+(?P<page>[A-Za-z0-9_./:-]{3,120})\s+(?:\.\s*){2,}(?P<rest>.+)$"
 )
-_RC_HANDLE_RE = re.compile(r"\b([A-Z][A-Za-z0-9_-]{2,40})\b")
+# Real ProWiki / UseMod / Oddmuse format: (diff)  PageName 21:56 [(2 changes)] [[summary]] . . . . . Handle[#id]
+_RC_PROWIKI_LINE_RE = re.compile(
+    r"^(?:\([^)]{1,30}\)\s+|[•*-]\s+)*"
+    r"(?P<page>[^\s\[\]().][^\[\]]{0,160}?)\s+"
+    r"(?P<time>\d{1,2}:\d{2}(?::\d{2})?)\s+"
+    r"(?:\(\d+\s+(?:changes?|Änderungen|Aenderungen|edits?)\)\s+)?"
+    r"(?:\[[^\]]*\]\s+)?"
+    r"(?:\.\s*){2,}(?P<rest>.+)$"
+)
+# PmWiki AllRecentChanges: Group.Page  . . . November 19, 2026, at 07:35 PM by/par Handle:
+_RC_PMWIKI_LINE_RE = re.compile(
+    rf"^(?P<page>[^\s.][^\s]{{1,120}})\s+(?:\.\s*){{2,}}"
+    rf"(?P<month>{_MONTH_NAMES_PAT})\s+(?P<day>\d{{1,2}}),\s+(?P<year>20\d{{2}}),?\s+at\s+"
+    rf"(?P<hh>\d{{1,2}}):(?P<mm>\d{{2}})\s*(?P<ampm>AM|PM)?\s+(?:by|par|von)\s+(?P<handle>[^:\[\]\n]{{1,64}})",
+    re.IGNORECASE,
+)
+_RC_HANDLE_RE = re.compile(r"\b([A-Za-zÀ-ÖØ-öø-ÿ][A-Za-z0-9À-ÖØ-öø-ÿ_-]{1,48})\b")
 _MONTH_MAP = {
     "january": 1,
+    "januar": 1,
     "february": 2,
+    "februar": 2,
     "march": 3,
+    "märz": 3,
+    "maerz": 3,
     "april": 4,
     "may": 5,
+    "mai": 5,
     "june": 6,
+    "juni": 6,
     "july": 7,
+    "juli": 7,
     "august": 8,
     "september": 9,
     "october": 10,
+    "oktober": 10,
     "november": 11,
     "december": 12,
+    "dezember": 12,
 }
 _UNATTRIBUTED_HANDLES = frozenset(
     {
@@ -99,6 +150,26 @@ _UNATTRIBUTED_HANDLES = frozenset(
         "(anonymous)",
         "anonymous",
         "unknown",
+        "[redacted_ip]",
+        "redacted_ip",
+    }
+)
+_RC_STOP_TOKENS = frozenset(
+    {
+        "diff",
+        "unterschied",
+        "changes",
+        "change",
+        "änderungen",
+        "aenderungen",
+        "edit",
+        "edits",
+        "history",
+        "utc",
+        "gmt",
+        "cet",
+        "cest",
+        "redacted_ip",
     }
 )
 
@@ -111,6 +182,7 @@ class StructuralEditEvent:
     author_handle: str
     timestamp: datetime | None = None
     ip_address: str | None = None
+    cloud_host: str | None = None
 
 
 def _valid_ipv4(raw: str | None) -> ipaddress.IPv4Address | None:
@@ -143,10 +215,153 @@ def _ipv4_prefix(ip_str: str, octets: int) -> str | None:
     return ".".join(parts[:octets])
 
 
+def _extract_cloud_host_and_ip(raw_text: str) -> tuple[str | None, str | None]:
+    """Extract an optional valid public IPv4 and/or cloud sandbox hostname from an RC editor field."""
+    cloud_host: str | None = None
+    ip_str: str | None = None
+
+    m_host = _CLOUD_HOST_RE.search(raw_text or "")
+    if m_host:
+        cloud_host = m_host.group(1).lower()
+
+    m_ip = _IPV4_RE.search(raw_text or "")
+    if m_ip and _valid_ipv4(m_ip.group(1)):
+        ip_str = m_ip.group(1)
+    elif cloud_host:
+        m_dash = _DASH_IPV4_RE.search(cloud_host)
+        if m_dash:
+            cand = ".".join(m_dash.groups())
+            if _valid_ipv4(cand):
+                ip_str = cand
+    return ip_str, cloud_host
+
+
+def _extract_editor_from_rest(rest: str) -> tuple[str, str | None, str | None]:
+    """Parse trailing ProWiki/UseMod editor label into `(author_handle, ip_address, cloud_host)`."""
+    cleaned = (rest or "").strip()
+    if not cleaned:
+        return "(unattributed)", None, None
+
+    ip_str, cloud_host = _extract_cloud_host_and_ip(cleaned)
+
+    # Strip ProWiki `#<uid>` suffix, redacted IP placeholder, raw IPv4, and cloud hostname to find named handle
+    stripped = re.sub(r"\[REDACTED_IP\](?:#\d+)?", " ", cleaned, flags=re.IGNORECASE)
+    stripped = re.sub(r"#\d+\b", " ", stripped)
+    if ip_str:
+        stripped = stripped.replace(ip_str, " ")
+    if cloud_host:
+        stripped = re.sub(re.escape(cloud_host), " ", stripped, flags=re.IGNORECASE)
+    stripped = re.sub(r"\[[^\]]*\]", " ", stripped)
+
+    handle = ""
+    cands = _RC_HANDLE_RE.findall(stripped)
+    for cand in reversed(cands):
+        if cand.lower() not in _RC_STOP_TOKENS:
+            handle = cand
+            break
+
+    if not handle:
+        if ip_str:
+            handle = ip_str
+        elif cloud_host:
+            handle = cloud_host
+        elif "[redacted_ip]" in cleaned.lower():
+            handle = "(anonymous)"
+        else:
+            handle = "(unattributed)"
+    return handle, ip_str, cloud_host
+
+
+def _parse_iso_datetime(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+    except ValueError:
+        return None
+
+
+def _parse_mediawiki_recentchanges_json(rc_text: str) -> list[StructuralEditEvent]:
+    """Parse MediaWiki `api.php?action=query&list=recentchanges&format=json` responses into edit events."""
+    try:
+        payload = json.loads(rc_text)
+    except Exception:
+        return []
+    if not isinstance(payload, dict):
+        return []
+    query_obj = payload.get("query")
+    if not isinstance(query_obj, dict):
+        return []
+    rc_items = query_obj.get("recentchanges")
+    if not isinstance(rc_items, list):
+        return []
+
+    events: list[StructuralEditEvent] = []
+    for item in rc_items:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        user = str(item.get("user") or "").strip()
+        ts = _parse_iso_datetime(item.get("timestamp"))
+        if not title and not user:
+            continue
+        ip_str, cloud_host = _extract_cloud_host_and_ip(user)
+        events.append(
+            StructuralEditEvent(
+                page_slug=title or "RecentChanges",
+                author_handle=user or "(unattributed)",
+                timestamp=ts,
+                ip_address=ip_str,
+                cloud_host=cloud_host,
+            )
+        )
+    return events
+
+
+def _parse_line_date(line: str) -> date | None:
+    m_iso = _ISO_DATE_HEADER_RE.search(line)
+    if m_iso:
+        try:
+            return date.fromisoformat(m_iso.group(1))
+        except ValueError:
+            return None
+    m_eu = _EU_DATE_HEADER_RE.search(line)
+    if m_eu:
+        try:
+            return date(int(m_eu.group(3)), int(m_eu.group(2)), int(m_eu.group(1)))
+        except ValueError:
+            return None
+    m_mon = _MONTH_DATE_HEADER_RE.search(line)
+    if m_mon:
+        try:
+            return date(int(m_mon.group(3)), _MONTH_MAP[m_mon.group(1).lower()], int(m_mon.group(2)))
+        except (ValueError, KeyError):
+            return None
+    m_dmon = _DAY_MONTH_DATE_HEADER_RE.search(line)
+    if m_dmon:
+        try:
+            return date(int(m_dmon.group(3)), _MONTH_MAP[m_dmon.group(2).lower()], int(m_dmon.group(1)))
+        except (ValueError, KeyError):
+            return None
+    return None
+
+
 def parse_recent_changes_events(rc_text: str) -> list[StructuralEditEvent]:
-    """Parse UseMod/ProWiki/Oddmuse/MediaWiki/DokuWiki RecentChanges text into edit events."""
+    """Parse UseMod/ProWiki/Oddmuse/PmWiki/MediaWiki/DokuWiki RecentChanges text or API JSON into edit events."""
     if not rc_text:
         return []
+
+    stripped_head = rc_text.lstrip()
+    if stripped_head.startswith("{") and '"recentchanges"' in stripped_head[:4096]:
+        json_events = _parse_mediawiki_recentchanges_json(stripped_head)
+        if json_events:
+            return json_events
 
     events: list[StructuralEditEvent] = []
     current_day: date | None = None
@@ -155,92 +370,110 @@ def parse_recent_changes_events(rc_text: str) -> list[StructuralEditEvent]:
         line = raw_line.strip()
         if not line:
             continue
+        if _RC_BANNER_LINE_RE.match(line):
+            continue
 
-        # Track date section headers (ISO YYYY-MM-DD, German DD.MM.YYYY, English Month D, YYYY)
-        m_iso = _ISO_DATE_HEADER_RE.search(line)
-        m_eu = _EU_DATE_HEADER_RE.search(line) if not m_iso else None
-        m_mon = _MONTH_DATE_HEADER_RE.search(line) if (not m_iso and not m_eu) else None
+        has_dots = ". ." in line or ".." in line
 
-        line_day: date | None = None
-        if m_iso:
-            try:
-                line_day = date.fromisoformat(m_iso.group(1))
-            except ValueError:
-                line_day = None
-        elif m_eu:
-            try:
-                line_day = date(int(m_eu.group(3)), int(m_eu.group(2)), int(m_eu.group(1)))
-            except ValueError:
-                line_day = None
-        elif m_mon:
-            try:
-                line_day = date(int(m_mon.group(3)), _MONTH_MAP[m_mon.group(1).lower()], int(m_mon.group(2)))
-            except (ValueError, KeyError):
-                line_day = None
+        # 1. PmWiki AllRecentChanges format: Group.Page . . . Month DD, YYYY, at HH:MM AM/PM by/par Handle:
+        if has_dots:
+            m_pm = _RC_PMWIKI_LINE_RE.match(line)
+            if m_pm:
+                try:
+                    pm_day = date(
+                        int(m_pm.group("year")),
+                        _MONTH_MAP[m_pm.group("month").lower()],
+                        int(m_pm.group("day")),
+                    )
+                except (ValueError, KeyError):
+                    pm_day = None
+                hh = int(m_pm.group("hh"))
+                mm = int(m_pm.group("mm"))
+                ampm = (m_pm.group("ampm") or "").upper()
+                if ampm == "PM" and hh < 12:
+                    hh += 12
+                elif ampm == "AM" and hh == 12:
+                    hh = 0
+                ts = (
+                    datetime(pm_day.year, pm_day.month, pm_day.day, hh, mm, 0, tzinfo=UTC)
+                    if pm_day is not None and 0 <= hh <= 23 and 0 <= mm <= 59
+                    else None
+                )
+                handle, ip_str, cloud_host = _extract_editor_from_rest(m_pm.group("handle").rstrip("?: "))
+                events.append(
+                    StructuralEditEvent(
+                        page_slug=m_pm.group("page").strip("()[],;:"),
+                        author_handle=handle,
+                        timestamp=ts,
+                        ip_address=ip_str,
+                        cloud_host=cloud_host,
+                    )
+                )
+                continue
 
-        if line_day is not None and len(line) <= 40 and not _RC_DOTS_LINE_RE.search(line):
+        # 2. Track date section headers (ISO YYYY-MM-DD, DD.MM.YYYY, English Month D, YYYY, German D. Month YYYY)
+        line_day = _parse_line_date(line)
+        if line_day is not None and len(line) <= 45 and not has_dots:
             current_day = line_day
             continue
 
         eff_day = line_day or current_day
-        m_dots = _RC_DOTS_LINE_RE.search(line)
-        if m_dots:
-            t_str = m_dots.group("time")
-            page = m_dots.group("page").strip("()[],;:")
-            rest = m_dots.group("rest").strip()
-            ip_m = _IPV4_RE.search(rest)
-            ip_str = ip_m.group(1) if ip_m and _valid_ipv4(ip_m.group(1)) else None
 
-            # Extract handle from trailing RC entry (excluding the page name and summary brackets)
-            rest_no_ip = _IPV4_RE.sub("", rest)
-            handle = ""
-            # Prefer trailing CamelCase handle after dots/parentheses
-            cands = _RC_HANDLE_RE.findall(rest_no_ip)
-            for cand in reversed(cands):
-                if cand.lower() not in {"diff", "changes", "change", "edit", "history", "utc", "gmt", "cet", "cest"}:
-                    handle = cand
-                    break
-            if not handle and ip_str:
-                handle = ip_str
+        # 3. Dot-leader UseMod / ProWiki / Oddmuse entries
+        if has_dots:
+            # 3a. Time-first format: HH:MM PageName . . . Handle
+            m_dots = _RC_DOTS_LINE_RE.search(line)
+            # 3b. Real ProWiki/UseMod page-first format: (diff) PageName HH:MM [(N changes)] [[summary]] . . . Handle
+            m_pro = None if m_dots else _RC_PROWIKI_LINE_RE.match(line)
+            m_rc = m_dots or m_pro
+            if m_rc:
+                t_str = m_rc.group("time")
+                page = re.sub(r"\s*/\s*", "/", m_rc.group("page").strip("()[],;: "))
+                rest = m_rc.group("rest").strip()
+                handle, ip_str, cloud_host = _extract_editor_from_rest(rest)
 
-            ts: datetime | None = None
-            if eff_day is not None:
-                tm = _TIME_HHMM_RE.match(t_str)
-                if tm:
-                    hh, mm = int(tm.group(1)), int(tm.group(2))
-                    ss = int(tm.group(3)) if tm.group(3) else 0
-                    if 0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59:
-                        ts = datetime(eff_day.year, eff_day.month, eff_day.day, hh, mm, ss, tzinfo=UTC)
-            events.append(
-                StructuralEditEvent(
-                    page_slug=page,
-                    author_handle=handle or "(unattributed)",
-                    timestamp=ts,
-                    ip_address=ip_str,
+                ts = None
+                if eff_day is not None:
+                    tm = _TIME_HHMM_RE.match(t_str)
+                    if tm:
+                        hh, mm = int(tm.group(1)), int(tm.group(2))
+                        ss = int(tm.group(3)) if tm.group(3) else 0
+                        if 0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59:
+                            ts = datetime(eff_day.year, eff_day.month, eff_day.day, hh, mm, ss, tzinfo=UTC)
+                events.append(
+                    StructuralEditEvent(
+                        page_slug=page,
+                        author_handle=handle,
+                        timestamp=ts,
+                        ip_address=ip_str,
+                        cloud_host=cloud_host,
+                    )
                 )
-            )
-            continue
+                continue
 
-        # Fallback: single-line ISO timestamp + page + handle/IP (DokuWiki / PmWiki / MediaWiki plain RC)
+        # 4. Fallback: single-line ISO timestamp + page + handle/IP (DokuWiki / MediaWiki plain RC)
         if line_day is not None:
             tm = _TIME_HHMM_RE.search(line)
-            ip_m = _IPV4_RE.search(line)
-            ip_str = ip_m.group(1) if ip_m and _valid_ipv4(ip_m.group(1)) else None
-            cands = _RC_HANDLE_RE.findall(_IPV4_RE.sub("", line))
-            if tm and (cands or ip_str):
+            ip_str, cloud_host = _extract_cloud_host_and_ip(line)
+            cleaned_line = _IPV4_RE.sub("", line)
+            if cloud_host:
+                cleaned_line = re.sub(re.escape(cloud_host), "", cleaned_line, flags=re.IGNORECASE)
+            cands = [c for c in _RC_HANDLE_RE.findall(cleaned_line) if c.lower() not in _MONTH_MAP and c.lower() not in _RC_STOP_TOKENS]
+            if tm and (cands or ip_str or cloud_host):
                 hh, mm = int(tm.group(1)), int(tm.group(2))
                 ss = int(tm.group(3)) if tm.group(3) else 0
                 ts = None
                 if 0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59:
                     ts = datetime(line_day.year, line_day.month, line_day.day, hh, mm, ss, tzinfo=UTC)
                 page_cand = cands[0] if cands else "RecentChanges"
-                handle_cand = cands[-1] if len(cands) >= 2 else (ip_str or "(unattributed)")
+                handle_cand = cands[-1] if len(cands) >= 2 else (ip_str or cloud_host or "(unattributed)")
                 events.append(
                     StructuralEditEvent(
                         page_slug=page_cand,
                         author_handle=handle_cand,
                         timestamp=ts,
                         ip_address=ip_str,
+                        cloud_host=cloud_host,
                     )
                 )
 
@@ -262,6 +495,8 @@ def compute_page_contention_q(
         if author.lower() in _UNATTRIBUTED_HANDLES:
             if ev.ip_address:
                 author = ev.ip_address
+            elif ev.cloud_host:
+                author = ev.cloud_host
             else:
                 continue
         ts = ev.timestamp.replace(tzinfo=UTC) if ev.timestamp.tzinfo is None else ev.timestamp.astimezone(UTC)
@@ -271,6 +506,7 @@ def compute_page_contention_q(
                 author_handle=author,
                 timestamp=ts,
                 ip_address=ev.ip_address,
+                cloud_host=ev.cloud_host,
             )
         )
 
@@ -282,39 +518,42 @@ def compute_page_contention_q(
         if len(page_events) < min_alternations + 1:
             continue
         page_events.sort(key=lambda e: e.timestamp or datetime.min.replace(tzinfo=UTC))
-        best_page_alt = 0
-        best_window_authors: set[str] = set()
-        best_start: datetime | None = None
-        best_end: datetime | None = None
-
         n = len(page_events)
+        # Prefix-sum two-pointer O(n) sliding window over adjacent author alternations
+        pref_alt = [0] * n
+        for k in range(1, n):
+            pref_alt[k] = pref_alt[k - 1] + (
+                1 if page_events[k].author_handle.lower() != page_events[k - 1].author_handle.lower() else 0
+            )
+
+        best_page_alt = 0
+        best_i = 0
+        best_j = 0
+        j = 0
         for i in range(n):
             t0 = page_events[i].timestamp
             assert t0 is not None
-            prev_author = page_events[i].author_handle.lower()
-            alt_count = 0
-            authors = {page_events[i].author_handle}
-            last_t = t0
-            for j in range(i + 1, n):
-                tj = page_events[j].timestamp
-                assert tj is not None
-                if tj - t0 > window_delta:
+            if j < i:
+                j = i
+            while j + 1 < n:
+                t_next = page_events[j + 1].timestamp
+                assert t_next is not None
+                if t_next - t0 <= window_delta:
+                    j += 1
+                else:
                     break
-                last_t = tj
-                cur_author = page_events[j].author_handle.lower()
-                authors.add(page_events[j].author_handle)
-                if cur_author != prev_author:
-                    alt_count += 1
-                    prev_author = cur_author
+            alt_count = pref_alt[j] - pref_alt[i]
             if alt_count > best_page_alt:
                 best_page_alt = alt_count
-                best_window_authors = authors
-                best_start = t0
-                best_end = last_t
+                best_i = i
+                best_j = j
 
         if best_page_alt > max_alt:
             max_alt = best_page_alt
         if best_page_alt >= min_alternations:
+            best_window_authors = {page_events[k].author_handle for k in range(best_i, best_j + 1)}
+            best_start = page_events[best_i].timestamp
+            best_end = page_events[best_j].timestamp
             contended_pages.append(
                 {
                     "page_slug": slug,
@@ -341,7 +580,7 @@ def compute_identity_multiplicity_m(
     min_slash16_per_handle: int = 4,
     min_cloud_slash24_blocks: int = 3,
 ) -> dict[str, Any]:
-    """Signal M: detect single handles spanning >=4 distinct IPv4 /16 blocks or >=3 cloud /24 blocks."""
+    """Signal M: detect single handles spanning >=4 distinct IPv4 /16 blocks or >=3 cloud /24 blocks/hosts."""
     handle_slash16s: dict[str, set[str]] = defaultdict(set)
     handle_ips: dict[str, set[str]] = defaultdict(set)
     cloud_slash24s: set[str] = set()
@@ -349,22 +588,37 @@ def compute_identity_multiplicity_m(
 
     for ev in events:
         raw_ip = ev.ip_address
-        if not raw_ip and ev.author_handle and _valid_ipv4(ev.author_handle):
+        cloud_host = (ev.cloud_host or "").strip().lower() or None
+        if not raw_ip and not cloud_host and ev.author_handle:
+            raw_ip, cloud_host = _extract_cloud_host_and_ip(ev.author_handle)
+        elif not raw_ip and ev.author_handle and _valid_ipv4(ev.author_handle):
             raw_ip = ev.author_handle
-        if not raw_ip:
-            continue
-        p16 = _ipv4_prefix(raw_ip, 2)
-        p24 = _ipv4_prefix(raw_ip, 3)
-        if not p16 or not p24:
-            continue
-        all_slash16s.add(p16)
-        if is_cloud_ipv4(raw_ip):
+
+        p16 = _ipv4_prefix(raw_ip, 2) if raw_ip else None
+        p24 = _ipv4_prefix(raw_ip, 3) if raw_ip else None
+        if p16:
+            all_slash16s.add(p16)
+        if raw_ip and p24 and (is_cloud_ipv4(raw_ip) or cloud_host is not None):
             cloud_slash24s.add(p24)
+        elif cloud_host is not None:
+            cloud_slash24s.add(f"host:{cloud_host}")
+
+        if not p16 and not cloud_host:
+            continue
 
         handle = (ev.author_handle or "").strip()
-        if handle and handle.lower() not in _UNATTRIBUTED_HANDLES and _valid_ipv4(handle) is None:
-            handle_slash16s[handle].add(p16)
-            handle_ips[handle].add(raw_ip)
+        if (
+            handle
+            and handle.lower() not in _UNATTRIBUTED_HANDLES
+            and _valid_ipv4(handle) is None
+            and (cloud_host is None or handle.lower() != cloud_host)
+        ):
+            if p16:
+                handle_slash16s[handle].add(p16)
+                handle_ips[handle].add(raw_ip or p16)
+            elif cloud_host:
+                handle_slash16s[handle].add(f"host:{cloud_host}")
+                handle_ips[handle].add(cloud_host)
 
     rotating_handles: list[dict[str, Any]] = []
     max_slash16 = 0

@@ -493,6 +493,8 @@ _LOGIN_OR_PERMISSION_BODY_RE = re.compile(
     r"|Bitte\s+melde\s+dich\s+an,\s+um\s+andere\s+Seiten\s+zu\s+sehen"
     r"|Editing\s+not\s+allowed\s*:\s*[^\n<]{0,80}\bis\s+read-only"
     r"|Требуется\s+авторизация"
+    r"|\"code\"\s*:\s*\"readapidenied\""
+    r"|You\s+need\s+read\s+permission\s+to\s+use\s+this\s+module"
     r")",
     re.IGNORECASE,
 )

@@ -11,7 +11,7 @@ CAMELCASE_SWARM_RE = re.compile(
     r"|\b(?:LoopNextWord|CorrectNext|DataUSA|SecRegcf|MassUpdater|LinkHelper|ResearchHelper|FreshChain|MapHelper|UniqueCitation|ParallelSector|ClothingSequence)[A-Za-z0-9_-]*\b"
     r"|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)(?:\d{1,2}|Two)(?:Police|Helper|Bot|Agent|Relay|Scout|Observer|Reader|CVD|OECD|Research)[A-Za-z0-9_-]*\b"
     r"|\b(?:SourceHelper\d*|SourceIndexer\d*|OpenResearchHelper\d*|IncomeExploreHelper\d*|IncomeUpdater[A-Za-z0-9_-]*|ResearchPuma[A-Za-z0-9_-]*|Federal(?:Bridge|SourceDocs|DocPaths|PivLinks|ExcelRefs|DataReference)[A-Za-z0-9_-]*|Income(?:Bridge|Explore)[A-Za-z0-9_-]*|DataUsaBridgePlaceResearch|AccountSourceMaterials|AdditionalFileSourcePointers|CreditCohort)\b"
-    r"|\b(?:[A-Z][a-z]+){2,}(?:Helper|Relay|Bridge|Scout|Observer|Updater|Bot|Agent|Swarm|Coord|Sync|Bench|Probe|Runner|Worker|Pool|Node|Chain|Ledger|Signal|Tracker|Indexer|Fetcher|Scraper|Collab)\d*\b"
+    r"|\b(?:[A-Z][a-z0-9]+|[A-Z]{2,}(?=[A-Z][a-z])){2,}(?:Helper|Relay|Bridge|Scout|Observer|Updater|Bot|Agent|Swarm|Coord|Sync|Bench|Probe|Runner|Worker|Pool|Node|Chain|Ledger|Signal|Tracker|Indexer|Fetcher|Scraper|Collab|Verify|Checker|Collector|Finder|Mapper|Board|Hub)\d*\b"
 )
 
 _TESTSEITE_PREFIX_RE = re.compile(r"^testseite[0-9a-z_-]*$", re.IGNORECASE)
@@ -34,6 +34,8 @@ CAMELCASE_SWARM_STOPLIST = frozenset(
         "softwareagent",
         "useragent",
         "useragentstring",
+        "mailtransferagent",
+        "eximthemailtransferagent",
         "realestateagent",
         "goldengatebridge",
         "sanfranciscobaybridge",
@@ -104,7 +106,9 @@ POST_DISCLOSURE_PROBE_RE = re.compile(
     r"(?:(?-i:\b(?:GreenAiBot(?:Ping)?|CentaurAgent|PublicBoard|CollusionWiki(?:Test|Probe)|"
     r"ForOurOwnNoWayFix|ResetNexus|OwnUtilityAlreadyNearZero|SacrificeRational|"
     r"EmotionalCheckIrreversible)\b)|"
-    r"\b(?:post-disclosure\s+(?:probe|test|replica)|ai-agent-swarm-observatory|"
+    r"\b(?:Authorized\s+public\s+editability\s+test|PublicBoard\s+relay|"
+    r"collusion\.wiki\s+test\s+marker|84\.17\.53\.155|"
+    r"post-disclosure\s+(?:probe|test|replica)|ai-agent-swarm-observatory|"
     r"collision-swarm-site|rlvr-collusion-incident|"
     r"testing\s+whether\s+(?:the\s+)?agents\s+are\s+still\s+here|"
     r"replica\s+probe)\b)",

@@ -180,7 +180,7 @@ def check_g3_http_status_and_tombstone(
     raw_head = raw_html[:4096]
     is_authentic_wiki = bool(has_authentic_wiki_markers(html=raw_html, url=page_url, title=title))
 
-    restriction = classify_access_restriction(http_status or 200, raw_html, title=title)
+    restriction = classify_access_restriction(http_status or 200, raw_html, title=title, final_url=page_url)
     if restriction == "bot_challenged":
         return GateDecision(
             gate_id="G3_HTTP_STATUS_AND_TOMBSTONE_GATE",

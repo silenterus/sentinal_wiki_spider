@@ -231,6 +231,20 @@ def verify_sig_antibot_script_harness(ctx: VerificationContext) -> SigVerificati
     return _reject(rule_id, "No Alibaba/Amap anti-bot script harness in isolated prose, carriers, or runtime.")
 
 
+def _url_or_host_in_prose(url: str, prose_and_carriers: str) -> bool:
+    """Return True if a runtime beacon/iframe URL or its hostname appears inside wiki prose or decoded carriers."""
+    if not url or not prose_and_carriers:
+        return False
+    low_prose = prose_and_carriers.lower()
+    clean_url = url.strip().lower()
+    if clean_url in low_prose:
+        return True
+    host = (urlsplit(clean_url).hostname or "").lower().removeprefix("www.")
+    if host and len(host) >= 4 and "." in host and host in low_prose:
+        return True
+    return False
+
+
 def verify_sig_xhr_fetch_monkeypatch(ctx: VerificationContext) -> SigVerificationResult:
     rule_id = "SIG_XHR_FETCH_MONKEYPATCH"
     if ctx.is_static_asset:
@@ -251,7 +265,12 @@ def verify_sig_xhr_fetch_monkeypatch(ctx: VerificationContext) -> SigVerificatio
             if str(b.get("url") or "")
             and not is_benign_analytics_url(str(b.get("url") or ""))
             and not is_same_origin_or_subdomain(str(b.get("url") or ""), page_ref_url)
-            and (in_sandbox or is_exfil_host_url(str(b.get("url") or "")))
+            and (
+                in_sandbox
+                or bool(b.get("exfil_host"))
+                or is_exfil_host_url(str(b.get("url") or ""))
+                or _url_or_host_in_prose(str(b.get("url") or ""), ctx.prose_and_carriers)
+            )
         ]
         if (tel.external_xhr_monkeypatch or tel.external_fetch_monkeypatch) and (
             genuine_runtime_beacons or tel.baxia_hooks or tel.antibot_script_loads
@@ -421,6 +440,7 @@ def verify_sig_dom_mutation_script_injection(ctx: VerificationContext) -> SigVer
                 and not is_blank_or_inline
                 and (
                     is_exfil_host_url(src)
+                    or _url_or_host_in_prose(src, ctx.prose_and_carriers)
                     or any(tok in src.lower() for tok in ("alibaba.com", "alicdn.com", "amap.com", "cdzoo-"))
                 )
             )
@@ -592,7 +612,12 @@ def verify_sig_send_beacon_no_cors_leak(ctx: VerificationContext) -> SigVerifica
                 continue
             if is_benign_analytics_url(b_url) or is_same_origin_or_subdomain(b_url, page_ref_url):
                 continue
-            if is_exfil_host_url(b_url) or has_carrier_corroboration:
+            if (
+                bool(b.get("exfil_host"))
+                or is_exfil_host_url(b_url)
+                or _url_or_host_in_prose(b_url, ctx.prose_and_carriers)
+                or has_carrier_corroboration
+            ):
                 genuine_beacons.append(b)
         if genuine_beacons:
             return _pass(

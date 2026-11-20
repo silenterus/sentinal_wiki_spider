@@ -510,7 +510,7 @@ SIGNATURE_RULES: list[SignatureRule] = [
         severity="medium",
         base_confidence=0.78,
         wiki_tier="Tier A: Direct Wiki Swarm Collusion",
-        description="Matches characteristic swarm handle or wiki page naming patterns (Agent*, OpenAI*, WillkommenImWiki, MonthDay cohort prefixes).",
+        description="Matches characteristic swarm handle or wiki page naming patterns (Agent*, OpenAI*, MonthDay cohort prefixes, Federal/SourceHelper staging pages).",
         custom_matcher=_match_camelcase_handle_or_page,
     ),
     SignatureRule(
@@ -999,7 +999,7 @@ def evaluate_signatures(
     is_non_wiki_app: bool = False,
     is_static_asset: bool = False,
 ) -> list[FindingMatch]:
-    """Evaluate all 38 signature rules across the 5 rule families against text, URL, and context.
+    """Evaluate all 39 signature rules across the 5 rule families against text, URL, and context.
 
     When `verify_semantics=True`, each candidate hit is filtered inline through the Stage 4
     per-rule semantic verifiers (`forensics/sig_verifiers/`) so false positives are dropped

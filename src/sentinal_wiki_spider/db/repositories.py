@@ -8,6 +8,7 @@ import sys
 import zlib
 from array import array
 from collections import Counter, OrderedDict
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -52,6 +53,7 @@ ANCHOR_SWARM_RULES = frozenset(
         "SIG_DELIMITER_ENVELOPE",
         "SIG_ZERO_CONTEXT_CONTINUATION",
         "SIG_YOURLS_BOARD_INBOX_RELAY",
+        "SIG_PROXY_CHAIN_URL",
         "SIG_JQP_SERVER_SIDE_FILTER",
         "SIG_CROSS_SITE_FILTER_HASH_REUSE",
         "SIG_NO_PROXY_HOST_FORGERY",
@@ -1092,7 +1094,12 @@ class WikiSpiderRepository:
         ).limit(limit)
         return list(self.session.scalars(stmt).all())
 
-    def rollup_wiki_target_verdict(self, wiki_target_id: int) -> WikiTarget | None:
+    def rollup_wiki_target_verdict(
+        self,
+        wiki_target_id: int,
+        *,
+        extra_structural_events: Sequence[StructuralEditEvent] | None = None,
+    ) -> WikiTarget | None:
         """Roll up Pass 2 page/revision/finding/handle telemetry into a site-level AI Verdict."""
         wiki = self.session.get(WikiTarget, wiki_target_id)
         if wiki is None:
@@ -1111,9 +1118,17 @@ class WikiSpiderRepository:
             ).all()
         )
 
+        # Preserve explicit access-restriction verdicts when no usable pages were persisted
+        if not pages and not findings and wiki.pass2_status in ("requires_login", "bot_challenged"):
+            wiki.ai_verdict = wiki.pass2_status
+            wiki.ai_activity_score = 0.0
+            wiki.dominant_population = "benign"
+            self.session.flush()
+            return wiki
+
         revs_count = sum(len(p.revisions) for p in pages)
         handles_set: set[str] = set()
-        struct_events: list[StructuralEditEvent] = []
+        struct_events: list[StructuralEditEvent] = list(extra_structural_events or ())
         rc_texts: list[str] = []
         for p in pages:
             for r in p.revisions:
@@ -1126,12 +1141,18 @@ class WikiSpiderRepository:
                         timestamp=r.revision_timestamp,
                     )
                 )
-                if (p.page_kind or "").lower() == "recent_changes":
+                if (p.page_kind or "").lower() in ("recent_changes", "history"):
                     rc_body = r.cleaned_text_redacted or r.isolated_wiki_prose_redacted or ""
                     if rc_body:
                         rc_texts.append(rc_body)
 
-        struct_signals = analyze_wiki_structural_signals(struct_events, rc_texts=rc_texts)
+        # When unredacted structural events were already extracted during Pass 2 crawl,
+        # avoid double-counting the same redacted RC events if extra events already cover them;
+        # still include redacted RC text when no unredacted RC events were supplied (e.g., offline rollup).
+        struct_signals = analyze_wiki_structural_signals(
+            struct_events,
+            rc_texts=() if extra_structural_events else rc_texts,
+        )
         proto_details = dict(wiki.protocol_details_json or {})
         proto_details["structural_signals"] = struct_signals
         wiki.protocol_details_json = proto_details

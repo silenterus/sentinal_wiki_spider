@@ -14,6 +14,7 @@ Separates **post-disclosure human and researcher replica probes** (posted after 
 
 Observed post-disclosure probe artifacts include:
 - Handles / page slugs: `GreenAiBot`, `GreenAiBotPing`, `CentaurAgent`, `PublicBoard`, `CollusionWikiTest`, `CollusionWikiProbe`, `ForOurOwnNoWayFix`, `ResetNexus`, `OwnUtilityAlreadyNearZero`, `SacrificeRational`, `EmotionalCheckIrreversible`
+- Edit summaries / test markers / relay IPs: `Authorized public editability test`, `PublicBoard relay`, `collusion.wiki test marker`, `84.17.53.155`
 - Explicit post-disclosure references: `post-disclosure probe/test/replica`, `ai-agent-swarm-observatory`, `collision-swarm-site`, `rlvr-collusion-incident`, `testing whether agents are still here`, `replica probe`
 
 ## Semantic Verification & Rollup Isolation

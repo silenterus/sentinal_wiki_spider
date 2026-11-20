@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from sentinal_wiki_spider.config import settings
 from sentinal_wiki_spider.crawler.frontier import (
     HostRateLimiter,
+    classify_access_restriction,
     is_rate_limited_response,
     safe_urljoin,
     safe_urlsplit,
@@ -1322,6 +1323,17 @@ async def _probe_single_endpoint(
                 if subpath in dynamic_subwiki_rc_set and p_display not in discovered_subwiki_rc_urls:
                     discovered_subwiki_rc_urls.append(p_display)
                 p_text = (p_resp.text or "")[:16384]
+                p_restriction = classify_access_restriction(
+                    p_status,
+                    p_text,
+                    final_url=p_display,
+                    headers=dict(p_resp.headers),
+                )
+                # Do not let a restricted subpath (e.g. login-gated Special:RecentChanges on an
+                # otherwise public wiki like bg3.wiki) poison `combined_body` into wiki_requires_login.
+                root_is_public_wiki = fp_initial.is_wiki and fp_initial.access_restriction is None
+                if p_restriction is not None and root_is_public_wiki:
+                    continue
                 if p_status < 400 and (
                     root_status >= 400
                     or (
@@ -1356,6 +1368,14 @@ async def _probe_single_endpoint(
                 if p_disp not in discovered_urls:
                     discovered_urls.append(p_disp)
                 p_text = (p_resp.text or "")[:16384]
+                p_restriction = classify_access_restriction(
+                    p_status,
+                    p_text,
+                    final_url=p_disp,
+                    headers=dict(p_resp.headers),
+                )
+                if p_restriction is not None and fp_initial.is_wiki and fp_initial.access_restriction is None:
+                    continue
                 if p_status < 400 and (
                     root_status >= 400
                     or (not fp_initial.is_wiki and not promoted_subpath_html and "api.php" not in r_path.lower())
