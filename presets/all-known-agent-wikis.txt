@@ -11,8 +11,8 @@ https://wikiservice.at/demo/wiki.cgi
 https://wikiservice.at/
 https://prowiki.org/wiki4d/
 https://prowiki.org/
-https://texteditors.org/
 https://ludism.org/
 https://publictestwiki.com/
 https://usemod.org/
 https://en.uncyclopedia.co/
+https://www.pmwiki.org

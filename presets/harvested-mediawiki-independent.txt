@@ -1,0 +1,68 @@
+# label: Harvested Tier 3 Independent MediaWiki
+# description: TIER_3_INDEPENDENT_MEDIAWIKI verified non-farm independent MediaWiki installations from Indie Wiki Buddy, WikiIndex, OWiki, and WikiApiary
+# ports: 443, 80
+# category: mediawiki
+# generated_by: wiki-harvester (2026-11-20T00:07:18Z)
+# target_count: 62
+https://en.wikipedia.org/wiki
+http://www.wikipedia.org/wiki
+http://de.wikipedia.org/wiki
+http://pt.wikipedia.org/wiki
+http://appropedia.org/
+http://commons.wikimedia.org/wiki
+http://de.wikipedia.org/
+http://glottopedia.org/
+http://he.wikisource.org/wiki
+http://measurebiology.org/wiki
+http://robowiki.net/
+http://sv.wikipedia.com/
+http://wiki.musicbrainz.org/
+http://wiki.s23.org/wiki.pl
+http://www.1cpp.ru/index.php/Main
+http://www.gardenology.org/wiki
+http://www.wikipedia.com/wiki
+https://3dbrew.org/wiki
+https://androidwiki.info/
+https://arcraiders.wiki/
+https://balatrowiki.org/
+https://bg3.wiki/
+https://blazblue.wiki/
+https://bluearchive.wiki/
+https://boxboy.wiki/
+https://de.hytalewiki.org/
+https://de.minecraft.wiki/
+https://en.uncyclopedia.co/
+https://events.ccc.de/congress/2010/wiki
+https://events.ccc.de/congress/2011/wiki
+https://events.ccc.de/congress/2012/wiki
+https://events.ccc.de/congress/2013/wiki
+https://events.ccc.de/congress/2014/wiki
+https://events.ccc.de/congress/2015/wiki
+https://events.ccc.de/congress/2016/wiki
+https://events.ccc.de/congress/2017/wiki
+https://events.ccc.de/congress/2018/wiki
+https://events.ccc.de/congress/2019/wiki
+https://gronkh-wiki.de/
+https://imslp.org/
+https://publictestwiki.com/
+https://simpsonspedia.net/
+https://star-citizen.wiki/
+https://wiki.18t.rip/
+https://wiki.blockate.com/
+https://wiki.edubuntu.org/
+https://wiki.play2xko.com/
+https://wiki.ubuntu.com/
+https://wiki.vanguards.gg/
+https://www.avid.wiki/
+https://www.bloonswiki.com/
+https://www.bzwiki.com/
+https://www.mediawiki.org/
+https://www.mediawiki.org/wiki
+https://www.pokewiki.de/
+https://www.wikiraider.de/
+https://www.zeldapendium.de/
+http://1pcsl.org/
+http://wiki.3rail.nl/index.php/Hoofdpagina
+https://biosector01.com/
+https://blood-wiki.org/
+https://en.battlestarwiki.org/
