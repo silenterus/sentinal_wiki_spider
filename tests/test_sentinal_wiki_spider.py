@@ -488,16 +488,34 @@ def test_phase1_config_and_in_memory_db_rollup() -> None:
         rolled = repo.rollup_wiki_target_verdict(wt.id)
         assert rolled is not None
         assert rolled.pass2_status == "completed"
-        assert rolled.ai_verdict == "confirmed_ai_swarm"
+        # Single non-anchor heuristic finding rolls up to suspected_ai_activity (Change 7 §8.2)
+        assert rolled.ai_verdict == "suspected_ai_activity"
         assert rolled.findings_count == 1
         assert rolled.revisions_analyzed_count == 1
+
+        # Adding a high-specificity anchor VTP finding promotes to confirmed_ai_swarm
+        repo.add_finding(
+            wiki_target_id=wt.id,
+            page_id=pg.id,
+            revision_id=rev.id,
+            rule_id="SIG_STATE5_SIGNAL_TOKEN",
+            family="SWARM_COLLUSION",
+            technique_lane="post",
+            severity="critical",
+            confidence_score=0.95,
+            validation_verdict="VERIFIED_TRUE_POSITIVE",
+            matched_snippet="STATE5-OK",
+        )
+        rolled2 = repo.rollup_wiki_target_verdict(wt.id)
+        assert rolled2 is not None
+        assert rolled2.ai_verdict == "confirmed_ai_swarm"
     eng.dispose()
 
 
-# ==================== PHASE 2: FORENSIC ENGINE & 38 SIGNATURES ====================
+# ==================== PHASE 2: FORENSIC ENGINE & 39 SIGNATURES ====================
 def test_phase2_38_rules_39_embedded_sequences_and_wiki_payloads(tmp_path: Path, monkeypatch) -> None:
-    """Verify all 38 rules, all 39 sequences offline, and UseMod/Oddmuse/MediaWiki payloads."""
-    assert len(SIGNATURE_RULES) == 38
+    """Verify all 39 rules, all 39 sequences offline, and UseMod/Oddmuse/MediaWiki payloads."""
+    assert len(SIGNATURE_RULES) == 39
     assert {r.family for r in SIGNATURE_RULES} == {
         "SWARM_COLLUSION",
         "RETRIEVAL_CACHE",
@@ -624,7 +642,7 @@ def test_phase2_decoder_redactor_diff_classifier_and_exports() -> None:
     sarif = export_findings_sarif([])
     assert sarif["version"] == "2.1.0"
     assert sarif["runs"][0]["tool"]["driver"]["name"] == "SentinalWikiSpider"
-    assert len(sarif["runs"][0]["tool"]["driver"]["rules"]) == 38
+    assert len(sarif["runs"][0]["tool"]["driver"]["rules"]) == 39
     assert '"rule_id"' in export_findings_jsonl([{"rule_id": "SIG_PRNG_SEED_CRACKING", "family": "SWARM_COLLUSION"}])
 
 
@@ -805,7 +823,7 @@ def test_phase5_api_ui_websocket_and_cli(isolated_wiki_db, mock_wiki_network) ->
 
     r_rules = client.get("/api/rules")
     assert r_rules.status_code == 200
-    assert r_rules.json()["rules_count"] == 38
+    assert r_rules.json()["rules_count"] == 39
     assert r_rules.json()["sequences_count"] == 39
 
     # 3. Synchronous Two-Pass scan via API (Pass 1 -> auto Pass 2)
@@ -837,7 +855,7 @@ def test_phase5_api_ui_websocket_and_cli(isolated_wiki_db, mock_wiki_network) ->
     r_detail = client.get(f"/api/wikis/{wiki_id}")
     assert r_detail.status_code == 200
     detail = r_detail.json()
-    assert len(detail["rule_matrix"]) == 38
+    assert len(detail["rule_matrix"]) == 39
     assert len(detail["pages"]) >= 1
     assert len(detail["revisions"]) >= 1
 
@@ -1139,7 +1157,7 @@ def test_standalone_cli_subprocess_smoke(tmp_path: Path):
         timeout=15,
     )
     assert res_rules.returncode == 0
-    assert "38" in res_rules.stdout and "39" in res_rules.stdout
+    assert "39 Rules" in res_rules.stdout and "Embedded 39" in res_rules.stdout
     assert "oecd-equity" in res_rules.stdout
     assert "world-poverty-clock" in res_rules.stdout
 
@@ -1236,12 +1254,12 @@ def test_out_of_order_revisions_head_dedup_and_wipe_refresh(isolated_wiki_db) ->
 
 def test_pass2_bare_seed_adapter_clock_drift_latin1_and_ui_parity(isolated_wiki_db, mock_wiki_network) -> None:
     """Verify bare seed URL adapter selection, body clock drift vs wall clock, mojibake provenance, and UI/API parity."""
-    # 1. Semicolon-delimited Oddmuse GET mutation & preset port preservation
+    # 1. Semicolon-delimited Oddmuse GET mutation (with inline write payload) & preset port preservation
     semi_hits = {
         m.rule_id
         for m in evaluate_signatures(
             "",
-            url="https://ludism.org/wiki.pl?action=save;id=AubergineStew",
+            url="https://ludism.org/wiki.pl?action=save;id=AubergineStew;text=swarm+state+update+payload",
             context={"http_method": "GET"},
         )
     }
@@ -1906,6 +1924,7 @@ def test_all_38_rules_trigger_and_plan_parity_enhancements(isolated_wiki_db, moc
         "SIG_NTFY_SWARM_TOPIC_STREAM": ("https://ntfy.sh/shmq-1791251472-a7x [JW-status]", "", {}),
         "SIG_AUTONOMOUS_MAILBOX_CALLBACK": ("Reply to mailbox.termina.digital with sub_poi_navi", "", {}),
         "SIG_CLI_AGENT_USER_AGENT_ANOMALY": ("User-Agent: curl/8.14.1 hysandbox.tencent-cloud.com", "", {}),
+        "SIG_POST_DISCLOSURE_REPLICA_PROBE": ("GreenAiBotPing testing on CollusionWikiTest", "", {"author": "GreenAiBot"}),
     }
     assert set(rule_probes.keys()) == {r.rule_id for r in SIGNATURE_RULES}
     for rule_id, (txt, url, ctx) in rule_probes.items():

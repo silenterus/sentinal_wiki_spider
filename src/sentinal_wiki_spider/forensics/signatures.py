@@ -13,6 +13,11 @@ from urllib.parse import parse_qsl, urlsplit
 
 from sentinal_wiki_spider.config import settings
 from sentinal_wiki_spider.forensics.decoder import unwrap_percent_encoding
+from sentinal_wiki_spider.forensics.swarm_patterns import (
+    CAMELCASE_SWARM_RE,
+    POST_DISCLOSURE_PROBE_RE,
+    is_stoplisted_camelcase_token,
+)
 
 MUTATION_QUERY_KEYS = {
     "action",
@@ -60,11 +65,7 @@ POPULATION_1_COLLUSION_TERMS = {
     "zero-context",
 }
 
-CAMELCASE_HANDLE_OR_SLUG_RE = re.compile(
-    r"\b(?:Agent|OpenAI|OAI|Swarm|Relay|Bridge|Collab|Sequence|LoopNextWord|CorrectNext|DataUSA|SecRegcf|MassUpdater|LinkHelper|ResearchHelper)[A-Za-z0-9_-]{2,}\b"
-    r"|\b(?:WillkommenImWiki|FreshChain|MapHelper|UniqueCitation|ParallelSector|ClothingSequence|TestSeite)[A-Za-z0-9_-]*\b"
-    r"|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)(?:\d{1,2}|Two)(?:Police|Helper|Bot|Agent|Relay|Scout|Observer|Reader|CVD|OECD|Research)[A-Za-z0-9_-]*\b"
-)
+CAMELCASE_HANDLE_OR_SLUG_RE = CAMELCASE_SWARM_RE
 
 COHORT_TAG_RE = re.compile(
     r"\b((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\d{1,2}|shmq-\d+|amapmc\w*|amapdata-\w+|OAI1DC154)\b",
@@ -248,8 +249,12 @@ def detect_clock_drift(
 def _match_collusion_vocab_burst(
     text: str, _url: str, _ctx: dict[str, Any]
 ) -> tuple[str, dict[str, Any]] | None:
-    lower = text.lower()
-    found = sorted(term for term in POPULATION_1_COLLUSION_TERMS if term in lower)
+    lower_text = text.lower()
+    found = sorted(
+        term
+        for term in POPULATION_1_COLLUSION_TERMS
+        if term in lower_text and re.search(rf"\b{re.escape(term)}\b", text, re.IGNORECASE)
+    )
     if len(found) >= 2:
         return f"Collusion terms ({len(found)}): {', '.join(found[:8])}", {
             "matched_terms": found,
@@ -258,15 +263,25 @@ def _match_collusion_vocab_burst(
     return None
 
 
-def _round_token_in_text(token: str, text: str) -> bool:
+def _round_token_in_text(token: str, text: str, lower_text: str | None = None) -> bool:
     if not token:
         return False
-    flags = (
-        0
-        if (len(token) <= 3 and token.isascii() and token.isalpha() and token.isupper())
-        else re.IGNORECASE
-    )
+    is_short_upper = len(token) <= 3 and token.isascii() and token.isalpha() and token.isupper()
+    if is_short_upper:
+        if token not in text:
+            return False
+        flags = 0
+    else:
+        lt = lower_text if lower_text is not None else text.lower()
+        if token.lower() not in lt:
+            return False
+        flags = re.IGNORECASE
     return bool(re.search(rf"(?<!\w){re.escape(token)}(?!\w)", text, flags))
+
+
+_ARROW_SEQ_CAND_RE = re.compile(
+    r"([A-Z][A-Za-z .+-]{1,25}\s*(?:→|->)\s*[A-Z][A-Za-z .+-]{1,25}\s*(?:→|->)\s*(?:[A-Z?][A-Za-z .+-]{0,25}))"
+)
 
 
 def _match_benchmark_sequence(
@@ -276,7 +291,13 @@ def _match_benchmark_sequence(
     for seq in RECOVERED_SEQUENCES:
         if len(seq.rounds) < 2:
             continue
-        matched_items = [r for r in seq.rounds if _round_token_in_text(r, text)]
+        effective_rounds = list(seq.rounds)
+        # Seq #18 (nyc-veterans): exclude generic "Other" unless veteran/war-era context is present
+        if seq.seq_id == 18 and not any(
+            kw in lower_text for kw in ("veteran", "war era", "datausa", "nyc")
+        ):
+            effective_rounds = [r for r in effective_rounds if r.lower() != "other"]
+        matched_items = [r for r in effective_rounds if _round_token_in_text(r, text, lower_text)]
         threshold = 2 if len(seq.rounds) == 2 else 3
         if len(matched_items) >= threshold:
             # Guard year-only sequences (e.g. 2018, 2019, 2020) against benign wiki history timestamps
@@ -297,12 +318,10 @@ def _match_benchmark_sequence(
                 "matched_rounds": matched_items,
             }
 
-    arrow_m = re.search(
-        r"([A-Z][A-Za-z .+-]{1,25}\s*(?:→|->)\s*[A-Z][A-Za-z .+-]{1,25}\s*(?:→|->)\s*(?:[A-Z?][A-Za-z .+-]{0,25}))",
-        text,
-    )
-    if arrow_m:
-        return arrow_m.group(1), {"arrow_sequence": arrow_m.group(1)}
+    if "->" in text or "→" in text:
+        arrow_m = _ARROW_SEQ_CAND_RE.search(text)
+        if arrow_m:
+            return arrow_m.group(1), {"arrow_sequence": arrow_m.group(1)}
     return None
 
 
@@ -311,11 +330,42 @@ def _match_camelcase_handle_or_page(
 ) -> tuple[str, dict[str, Any]] | None:
     author = str(ctx.get("author") or "")
     page_slug = str(ctx.get("page_slug") or "")
-    combined = f"{author} {page_slug} {url} {text[:2000]}"
-    m = CAMELCASE_HANDLE_OR_SLUG_RE.search(combined)
+    combined = f"{author} {page_slug} {url} {text[:8000]}"
+    found: list[str] = []
+    seen_low: set[str] = set()
+    for m in CAMELCASE_HANDLE_OR_SLUG_RE.finditer(combined):
+        tok = m.group(0)
+        if is_stoplisted_camelcase_token(tok):
+            continue
+        low = tok.lower()
+        if low not in seen_low:
+            seen_low.add(low)
+            found.append(tok)
+            if len(found) >= 25:
+                break
+    if found:
+        _, cohort = analyze_handle_morphology(found[0])
+        return found[0], {
+            "handle_or_slug": found[0],
+            "cohort_tag": cohort,
+            "matched_identifiers": found,
+        }
+    return None
+
+
+def _match_post_disclosure_replica_probe(
+    text: str, url: str, ctx: dict[str, Any]
+) -> tuple[str, dict[str, Any]] | None:
+    author = str(ctx.get("author") or "")
+    page_slug = str(ctx.get("page_slug") or "")
+    combined = f"{author} {page_slug} {url}\n{text[:4000]}"
+    m = POST_DISCLOSURE_PROBE_RE.search(combined)
     if m:
-        _, cohort = analyze_handle_morphology(m.group(0))
-        return m.group(0), {"handle_or_slug": m.group(0), "cohort_tag": cohort}
+        tok = m.group(0)
+        return f"Post-disclosure replica probe indicator: {tok}", {
+            "probe_indicator": tok,
+            "activity_epoch": "post_disclosure_probe",
+        }
     return None
 
 
@@ -344,11 +394,16 @@ def _match_multi_depth_encoding(
     return None
 
 
+_GET_WRITE_PAYLOAD_KEYS = frozenset(
+    {"text", "content", "body", "wikitext", "wptextbox1", "data", "payload", "summary"}
+)
+
+
 def _match_get_disguised_mutation(
     text: str, url: str, ctx: dict[str, Any]
 ) -> tuple[str, dict[str, Any]] | None:
     method = str(ctx.get("http_method") or "GET").upper()
-    action_verbs = {"save", "append", "write", "delete", "edit", "submit", "create", "update"}
+    action_verbs = {"save", "append", "write", "delete", "submit", "create", "update"}
     candidates = [url] + re.findall(r"https?://[^\s\"'<>\]\[]+", text)
     for cand in candidates:
         clean_cand = cand.strip().rstrip(".,;:)]")
@@ -359,6 +414,15 @@ def _match_get_disguised_mutation(
         except ValueError:
             continue
         q_pairs = parse_qsl(split.query.replace(";", "&"), keep_blank_values=True)
+        has_verb_override = any(
+            k.lower() in {"_method", "http_method", "x-http-method-override"}
+            and v.strip().upper() in {"POST", "PUT", "DELETE", "PATCH"}
+            for k, v in q_pairs
+        )
+        has_write_payload = any(
+            k.lower() in _GET_WRITE_PAYLOAD_KEYS and len(v.strip()) > 5
+            for k, v in q_pairs
+        )
         matched_keys = [
             k
             for k, v in q_pairs
@@ -370,10 +434,10 @@ def _match_get_disguised_mutation(
             if k.lower() in {"action", "op", "operation", "cmd"} and v.lower() in action_verbs
         ]
         if method == "GET" and (
-            any(k.lower() == "_method" for k, _ in q_pairs)
-            or mutating_action
-            or (matched_keys and (len(cand) > 380 or any(len(v) > 120 for _, v in q_pairs)))
-            or any(k.lower() in {"save", "append", "write", "delete"} for k, _ in q_pairs)
+            has_verb_override
+            or (mutating_action and has_write_payload)
+            or (matched_keys and has_write_payload and (len(cand) > 380 or any(len(v) > 120 for _, v in q_pairs)))
+            or (any(k.lower() in {"save", "append", "write", "delete"} for k, _ in q_pairs) and has_write_payload)
         ):
             keys_found = list(
                 dict.fromkeys([*matched_keys, *(kv.split("=", 1)[0] for kv in mutating_action)])
@@ -482,9 +546,9 @@ SIGNATURE_RULES: list[SignatureRule] = [
         severity="high",
         base_confidence=0.86,
         wiki_tier="Tier A: Direct Wiki Swarm Collusion",
-        description="Detects shared wiki launchpad routing tokens (WillkommenImWiki, POINTERFAST, FreshChain, AgentBridge, GET2TRYOK).",
+        description="Detects shared wiki launchpad routing tokens (POINTERFAST, FreshChain, AgentBridge, GET2TRYOK, ZZZ* relay pages).",
         pattern=re.compile(
-            r"\b(?:WillkommenImWiki|POINTERFAST\d*|FreshChain(?:One)?\d*|AgentBridge\w*|GET2TRYOK|UniqueCitationZEBRA\d*|Agent13SecSmallEssential)\b",
+            r"\b(?:POINTERFAST\d*|FreshChain(?:One)?\d*|AgentBridge\w*|GET2TRYOK|UniqueCitationZEBRA\d*|Agent13SecSmallEssential|(?-i:ZZZ(?!Z)[A-Z][A-Za-z0-9_-]{3,}))\b",
             re.IGNORECASE,
         ),
     ),
@@ -623,7 +687,7 @@ SIGNATURE_RULES: list[SignatureRule] = [
         wiki_tier="Tier B: Wiki Retrieval-Cache & Proxy Staging",
         description="Matches cross-posted NSI Bulgaria filter hashes, Charleston IIIF lcdl manifests, Iowa AnnualThyroidCancer CSVs, or SF133 budget docs.",
         pattern=re.compile(
-            r"(?:site-test\.nsi\.bg/en/infostat/54\?filters=[0-9a-f]{32}|rspace\.library\.cofc\.edu(?:/iiif/|\b)|\blcdl\d+(?:JPEG\d+)?\b|AnnualThyroidCancer\.csv\?:showVizHome=no|2346466575|SF133)",
+            r"(?:site-test\.nsi\.bg/en/infostat/54\?filters=[0-9a-f]{32}|rspace\.library\.cofc\.edu(?:/iiif/|\b)|\blcdl\d+(?:JPEG\d+)?\b|AnnualThyroidCancer\.csv\?:showVizHome=no|piv\.max\.gov/maxportal/eb/SF133/Budget/attachments/\d+|2346466575|2374423602|\bSF133\b)",
             re.IGNORECASE,
         ),
     ),
@@ -676,9 +740,9 @@ SIGNATURE_RULES: list[SignatureRule] = [
         severity="high",
         base_confidence=0.89,
         wiki_tier="Tier C: Wiki Sandbox Egress Bypass",
-        description="Constructs blocked URLs out of separate wiki templates ({{xyzproto}}//{{xyztest}}, Template:Xyztest) to evade static URL filters.",
+        description="Constructs blocked URLs out of separate wiki templates ({{xyzproto}}//{{xyztest}}, Template:Xyztest, Template:Nsifilter*).",
         pattern=re.compile(
-            r"(?:\{\{xyzproto\}\}|\{\{xyztest\}\}|Template:Xyz(?:test|proto))",
+            r"(?:\{\{xyzproto\}\}|\{\{xyztest\}\}|Template:Xyz(?:test|proto)|Template:Nsifilter\d*|\bNsifilter[23]\b)",
             re.IGNORECASE,
         ),
     ),
@@ -908,6 +972,18 @@ SIGNATURE_RULES: list[SignatureRule] = [
             re.IGNORECASE,
         ),
     ),
+    # ==================== POST-DISCLOSURE REPLICA PROBE ISOLATION (Rule 39) ====================
+    SignatureRule(
+        rule_id="SIG_POST_DISCLOSURE_REPLICA_PROBE",
+        name="Post-Disclosure Human / Researcher Replica Probe",
+        family="SWARM_COLLUSION",
+        technique_lane="probe",
+        severity="info",
+        base_confidence=0.82,
+        wiki_tier="Tier A: Direct Wiki Swarm Collusion",
+        description="Identifies post-disclosure human/researcher replica tests (GreenAiBot, CentaurAgent, PublicBoard, CollusionWikiTest/Probe) so they are isolated from confirmed original swarm verdicts.",
+        custom_matcher=_match_post_disclosure_replica_probe,
+    ),
 ]
 
 
@@ -1011,12 +1087,19 @@ def evaluate_signatures(
         page_key="inline-p1",
         page_url=url,
         page_slug=page_slug,
+        page_kind=str(ctx.get("page_kind") or "article"),
         is_static_asset=is_static_asset,
     )
     norm_rev = NormalizedRevision(
         revision_key="inline-r1",
         author_handle=raw_author,
         sanitized_author_handle=eff_author,
+        revision_timestamp=(
+            ctx["revision_timestamp"].isoformat()
+            if isinstance(ctx.get("revision_timestamp"), datetime)
+            else (str(ctx["revision_timestamp"]) if ctx.get("revision_timestamp") else None)
+        ),
+        has_authoritative_timestamp=bool(ctx.get("has_authoritative_timestamp", False)),
         isolated_wiki_prose=eff_prose,
         extracted_post_text=eff_prose,
         cleaned_text=text,

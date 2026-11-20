@@ -1029,6 +1029,11 @@ async def _probe_single_endpoint(
         return pri_vhost, pri_url, req_url, hdrs
 
     primary_vhost, primary_url, request_target_url, req_headers = _resolve_vhost_routing(scheme)
+    if host_limiter is not None and resolved_ip:
+        if hostname:
+            host_limiter.register_host_ip(hostname, resolved_ip)
+        if primary_vhost:
+            host_limiter.register_host_ip(primary_vhost, resolved_ip)
 
     eff_read_timeout = (
         max(float(config.read_timeout_sec), 18.0)
@@ -1093,8 +1098,11 @@ async def _probe_single_endpoint(
         except Exception:
             return None
 
-    # 3. HTTP Root Request + SSL Upgrade Retry
+    # 3. HTTP Root Request + Transient Seed Retry + SSL Upgrade Retry
     root_resp = await _safe_get(request_target_url)
+    if root_resp is None and endpoint.seed_url:
+        await asyncio.sleep(0.4)
+        root_resp = await _safe_get(request_target_url)
     if root_resp is not None and scheme == "http" and root_resp.status_code == 400:
         low_txt = (root_resp.text or "")[:1024].lower()
         if "ssl" in low_txt or "https" in low_txt:
@@ -1102,6 +1110,8 @@ async def _probe_single_endpoint(
             if config.resolve_tls_and_rdns and not tls_cn and not tls_sans:
                 tls_cn, tls_sans = await _inspect_tls(primary_vhost or hostname or None)
             primary_vhost, primary_url, request_target_url, req_headers = _resolve_vhost_routing(scheme)
+            if host_limiter is not None and resolved_ip and primary_vhost:
+                host_limiter.register_host_ip(primary_vhost, resolved_ip)
             root_resp = await _safe_get(request_target_url)
 
     if root_resp is None:
@@ -1443,11 +1453,28 @@ async def _probe_single_endpoint(
     final_pass1_status = fp.pass1_status
     final_wiki_engine = fp.wiki_engine
     final_wiki_conf = fp.wiki_confidence_score
-    final_ai_verdict = "rejected_non_wiki" if fp.pass1_status == "non_wiki_app_shell" else None
+    final_ai_verdict = (
+        "rejected_non_wiki"
+        if fp.pass1_status == "non_wiki_app_shell"
+        else (
+            "requires_login"
+            if fp.pass1_status == "wiki_requires_login"
+            else ("bot_challenged" if fp.pass1_status == "bot_challenged" else None)
+        )
+    )
 
     if not final_is_wiki and fp.pass1_status == "non_wiki_app_shell":
         protocol_verdict = ProtocolVerdict.FALSE_WIKI_NON_WIKI_APP.value
         protocol_score = 0.0
+    elif fp.pass1_status in ("wiki_requires_login", "bot_challenged"):
+        protocol_verdict = (
+            ProtocolVerdict.LIKELY_WIKI_PARTIAL.value
+            if fp.pass1_status == "wiki_requires_login"
+            else ProtocolVerdict.UNREACHABLE_OFFLINE.value
+        )
+        protocol_score = 0.65 if fp.pass1_status == "wiki_requires_login" else 0.0
+        protocol_details["access_restriction"] = fp.access_restriction
+        protocol_details["access_restriction_reason"] = fp.access_restriction_reason
     elif final_is_wiki and config.verify_protocol_canary:
         target_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", primary_vhost or resolved_ip or "target")[:80]
         verifier = AsyncWikiProtocolVerifier(get_fn=_safe_get)
@@ -1829,7 +1856,8 @@ async def execute_pass1_scan_async(
         if res.get("is_alive"):
             live_hosts_found += 1
         is_wiki_flag = bool(res.get("is_wiki"))
-        if not config.store_non_wikis and not is_wiki_flag:
+        is_walled_or_challenged = str(res.get("pass1_status") or "") in ("wiki_requires_login", "bot_challenged")
+        if not config.store_non_wikis and not is_wiki_flag and not is_walled_or_challenged:
             return
         # Secondary host cluster consolidation (§5.4): unify targets on the same /24 returning identical root sha256
         res_cidr = str(res.get("cidr_subnet") or "")
@@ -1859,7 +1887,11 @@ async def execute_pass1_scan_async(
             discovered_target_ids.append(row_id)
         if row.is_wiki:
             wikis_confirmed += 1
-            if row_id not in confirmed_wiki_id_set and len(confirmed_wiki_ids) < 100_000:
+            if (
+                row.pass1_status not in ("wiki_requires_login", "bot_challenged")
+                and row_id not in confirmed_wiki_id_set
+                and len(confirmed_wiki_ids) < 100_000
+            ):
                 confirmed_wiki_id_set.add(row_id)
                 confirmed_wiki_ids.append(row_id)
             _emit(

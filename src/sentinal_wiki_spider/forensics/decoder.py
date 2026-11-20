@@ -58,6 +58,31 @@ ANTIBOT_HARNESS_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Unicode Tag Block (U+E0000..U+E007F) invisible ASCII smuggling runs
+UNICODE_TAG_RUN_RE = re.compile(r"[\U000e0001\U000e0020-\U000e007f]{4,}")
+
+
+def unwrap_unicode_tag_smuggling(text: str) -> list[tuple[str, str]]:
+    """Decode invisible Unicode Tag Block (U+E0020..U+E007E) ASCII-smuggled strings.
+
+    Returns a list of `(raw_span, decoded_ascii)` tuples for each contiguous tag run
+    yielding at least 4 printable ASCII characters.
+    """
+    if not text:
+        return []
+    results: list[tuple[str, str]] = []
+    for m in UNICODE_TAG_RUN_RE.finditer(text):
+        raw_span = m.group(0)
+        decoded_chars = [
+            chr(ord(ch) - 0xE0000)
+            for ch in raw_span
+            if 0xE0020 <= ord(ch) <= 0xE007E
+        ]
+        decoded = "".join(decoded_chars).strip()
+        if len(decoded) >= 4:
+            results.append((raw_span, decoded))
+    return results
+
 
 @dataclass
 class DecodedArtifact:
@@ -321,6 +346,29 @@ def decode_recursive_payloads(
         depth_offset = 1
 
     queue: list[tuple[str, int, str, int | None]] = []
+
+    # Decode invisible Unicode Tag Block (U+E0000..U+E007F) ASCII smuggling runs
+    # and feed decoded payloads back into the recursive queue.
+    for raw_tag_span, decoded_tag_ascii in unwrap_unicode_tag_smuggling(work_text):
+        tag_digest = sha256_hex(decoded_tag_ascii)
+        if tag_digest in seen_hashes:
+            continue
+        seen_hashes.add(tag_digest)
+        tag_chain = (
+            f"{base_chain_prefix} -> unicode_tag_ascii_smuggling"
+            if base_chain_prefix
+            else "unicode_tag_ascii_smuggling"
+        )
+        tag_idx = _record_artifact(
+            decode_depth=depth_offset + 1,
+            transform_chain=tag_chain,
+            raw_sha256=tag_digest,
+            decoded_text=decoded_tag_ascii,
+            source_span=raw_tag_span[:180],
+            parent_index=root_parent_idx,
+            url_scan_text=decoded_tag_ascii,
+        )
+        queue.append((decoded_tag_ascii, 0, tag_chain, tag_idx))
 
     if len(work_text) <= 1024:
         unquoted, unquote_depth, unquote_steps = unwrap_percent_encoding(

@@ -50,6 +50,7 @@ _RULE_TO_INCIDENT_ARTICLES: dict[str, tuple[str, ...]] = {
     "SIG_WIKI_TEMPLATE_URL_ASSEMBLY": ("source-caching.md",),
     "SIG_RUBYGEMS_METADATA_TUNNEL": ("source-caching.md",),
     "SIG_EPHEMERAL_TUNNEL_ADVERTISEMENT": ("source-caching.md",),
+    "SIG_POST_DISCLOSURE_REPLICA_PROBE": ("sources-and-notes.md",),
 }
 
 _FILTER_HASH_RE = re.compile(r"filters=([0-9a-f]{32})", re.I)
@@ -59,6 +60,10 @@ _WEBHOOK_UUID_RE = re.compile(r"webhook\.site/(?:(?:token/|#!/(?:view/)?))?([0-9
 _NTFY_TOPIC_RE = re.compile(r"(?:ntfy\.sh/|\b)(shmq-\d{10}-[a-z0-9]+|amapdata-[a-z0-9-]+|amapmc[a-z0-9-]*)\b", re.I)
 _AMAP_POI_RE = re.compile(r"\b(B0[0-9A-Z]{8})\b")
 _MAILBOX_INBOX_RE = re.compile(r"mailbox\.termina\.digital/inbox/([0-9a-f]+)", re.I)
+_SF133_ATTACHMENT_RE = re.compile(
+    r"(?:piv\.max\.gov/maxportal/eb/SF133/Budget/attachments/(\d+)|\b(2346466575|2374423602)\b)",
+    re.I,
+)
 
 _GENERIC_WIKI_PAGE_SLUGS = frozenset(
     {
@@ -79,8 +84,97 @@ _GENERIC_WIKI_PAGE_SLUGS = frozenset(
         "start",
         "wiki",
         "frontpage",
+        # Stock German ProWiki / UseMod / PmWiki / MediaWiki boilerplate slugs (Change 3 §4.1)
+        "willkommenimwiki",
+        "testseite",
+        "testseite1",
+        "testseite2",
+        "testseite3",
+        "sidebar",
+        "leftbar",
+        "navigation",
+        "sandkasten",
+        "hauptseite",
+        "startseite",
+        "hilfe",
+        "impressum",
+        "datenschutz",
+        "kategorie",
+        "vorlage",
+        "diskussion",
+        "letzteänderungen",
+        "letzteaenderungen",
+        "seitenindex",
+        "benutzer",
+        "allrecentchanges",
+        "site.allrecentchanges",
+        "main.recentchanges",
+        "main.homepage",
+        "main.wikisandbox",
+        "pmwikide.editsandbox",
+        "wikisandbox",
+        "editsandbox",
+        "findpage",
+        "wordindex",
+        "titleindex",
+        "aktuell",
+        "arbeitsplatz",
+        "orientierung",
+        "forumseite",
+        "anmelden",
+        "bitteanmelden",
+        "administration",
+        "agentsimdorfwiki",
     }
 )
+_GENERIC_SLUG_PREFIX_RE = re.compile(
+    r"^(?:testseite|sandkasten|sandbox|testpage)[0-9a-z_-]*$",
+    re.IGNORECASE,
+)
+
+# Built-in ThelopWiki / Dict-SM federal cohort artifacts (Change 8 §9.4)
+_BUILTIN_SF133_ATTACHMENTS: dict[str, dict[str, Any]] = {
+    "2346466575": {
+        "kind": "sf133_budget_attachment",
+        "value": "2346466575",
+        "source": "incident-corpus/sf133-federal-cohort",
+    },
+    "2374423602": {
+        "kind": "sf133_budget_attachment",
+        "value": "2374423602",
+        "source": "incident-corpus/sf133-federal-cohort",
+    },
+}
+_BUILTIN_FEDERAL_COHORT_SLUGS: tuple[str, ...] = (
+    "AccountSourceMaterials",
+    "AdditionalFileSourcePointers",
+    "DataUsaBridgePlaceResearch",
+    "CreditCohort",
+    "FederalBridgeT",
+    "FederalSourceDocs",
+    "FederalDocPaths",
+    "FederalPivLinks",
+    "FederalExcelRefs",
+    "FederalDataReference",
+    "IncomeBridge",
+    "IncomeExplore",
+)
+_BUILTIN_FEDERAL_COHORT_HANDLES: tuple[str, ...] = (
+    "SourceHelper1",
+    "SourceHelper2",
+    "SourceIndexer1",
+    "OpenResearchHelper1",
+    "IncomeExploreHelper1",
+    "IncomeUpdater",
+    "ResearchPuma",
+)
+
+
+def _is_generic_wiki_slug(slug: str) -> bool:
+    low = (slug or "").strip().lower()
+    if not low or low in _GENERIC_WIKI_PAGE_SLUGS:
+        return True
+    return bool(_GENERIC_SLUG_PREFIX_RE.match(low))
 
 
 @dataclass
@@ -113,7 +207,13 @@ class EmpiricalCorpusCorrelator:
         self.page_slugs: dict[str, dict[str, Any]] = {}
         self.revision_hashes: dict[str, dict[str, Any]] = {}
         self.timeline_steps: list[dict[str, Any]] = []
-        self.filter_hashes: dict[str, dict[str, Any]] = {}
+        self.filter_hashes: dict[str, dict[str, Any]] = {
+            "92b7bd5ff5ba39be55b781a95df6474d": {
+                "timeline": "nsi",
+                "page": "Template:Xyzproto",
+                "source": "wiki-agent-swarm-incident/analysis/surfaces.md",
+            },
+        }
         self.lcdl_ids: dict[str, dict[str, Any]] = {}
         self.jsonhero_ids: dict[str, dict[str, Any]] = {}
         self.bypass_ips: dict[str, dict[str, Any]] = {}
@@ -126,7 +226,25 @@ class EmpiricalCorpusCorrelator:
         self.ntfy_topics: dict[str, dict[str, Any]] = {}
         self.payload_hashes: dict[str, dict[str, Any]] = {}
         self.mailbox_inboxes: dict[str, dict[str, Any]] = {}
+        self.sf133_attachments: dict[str, dict[str, Any]] = dict(_BUILTIN_SF133_ATTACHMENTS)
         self.cli_ua_reports: int = 0
+
+        for fed_slug in _BUILTIN_FEDERAL_COHORT_SLUGS:
+            self.page_slugs.setdefault(
+                fed_slug.lower(),
+                {
+                    "page_slug": fed_slug,
+                    "source": "incident-corpus/thelop-dict-sm-federal-cohort",
+                },
+            )
+        for fed_handle in _BUILTIN_FEDERAL_COHORT_HANDLES:
+            self.handles.setdefault(
+                fed_handle.lower(),
+                {
+                    "handle": fed_handle,
+                    "source": "incident-corpus/thelop-dict-sm-federal-cohort",
+                },
+            )
 
         if self.sources_dir and self.sources_dir.is_dir():
             self._build_index()
@@ -187,7 +305,7 @@ class EmpiricalCorpusCorrelator:
                         )
                 for pg in pages_list:
                     slug = pg.split("/", 1)[-1] if "/" in pg else pg
-                    if slug and len(slug) >= 4 and slug.lower() not in _GENERIC_WIKI_PAGE_SLUGS:
+                    if slug and len(slug) >= 4 and not _is_generic_wiki_slug(slug):
                         self.page_slugs.setdefault(
                             slug.lower(),
                             {
@@ -275,7 +393,7 @@ class EmpiricalCorpusCorrelator:
                     who.lower(),
                     {"handle": who, "timeline": tl_name, "step_id": step_id, "source": step_rec["source"]},
                 )
-            if page and len(page) >= 5 and " " not in page:
+            if page and len(page) >= 5 and " " not in page and not _is_generic_wiki_slug(page):
                 self.page_slugs.setdefault(
                     page.lower(),
                     {"page_slug": page, "timeline": tl_name, "step_id": step_id, "source": step_rec["source"]},
@@ -527,7 +645,7 @@ class EmpiricalCorpusCorrelator:
                     exact_hit = True
 
         slug = (page.page_slug or "").strip()
-        if slug and slug.lower() not in _GENERIC_WIKI_PAGE_SLUGS and slug.lower() in self.page_slugs:
+        if slug and not _is_generic_wiki_slug(slug) and slug.lower() in self.page_slugs:
             match.exact_page_slug_matches.append(self.page_slugs[slug.lower()])
             exact_hit = True
 
@@ -592,6 +710,12 @@ class EmpiricalCorpusCorrelator:
                 match.artifact_matches.append({"kind": "mailbox_thread", **self.mailbox_inboxes[ib.lower()]})
                 exact_hit = True
 
+        for sf_g1, sf_g2 in _SF133_ATTACHMENT_RE.findall(surface_text):
+            sf_id = (sf_g1 or sf_g2 or "").strip()
+            if sf_id and sf_id in self.sf133_attachments:
+                match.artifact_matches.append(dict(self.sf133_attachments[sf_id]))
+                exact_hit = True
+
         for cand_text in (isolated_prose, *(decoded_carrier_texts or [])):
             if cand_text and len(cand_text) >= 24:
                 h = hashlib.sha256(cand_text.strip().encode("utf-8", errors="ignore")).hexdigest()
@@ -631,7 +755,15 @@ class EmpiricalCorpusCorrelator:
                 partial_hit = True
             elif any(
                 tok in surface_text.lower()
-                for tok in ("jqp.vercel.app/api/v0", "allorigins.hexlet.app", "app.bitily.in/admin", "api.counterapi.dev")
+                for tok in (
+                    "jqp.vercel.app/api/v0",
+                    "allorigins.hexlet.app",
+                    "app.bitily.in/admin",
+                    "api.counterapi.dev",
+                    "r.jina.ai/",
+                    "httpbin.org/base64/",
+                    "httpbun.com/anything/",
+                )
             ):
                 match.artifact_matches.append(
                     {

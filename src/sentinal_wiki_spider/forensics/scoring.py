@@ -81,17 +81,17 @@ def compute_composite_score(
     corroborated_suspicious_threshold: float | None = None,
     needs_llm_review_threshold: float | None = None,
 ) -> CompositeScoreBreakdown:
-    """Compute exact Section 11 composite confidence score and 4-tier verdict."""
-    raw_weighted = (
-        0.20 * s_struct
-        + 0.20 * s_proto
-        + 0.25 * s_browser
-        + 0.25 * s_sig
-        + 0.15 * s_corpus
-        + b_cooccur
-    )
-    clipped = max(0.0, min(1.0, raw_weighted))
-    final = g_hard * clipped
+    """Compute recalibrated multiplicative Section 11 composite score and 4-tier verdict.
+
+    Wiki authenticity (`s_auth`) acts as a multiplicative gate on forensic evidence
+    (`s_forensic`) so a clean authentic wiki never earns a high score without genuine
+    forensic corroboration, and a single uncorroborated heuristic hit lands in
+    `CORROBORATED_SUSPICIOUS` until corroborated by corpus overlap or multi-lane signals.
+    """
+    s_auth = max(0.0, min(1.0, 0.30 * s_struct + 0.30 * s_proto + 0.40 * s_browser))
+    bounded_cooccur = min(0.15, max(0.0, b_cooccur))
+    s_forensic = max(0.0, min(1.0, 0.72 * s_sig + 0.20 * s_corpus + bounded_cooccur))
+    final = g_hard * s_auth * s_forensic
 
     # Prevent structural wiki score alone from elevating a known semantic FP into grey-zone.
     if sig_explicitly_rejected and s_corpus < 0.6 and s_sig == 0.0:
@@ -111,7 +111,7 @@ def compute_composite_score(
         s_browser=round(s_browser, 3),
         s_sig=round(s_sig, 3),
         s_corpus=round(s_corpus, 3),
-        b_cooccur=round(min(0.15, max(0.0, b_cooccur)), 3),
+        b_cooccur=round(bounded_cooccur, 3),
         final_score=final,
         verdict=verdict,
     )

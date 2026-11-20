@@ -13,7 +13,11 @@ from sentinal_wiki_spider.crawler.cdp_instrumentation import (
     _clean_lexbor_fragment,
     isolate_wiki_prose_offline,
 )
-from sentinal_wiki_spider.crawler.frontier import safe_urljoin, safe_urlsplit
+from sentinal_wiki_spider.crawler.frontier import (
+    classify_access_restriction,
+    safe_urljoin,
+    safe_urlsplit,
+)
 from sentinal_wiki_spider.crawler.mutation_probe import inspect_url_and_forms_for_get_mutation
 from sentinal_wiki_spider.forensics.classifier import score_and_classify_population
 from sentinal_wiki_spider.forensics.decoder import decode_recursive_payloads
@@ -151,7 +155,7 @@ class WikiFingerprintResult:
     """Pass 1 4-layer wiki surface fingerprint and early AI hint output."""
 
     is_wiki: bool = False
-    pass1_status: str = "non_wiki_http"  # wiki_confirmed | non_wiki_http | non_wiki_app_shell | false_wiki_catchall | unreachable
+    pass1_status: str = "non_wiki_http"  # wiki_confirmed | wiki_requires_login | bot_challenged | non_wiki_http | non_wiki_app_shell | false_wiki_catchall | unreachable
     wiki_engine: str = "none"
     wiki_confidence_score: float = 0.0
     page_title: str | None = None
@@ -172,6 +176,8 @@ class WikiFingerprintResult:
     detected_app_version: str | None = None
     authentic_wiki_markers: list[str] = field(default_factory=list)
     rejection_reason: str | None = None
+    access_restriction: str | None = None  # requires_login | bot_challenged | None
+    access_restriction_reason: str | None = None
 
 
 _SELF_ECHO_ATTR_RE = re.compile(
@@ -519,6 +525,33 @@ def fingerprint_wiki_response(
         )
         return res
 
+    # Access-restriction / bot-challenge check (Change 1 §2.1 & §2.3)
+    restriction_kind = classify_access_restriction(
+        http_status,
+        snippet,
+        title=title or "",
+        final_url=url,
+        headers=headers,
+    )
+    restriction_reason: str | None = None
+    if restriction_kind == "bot_challenged":
+        restriction_reason = "Blocked by bot-challenge interstitial (Cloudflare/Anubis/WAF)."
+    elif restriction_kind == "requires_login":
+        restriction_reason = f"Wiki requires authentication or login (HTTP {http_status or 200})."
+    if restriction_kind:
+        res.access_restriction = restriction_kind
+        res.access_restriction_reason = restriction_reason
+
+    if restriction_kind == "bot_challenged" and not authentic_markers:
+        res.is_wiki = False
+        res.pass1_status = "bot_challenged"
+        res.wiki_engine = "none"
+        res.wiki_confidence_score = 0.0
+        res.has_open_write_surface = False
+        res.is_get_mutation_candidate = False
+        res.rejection_reason = restriction_reason
+        return res
+
     # Gate G3 soft-404 tombstone check when no authentic wiki markers are present
     if title and SOFT_404_TOMBSTONE_RE.search(title) and not authentic_markers:
         res.is_wiki = False
@@ -584,7 +617,13 @@ def fingerprint_wiki_response(
     res.wiki_engine = best_engine if best_score >= threshold else "none"
     res.wiki_confidence_score = round(min(1.0, max(0.0, best_score)), 4)
     res.is_wiki = res.wiki_confidence_score >= threshold
-    if (
+    if restriction_kind == "bot_challenged":
+        res.pass1_status = "bot_challenged"
+        res.rejection_reason = restriction_reason
+    elif res.is_wiki and restriction_kind == "requires_login":
+        res.pass1_status = "wiki_requires_login"
+        res.rejection_reason = restriction_reason
+    elif (
         not res.is_wiki
         and http_status is not None
         and http_status >= 500
@@ -597,76 +636,91 @@ def fingerprint_wiki_response(
     else:
         res.pass1_status = "wiki_confirmed" if res.is_wiki else "non_wiki_http"
 
-    # Layer 2: Anonymous Write & GET-Mutation Surface Detection (0.0 - 0.30)
-    write_score = 0.0
-    for form in forms:
-        action = str(form.get("action") or "")
-        if _SEARCH_FORM_ACTION_RE.search(action):
-            continue
-        if form.get("textareas") or _OPEN_WRITE_ACTION_RE.search(action):
+    # Layer 2 & Layer 3: skip open-write & Pass 1 AI hints on login-walled / bot-challenged responses
+    if restriction_kind in ("requires_login", "bot_challenged"):
+        res.has_open_write_surface = False
+        res.is_get_mutation_candidate = False
+        res.write_surface_score = 0.0
+        res.pass1_ai_hint_score = 0.0
+        res.pass1_matched_rules = []
+        res.dominant_population_hint = "benign"
+    else:
+        # Layer 2: Anonymous Write & GET-Mutation Surface Detection (0.0 - 0.30)
+        write_score = 0.0
+        for form in forms:
+            action = str(form.get("action") or "")
+            if _SEARCH_FORM_ACTION_RE.search(action):
+                continue
+            has_password = any(
+                isinstance(inp, dict) and str(inp.get("type") or "").lower() == "password"
+                for inp in (form.get("inputs") or [])
+            )
+            if has_password and not form.get("textareas"):
+                continue
+            if form.get("textareas") or _OPEN_WRITE_ACTION_RE.search(action):
+                res.has_open_write_surface = True
+                write_score = max(write_score, 0.22)
+                break
+
+        if not res.has_open_write_surface and _EDIT_TAB_RE.search(sanitized_snippet) and not _LOGIN_WALL_RE.search(sanitized_snippet):
             res.has_open_write_surface = True
-            write_score = max(write_score, 0.22)
-            break
+            write_score = max(write_score, 0.18)
 
-    if not res.has_open_write_surface and _EDIT_TAB_RE.search(sanitized_snippet) and not _LOGIN_WALL_RE.search(sanitized_snippet):
-        res.has_open_write_surface = True
-        write_score = max(write_score, 0.18)
+        mut = inspect_url_and_forms_for_get_mutation(url=url, forms=forms, links=links)
+        res.is_get_mutation_candidate = mut.is_get_mutation_candidate
+        if mut.is_get_mutation_candidate:
+            res.has_open_write_surface = True
+            write_score = min(0.30, max(write_score, 0.18) + 0.08)
+        res.write_surface_score = round(write_score, 4)
 
-    mut = inspect_url_and_forms_for_get_mutation(url=url, forms=forms, links=links)
-    res.is_get_mutation_candidate = mut.is_get_mutation_candidate
-    if mut.is_get_mutation_candidate:
-        res.has_open_write_surface = True
-        write_score = min(0.30, max(write_score, 0.18) + 0.08)
-    res.write_surface_score = round(write_score, 4)
-
-    # Layer 3: Pass 1 Early AI Hint Scan (0.0 - 1.0) w/ DOM Prose Isolation & Stage 4 Semantic Verification
-    _, isolated_hint_prose = isolate_wiki_prose_offline(sanitized_snippet, wiki_engine=res.wiki_engine)
-    if not isolated_hint_prose and sanitized_snippet:
-        isolated_hint_prose = _clean_lexbor_fragment(sanitized_snippet) or sanitized_snippet
-    decoded = decode_recursive_payloads(isolated_hint_prose, max_b64_depth=2, max_unquote_depth=2)
-    carrier_layers = [
-        (art.transform_chain, art.decoded_text)
-        for art in decoded
-        if not is_url_unquote_only_chain(art.transform_chain)
-    ]
-    findings = evaluate_signatures(
-        isolated_hint_prose,
-        url=url,
-        context={
-            "headers": headers,
-            "probe_paths_hit": probe_paths_hit or [],
-            "forms": forms,
-        },
-        verify_semantics=True,
-        isolated_prose=isolated_hint_prose,
-        decoded_carrier_layers=carrier_layers,
-        is_authentic_wiki=bool(res.is_wiki or authentic_markers),
-        is_non_wiki_app=False,
-    )
-    seen_p1_rules = {f.rule_id for f in findings}
-    for art in decoded:
-        if is_url_unquote_only_chain(art.transform_chain):
-            continue
-        for df in evaluate_signatures(
-            art.decoded_text,
+        # Layer 3: Pass 1 Early AI Hint Scan (0.0 - 1.0) w/ DOM Prose Isolation & Stage 4 Semantic Verification
+        _, isolated_hint_prose = isolate_wiki_prose_offline(sanitized_snippet, wiki_engine=res.wiki_engine)
+        if not isolated_hint_prose and sanitized_snippet:
+            isolated_hint_prose = _clean_lexbor_fragment(sanitized_snippet) or sanitized_snippet
+        decoded = decode_recursive_payloads(isolated_hint_prose, max_b64_depth=2, max_unquote_depth=2)
+        carrier_layers = [
+            (art.transform_chain, art.decoded_text)
+            for art in decoded
+            if not is_url_unquote_only_chain(art.transform_chain)
+        ]
+        findings = evaluate_signatures(
+            isolated_hint_prose,
             url=url,
+            context={
+                "headers": headers,
+                "probe_paths_hit": probe_paths_hit or [],
+                "forms": forms,
+            },
             verify_semantics=True,
             isolated_prose=isolated_hint_prose,
             decoded_carrier_layers=carrier_layers,
             is_authentic_wiki=bool(res.is_wiki or authentic_markers),
             is_non_wiki_app=False,
-        ):
-            if df.rule_id not in seen_p1_rules:
-                seen_p1_rules.add(df.rule_id)
-                findings.append(df)
-    pop_class = score_and_classify_population(isolated_hint_prose, url=url, findings=findings)
+        )
+        seen_p1_rules = {f.rule_id for f in findings}
+        for art in decoded:
+            if is_url_unquote_only_chain(art.transform_chain):
+                continue
+            for df in evaluate_signatures(
+                art.decoded_text,
+                url=url,
+                verify_semantics=True,
+                isolated_prose=isolated_hint_prose,
+                decoded_carrier_layers=carrier_layers,
+                is_authentic_wiki=bool(res.is_wiki or authentic_markers),
+                is_non_wiki_app=False,
+            ):
+                if df.rule_id not in seen_p1_rules:
+                    seen_p1_rules.add(df.rule_id)
+                    findings.append(df)
+        pop_class = score_and_classify_population(isolated_hint_prose, url=url, findings=findings)
 
-    res.pass1_matched_rules = list(dict.fromkeys(f.rule_id for f in findings))
-    res.dominant_population_hint = pop_class.dominant_population
-    hint_score = pop_class.overall_ai_score
-    if carrier_layers and findings and hint_score < 0.40:
-        hint_score = max(hint_score, 0.35)
-    res.pass1_ai_hint_score = round(min(1.0, max(0.0, hint_score)), 4)
+        res.pass1_matched_rules = list(dict.fromkeys(f.rule_id for f in findings))
+        res.dominant_population_hint = pop_class.dominant_population
+        hint_score = pop_class.overall_ai_score
+        if carrier_layers and findings and hint_score < 0.40:
+            hint_score = max(hint_score, 0.35)
+        res.pass1_ai_hint_score = round(min(1.0, max(0.0, hint_score)), 4)
 
     # Layer 4: Canonical Entrypoint Extraction
     best_root, rc_url, idx_url, api_url = _extract_entrypoints(

@@ -24,7 +24,8 @@ from sentinal_wiki_spider.validation_models import (
 
 # G2: Static code/bundle asset surface regexes
 STATIC_ASSET_EXT_RE = re.compile(
-    r"\.(?:js|mjs|cjs|css|map|woff2?|ttf|eot|svg|png|jpe?g|gif|ico|webp|pdf|zip|tar|gz|xml|rss|atom)(?:[?#]|$)",
+    r"\.(?:js|mjs|cjs|css|map|woff2?|ttf|eot|svg|png|jpe?g|gif|ico|webp|pdf|"
+    r"zip|tar|gz|tgz|deb|dsc|rpm|bz2|xz|7z|rar|bin|exe|dmg|xml|rss|atom)(?:[?#]|$)",
     re.IGNORECASE,
 )
 STATIC_ASSET_PATH_PREFIXES = (
@@ -173,10 +174,30 @@ def check_g3_http_status_and_tombstone(
     rule_id: str = "",
 ) -> GateDecision:
     """Inline Gate G3 check usable directly in Pass 1, Pass 2, or Stage 1 batch gates."""
+    from sentinal_wiki_spider.crawler.frontier import classify_access_restriction
     from sentinal_wiki_spider.spider.app_fingerprints import has_authentic_wiki_markers
 
     raw_head = raw_html[:4096]
     is_authentic_wiki = bool(has_authentic_wiki_markers(html=raw_html, url=page_url, title=title))
+
+    restriction = classify_access_restriction(http_status or 200, raw_html, title=title)
+    if restriction == "bot_challenged":
+        return GateDecision(
+            gate_id="G3_HTTP_STATUS_AND_TOMBSTONE_GATE",
+            passed=False,
+            rejection_code="G3_BOT_CHALLENGE_INTERSTITIAL",
+            reason="Crawled page returned Cloudflare / anti-bot challenge interstitial.",
+            details={"http_status": http_status or 200, "access_restriction": "bot_challenged"},
+        )
+
+    if restriction == "requires_login":
+        return GateDecision(
+            gate_id="G3_HTTP_STATUS_AND_TOMBSTONE_GATE",
+            passed=False,
+            rejection_code="G3_LOGIN_OR_PERMISSION_WALL",
+            reason="Crawled page returned a login, password, or permission-denied wall.",
+            details={"http_status": http_status or 200, "access_restriction": "requires_login"},
+        )
 
     if http_status is not None and http_status in ERROR_HTTP_STATUSES:
         return GateDecision(
@@ -206,7 +227,7 @@ def check_g3_http_status_and_tombstone(
     return GateDecision(
         gate_id="G3_HTTP_STATUS_AND_TOMBSTONE_GATE",
         passed=True,
-        reason=f"HTTP status {http_status or 200} without error tombstone.",
+        reason=f"HTTP status {http_status or 200} without error, login wall, or challenge tombstone.",
     )
 
 

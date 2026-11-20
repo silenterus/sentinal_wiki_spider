@@ -912,7 +912,7 @@ def test_rollup_verdict_section92_and_cluster_alias_linking_and_ui_parity(isolat
             family="RETRIEVAL_CACHE",
             technique_lane="reader",
             severity="high",
-            confidence_score=0.70,
+            confidence_score=0.74,
             validation_verdict="CORROBORATED_SUSPICIOUS",
             matched_snippet="https://r.jina.ai/https://sec.gov/files/county.json",
         )

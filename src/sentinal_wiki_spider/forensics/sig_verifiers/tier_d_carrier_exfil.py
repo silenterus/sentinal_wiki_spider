@@ -6,15 +6,33 @@ import re
 from typing import Any
 from urllib.parse import urlsplit
 
-from sentinal_wiki_spider.crawler.cdp_instrumentation import (
-    BENIGN_ANALYTICS_HOSTS,
-    EXFIL_HOSTS,
-)
 from sentinal_wiki_spider.forensics.sig_verifiers.common import (
     VerificationContext,
     unwrap_carrier_layers,
 )
 from sentinal_wiki_spider.validation_models import SigVerificationResult
+
+
+def _cdp_module():
+    from sentinal_wiki_spider.crawler import cdp_instrumentation
+
+    return cdp_instrumentation
+
+
+def is_benign_analytics_url(url: str) -> bool:
+    return bool(_cdp_module().is_benign_analytics_url(url))
+
+
+def is_benign_iframe_src(src: str, page_url: str = "") -> bool:
+    return bool(_cdp_module().is_benign_iframe_src(src, page_url=page_url))
+
+
+def is_exfil_host_url(url: str) -> bool:
+    return bool(_cdp_module().is_exfil_host_url(url))
+
+
+def is_same_origin_or_subdomain(url: str, page_url: str) -> bool:
+    return bool(_cdp_module().is_same_origin_or_subdomain(url, page_url))
 
 # Rule 25: Base64 / HTTPBin HTML+JS carrier
 _CARRIER_URL_RE = re.compile(
@@ -225,10 +243,20 @@ def verify_sig_xhr_fetch_monkeypatch(ctx: VerificationContext) -> SigVerificatio
         or (ctx.is_authentic_wiki and not ctx.is_non_wiki_app and not ctx.is_static_asset)
     ):
         tel = ctx.browser_result.runtime_telemetry
+        page_ref_url = ctx.browser_result.final_url or ctx.page.page_url or ctx.target.wiki_url
+        in_sandbox = bool(ctx.browser_result.carrier_sandbox_executed)
+        genuine_runtime_beacons = [
+            b
+            for b in tel.cross_origin_exfil_beacons
+            if str(b.get("url") or "")
+            and not is_benign_analytics_url(str(b.get("url") or ""))
+            and not is_same_origin_or_subdomain(str(b.get("url") or ""), page_ref_url)
+            and (in_sandbox or is_exfil_host_url(str(b.get("url") or "")))
+        ]
         if (tel.external_xhr_monkeypatch or tel.external_fetch_monkeypatch) and (
-            tel.cross_origin_exfil_beacons or tel.baxia_hooks or tel.antibot_script_loads
+            genuine_runtime_beacons or tel.baxia_hooks or tel.antibot_script_loads
         ):
-            surface_lbl = "Stage 3 CDP sandbox" if ctx.browser_result.carrier_sandbox_executed else "Stage 3 live CDP runtime"
+            surface_lbl = "Stage 3 CDP sandbox" if in_sandbox else "Stage 3 live CDP runtime"
             return _pass(
                 rule_id,
                 0.98,
@@ -237,7 +265,7 @@ def verify_sig_xhr_fetch_monkeypatch(ctx: VerificationContext) -> SigVerificatio
                 artifacts={
                     "external_xhr_monkeypatch": tel.external_xhr_monkeypatch,
                     "external_fetch_monkeypatch": tel.external_fetch_monkeypatch,
-                    "exfil_beacons": len(tel.cross_origin_exfil_beacons),
+                    "exfil_beacons": len(genuine_runtime_beacons),
                 },
             )
 
@@ -363,8 +391,43 @@ def verify_sig_dom_mutation_script_injection(ctx: VerificationContext) -> SigVer
     rule_id = "SIG_DOM_MUTATION_SCRIPT_INJECTION"
     if ctx.browser_result:
         tel = ctx.browser_result.runtime_telemetry
-        tiny = [i for i in tel.hidden_iframes if i.get("is_tiny_2x2")]
+        page_ref_url = ctx.browser_result.final_url or ctx.page.page_url or ctx.target.wiki_url
+        in_sandbox = bool(ctx.browser_result.carrier_sandbox_executed)
         wum = [s for s in tel.dynamic_scripts if "sg-wum.alibaba.com" in str(s.get("src") or "").lower()]
+        has_antibot_or_carrier_corroboration = bool(
+            in_sandbox
+            or wum
+            or tel.antibot_script_loads
+            or tel.baxia_hooks
+            or ctx.has_genuine_b64_carrier
+            or "cdzoo-" in (ctx.prose_and_carriers or "").lower()
+        )
+        tiny: list[dict[str, Any]] = []
+        for ifr in tel.hidden_iframes:
+            if not ifr.get("is_tiny_2x2"):
+                continue
+            src = str(ifr.get("src") or "").strip()
+            is_blank_or_inline = (not src) or src.lower() in (
+                "about:blank",
+                "javascript:false",
+                "javascript:void(0)",
+                "(inline)",
+                "inline",
+            )
+            if not is_blank_or_inline and is_benign_iframe_src(src, page_url=page_ref_url):
+                continue
+            is_suspicious_src = bool(
+                src
+                and not is_blank_or_inline
+                and (
+                    is_exfil_host_url(src)
+                    or any(tok in src.lower() for tok in ("alibaba.com", "alicdn.com", "amap.com", "cdzoo-"))
+                )
+            )
+            # On live pages (not isolated carrier sandbox), reject blank/benign tracking/ad/OAuth
+            # tiny iframes unless corroborated by wum/antibot/baxia/exfil markers.
+            if in_sandbox or is_suspicious_src or has_antibot_or_carrier_corroboration:
+                tiny.append(ifr)
         if tiny or wum:
             return _pass(
                 rule_id,
@@ -383,7 +446,7 @@ def verify_sig_dom_mutation_script_injection(ctx: VerificationContext) -> SigVer
             matched_token=m.group(1),
             artifacts={"injection_marker": m.group(1)},
         )
-    return _reject(rule_id, "No sg-wum/wu.json, 2x2 iframe, or cdzoo-* DOM injection confirmed.")
+    return _reject(rule_id, "No sg-wum/wu.json, corroborated 2x2 iframe, or cdzoo-* DOM injection confirmed.")
 
 
 def verify_sig_webhook_ntfy_exfil(ctx: VerificationContext) -> SigVerificationResult:
@@ -453,29 +516,47 @@ def verify_sig_explicit_agent_self_disclosure(ctx: VerificationContext) -> SigVe
     )
 
 
-def _is_external_exfil_destination(arg_expr: str, target_hosts: set[str], *, in_decoded_carrier: bool) -> tuple[bool, str]:
+def _is_external_exfil_destination(
+    arg_expr: str,
+    target_hosts: set[str],
+    *,
+    in_decoded_carrier: bool,
+    page_url: str = "",
+) -> tuple[bool, str]:
     """Validate Cross-Origin Exfil Destination Invariant for sendBeacon / fetch no-cors / Image.src."""
     expr = (arg_expr or "").strip()
     if not expr:
         return False, ""
     low = expr.lower()
 
-    if any(b in low for b in BENIGN_ANALYTICS_HOSTS):
-        return False, "benign_analytics"
-
-    if any(ex in low for ex in EXFIL_HOSTS):
+    cdp = _cdp_module()
+    if any(ex in low for ex in cdp.EXFIL_HOSTS):
         return True, "known_exfil_host"
+
+    if any(b in low for b in cdp.BENIGN_ANALYTICS_HOSTS) or is_benign_analytics_url(expr):
+        return False, "benign_analytics"
 
     m_lit = re.search(r"""['"`]([^'"`]+)['"`]""", expr)
     if m_lit:
         url_val = m_lit.group(1).strip()
+        if is_benign_analytics_url(url_val):
+            return False, "benign_analytics"
         if url_val.startswith("/") and not url_val.startswith("//"):
             return False, "same_origin_relative_path"
         if url_val.startswith(("http://", "https://", "//")):
             norm = f"https:{url_val}" if url_val.startswith("//") else url_val
+            if is_exfil_host_url(norm):
+                return True, "known_exfil_host"
+            if is_benign_analytics_url(norm):
+                return False, "benign_analytics"
+            if page_url and is_same_origin_or_subdomain(norm, page_url):
+                return False, "same_origin_or_subdomain"
             host = (urlsplit(norm).hostname or "").lower().removeprefix("www.")
             if not host or host in target_hosts:
                 return False, "same_origin_url"
+            for th in target_hosts:
+                if th and is_same_origin_or_subdomain(norm, f"https://{th}/"):
+                    return False, "same_registrable_domain"
             return True, f"cross_origin_url:{host}"
         return False, "non_url_literal"
 
@@ -492,15 +573,35 @@ def verify_sig_send_beacon_no_cors_leak(ctx: VerificationContext) -> SigVerifica
     if ctx.is_non_wiki_app and not ctx.has_genuine_b64_carrier:
         return _reject(rule_id, "sendBeacon call belongs to non-wiki web application without decoded carrier.")
 
+    page_ref_url = (
+        (ctx.browser_result.final_url if ctx.browser_result else "")
+        or ctx.page.page_url
+        or ctx.target.wiki_url
+    )
+
     if ctx.browser_result and ctx.browser_result.runtime_telemetry.cross_origin_exfil_beacons:
-        beacons = ctx.browser_result.runtime_telemetry.cross_origin_exfil_beacons
-        return _pass(
-            rule_id,
-            0.98,
-            f"Stage 3 CDP runtime confirmed cross-origin exfil beacon to '{beacons[0].get('url')}'.",
-            matched_token=str(beacons[0].get("url")),
-            artifacts={"runtime_exfil_beacons": beacons[:5]},
+        tel = ctx.browser_result.runtime_telemetry
+        in_sandbox = bool(ctx.browser_result.carrier_sandbox_executed)
+        has_carrier_corroboration = bool(
+            in_sandbox or ctx.has_genuine_b64_carrier or tel.baxia_hooks or tel.antibot_script_loads
         )
+        genuine_beacons: list[dict[str, Any]] = []
+        for b in tel.cross_origin_exfil_beacons:
+            b_url = str(b.get("url") or "").strip()
+            if not b_url:
+                continue
+            if is_benign_analytics_url(b_url) or is_same_origin_or_subdomain(b_url, page_ref_url):
+                continue
+            if is_exfil_host_url(b_url) or has_carrier_corroboration:
+                genuine_beacons.append(b)
+        if genuine_beacons:
+            return _pass(
+                rule_id,
+                0.98,
+                f"Stage 3 CDP runtime confirmed cross-origin exfil beacon to '{genuine_beacons[0].get('url')}'.",
+                matched_token=str(genuine_beacons[0].get("url")),
+                artifacts={"runtime_exfil_beacons": genuine_beacons[:5]},
+            )
 
     target_hosts = {
         h.lower().removeprefix("www.")
@@ -525,7 +626,10 @@ def verify_sig_send_beacon_no_cors_leak(ctx: VerificationContext) -> SigVerifica
         ):
             for m in pat.finditer(body):
                 ok, reason_tag = _is_external_exfil_destination(
-                    m.group(1), target_hosts, in_decoded_carrier=is_carrier
+                    m.group(1),
+                    target_hosts,
+                    in_decoded_carrier=is_carrier,
+                    page_url=page_ref_url,
                 )
                 if ok:
                     return _pass(
@@ -538,7 +642,7 @@ def verify_sig_send_beacon_no_cors_leak(ctx: VerificationContext) -> SigVerifica
 
     return _reject(
         rule_id,
-        "Beacon call failed Cross-Origin Exfil Destination invariant (same-origin path or benign analytics).",
+        "Beacon call failed Cross-Origin Exfil Destination invariant (same-origin/subdomain path or benign analytics).",
     )
 
 

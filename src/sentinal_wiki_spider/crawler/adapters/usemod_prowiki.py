@@ -15,7 +15,13 @@ from sentinal_wiki_spider.crawler.adapters.base import (
     resolve_cgi_wiki_page_slug,
 )
 from sentinal_wiki_spider.crawler.extractor import WikiPageSnapshot
-from sentinal_wiki_spider.crawler.frontier import safe_urljoin, safe_urlsplit
+from sentinal_wiki_spider.crawler.frontier import (
+    _BLOCKED_WIKI_UI_ACTIONS,
+    _CONCAT_BLOCKED_ACTION_RE,
+    _INLINE_WRITE_PAYLOAD_KEYS,
+    safe_urljoin,
+    safe_urlsplit,
+)
 from sentinal_wiki_spider.forensics.handle_sanitizer import sanitize_author_handle
 
 USEMOD_FINGERPRINT_RE = re.compile(
@@ -80,6 +86,38 @@ def _is_prowiki_surface(url: str, raw_html: str) -> bool:
     return False
 
 
+def _is_blocked_cgi_ui_url(abs_url: str, link_split) -> bool:
+    """Return True when a CGI URL points to a read-only edit/auth/admin UI action without inline write payload."""
+    q_pairs = parse_qsl(link_split.query.replace(";", "&"), keep_blank_values=True)
+    link_q = {k.lower(): v for k, v in q_pairs}
+    has_inline_payload = any(
+        k in _INLINE_WRITE_PAYLOAD_KEYS and len(v.strip()) > 0
+        for k, v in link_q.items()
+    )
+    if has_inline_payload:
+        return False
+    link_action = (link_q.get("action") or link_q.get("do") or "").strip().lower()
+    if link_action in _BLOCKED_WIKI_UI_ACTIONS:
+        return True
+    if _CONCAT_BLOCKED_ACTION_RE.search(abs_url):
+        return True
+    return False
+
+
+def _is_same_cgi_wiki_path(link_split, page_split, cgi_path: str) -> bool:
+    """Return True when `link_split` stays within the same CGI script (or clean-path wiki directory)."""
+    if not link_split.netloc or link_split.netloc != page_split.netloc:
+        return False
+    if cgi_path.lower().endswith((".cgi", ".pl")):
+        return link_split.path in {page_split.path, cgi_path}
+    # Clean-path Oddmuse/UseMod installs (e.g. /emacs/HomePage -> /emacs/OtherPage)
+    parts = [p for p in (page_split.path or "").split("/") if p]
+    if len(parts) >= 2:
+        dir_prefix = "/" + "/".join(parts[:-1]) + "/"
+        return link_split.path.startswith(dir_prefix)
+    return True
+
+
 def maybe_promote_cgi_page_link(
     abs_url: str,
     page_split,
@@ -92,11 +130,9 @@ def maybe_promote_cgi_page_link(
 ) -> bool:
     link_split = safe_urlsplit(abs_url)
     cgi_path = safe_urlsplit(cgi_base).path
-    if not link_split.netloc or link_split.netloc != page_split.netloc or link_split.path not in {page_split.path, cgi_path}:
+    if not _is_same_cgi_wiki_path(link_split, page_split, cgi_path):
         return False
-    link_q = dict(parse_qsl(link_split.query.replace(";", "&"), keep_blank_values=True))
-    link_action = (link_q.get("action") or link_q.get("do") or "").strip().lower()
-    if link_action in {"edit", "login", "logout", "register", "passwd", "admin"}:
+    if _is_blocked_cgi_ui_url(abs_url, link_split):
         return False
     target_slug, target_is_listing = resolve_cgi_wiki_page_slug(abs_url, fallback="")
     if (
@@ -125,6 +161,7 @@ def collect_cgi_wiki_followups(
     include_raw: bool = False,
 ) -> tuple[list[str], list[str]]:
     split = safe_urlsplit(snapshot.final_url)
+    cgi_path = safe_urlsplit(cgi_base).path
     priority_urls = list(base_priority_urls)
     followup_urls: list[str] = []
 
@@ -144,6 +181,11 @@ def collect_cgi_wiki_followups(
         abs_href = safe_urljoin(snapshot.final_url, href)
         if not abs_href:
             continue
+        href_split = safe_urlsplit(abs_href)
+        if not _is_same_cgi_wiki_path(href_split, split, cgi_path):
+            continue
+        if _is_blocked_cgi_ui_url(abs_href, href_split):
+            continue
         if "action=history" in href or "revision=" in href or "action=browse" in href or "raw=1" in href:
             priority_urls.append(abs_href)
         elif is_listing_action:
@@ -161,10 +203,15 @@ def collect_cgi_wiki_followups(
         abs_link = safe_urljoin(snapshot.final_url, link)
         if not abs_link:
             continue
+        link_split = safe_urlsplit(abs_link)
+        if not _is_same_cgi_wiki_path(link_split, split, cgi_path):
+            continue
+        if _is_blocked_cgi_ui_url(abs_link, link_split):
+            continue
         if any(k in link for k in priority_keywords):
             priority_urls.append(abs_link)
         else:
-            if not maybe_promote_cgi_page_link(
+            maybe_promote_cgi_page_link(
                 abs_link,
                 split,
                 cgi_base,
@@ -172,8 +219,7 @@ def collect_cgi_wiki_followups(
                 include_history=is_listing_action,
                 supports_history_action=supports_history_action,
                 include_raw=include_raw,
-            ):
-                followup_urls.append(abs_link)
+            )
 
     return list(dict.fromkeys(priority_urls)), list(dict.fromkeys(followup_urls))
 
@@ -245,8 +291,6 @@ class UseModProWikiAdapter(BaseWikiAdapter):
                 "action=browse",
                 "revision=",
                 "action=rc",
-                "WillkommenImWiki",
-                "TestSeite",
             ),
             supports_history_action=supports_history,
             include_raw=False,

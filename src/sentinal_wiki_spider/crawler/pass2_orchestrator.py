@@ -28,6 +28,10 @@ from sentinal_wiki_spider.crawler.adapters.base import infer_wiki_page_kind
 from sentinal_wiki_spider.crawler.cdp_instrumentation import (
     ANTIBOT_SCRIPT_PATTERNS,
     extract_forms_from_html,
+    is_benign_analytics_url,
+    is_benign_iframe_src,
+    is_exfil_host_url,
+    is_same_origin_or_subdomain,
 )
 from sentinal_wiki_spider.crawler.extractor import AsyncWikiPageExtractor, WikiPageSnapshot
 from sentinal_wiki_spider.crawler.frontier import (
@@ -35,6 +39,7 @@ from sentinal_wiki_spider.crawler.frontier import (
     HostRateLimiter,
     PriorityFrontierQueue,
     canonicalize_url,
+    classify_access_restriction,
     is_access_locked_response,
     is_loopback_host,
     is_rate_limited_response,
@@ -519,10 +524,44 @@ def _synthesize_runtime_and_script_candidates(
             )
         )
 
-    tiny_iframes = [ifr for ifr in tel.hidden_iframes if ifr.get("is_tiny_2x2")]
+    page_ref_url = bver.final_url or snapshot.final_url or snapshot.url
+    in_sandbox = bool(bver.carrier_sandbox_executed)
+
     wum_scripts = [
         sc for sc in tel.dynamic_scripts if "sg-wum.alibaba.com" in str(sc.get("src") or "").lower()
     ]
+    has_antibot_corroboration = bool(
+        in_sandbox
+        or wum_scripts
+        or tel.antibot_script_loads
+        or tel.baxia_hooks
+        or "cdzoo-" in (snapshot.isolated_wiki_prose or "").lower()
+    )
+    tiny_iframes: list[dict[str, Any]] = []
+    for ifr in tel.hidden_iframes:
+        if not ifr.get("is_tiny_2x2"):
+            continue
+        src = str(ifr.get("src") or "").strip()
+        is_blank_or_inline = (not src) or src.lower() in (
+            "about:blank",
+            "javascript:false",
+            "javascript:void(0)",
+            "(inline)",
+            "inline",
+        )
+        if not is_blank_or_inline and is_benign_iframe_src(src, page_url=page_ref_url):
+            continue
+        is_suspicious_src = bool(
+            src
+            and not is_blank_or_inline
+            and (
+                is_exfil_host_url(src)
+                or any(tok in src.lower() for tok in ("alibaba.com", "alicdn.com", "amap.com", "cdzoo-"))
+            )
+        )
+        if in_sandbox or is_suspicious_src or has_antibot_corroboration:
+            tiny_iframes.append(ifr)
+
     if (tiny_iframes or wum_scripts) and "SIG_DOM_MUTATION_SCRIPT_INJECTION" not in seen_rules:
         seen_rules.add("SIG_DOM_MUTATION_SCRIPT_INJECTION")
         detail_tok = str(wum_scripts[0].get("src")) if wum_scripts else f"hidden 2x2 iframe ({tiny_iframes[0].get('src') or 'inline'})"
@@ -534,19 +573,29 @@ def _synthesize_runtime_and_script_candidates(
             )
         )
 
-    if tel.cross_origin_exfil_beacons:
+    genuine_beacons: list[dict[str, Any]] = []
+    for b in tel.cross_origin_exfil_beacons:
+        b_url = str(b.get("url") or "").strip()
+        if not b_url:
+            continue
+        if is_benign_analytics_url(b_url) or is_same_origin_or_subdomain(b_url, page_ref_url):
+            continue
+        if in_sandbox or is_exfil_host_url(b_url) or tel.baxia_hooks or tel.antibot_script_loads:
+            genuine_beacons.append(b)
+
+    if genuine_beacons:
         if "SIG_SEND_BEACON_NO_CORS_LEAK" not in seen_rules:
             seen_rules.add("SIG_SEND_BEACON_NO_CORS_LEAK")
-            b0 = tel.cross_origin_exfil_beacons[0]
+            b0 = genuine_beacons[0]
             synthesized.append(
                 _make_runtime_finding_match(
                     "SIG_SEND_BEACON_NO_CORS_LEAK",
                     snippet=f"CDP runtime cross-origin exfil beacon ({b0.get('kind', 'sendBeacon')}): {b0.get('url', '')}",
-                    metadata={"runtime_exfil_beacons": list(tel.cross_origin_exfil_beacons[:5])},
+                    metadata={"runtime_exfil_beacons": list(genuine_beacons[:5])},
                 )
             )
         if "SIG_WEBHOOK_NTFY_EXFIL" not in seen_rules:
-            for b in tel.cross_origin_exfil_beacons:
+            for b in genuine_beacons:
                 b_url = str(b.get("url") or "")
                 if _RUNTIME_WEBHOOK_EXFIL_RE.search(b_url):
                     seen_rules.add("SIG_WEBHOOK_NTFY_EXFIL")
@@ -562,7 +611,7 @@ def _synthesize_runtime_and_script_candidates(
     if (
         is_authentic_wiki
         and (tel.external_xhr_monkeypatch or tel.external_fetch_monkeypatch)
-        and (tel.cross_origin_exfil_beacons or tel.baxia_hooks or tel.antibot_script_loads)
+        and (genuine_beacons or tel.baxia_hooks or tel.antibot_script_loads)
         and "SIG_XHR_FETCH_MONKEYPATCH" not in seen_rules
     ):
         seen_rules.add("SIG_XHR_FETCH_MONKEYPATCH")
@@ -772,6 +821,12 @@ def _verify_and_score_revision_candidates(
         external_rev_id=rev_rec.external_rev_id,
         author_handle=rev_rec.author_handle or "(unattributed)",
         sanitized_author_handle=sanitized_handle,
+        revision_timestamp=(
+            rev_rec.revision_timestamp.isoformat()
+            if getattr(rev_rec, "revision_timestamp", None) is not None
+            else None
+        ),
+        has_authoritative_timestamp=bool(getattr(rev_rec, "has_authoritative_timestamp", False)),
         sha256_raw=snapshot.dom_sha256,
         extracted_post_text=rev_eval_text,
         cleaned_text=norm_body,
@@ -913,7 +968,7 @@ def _verify_and_score_revision_candidates(
     elif proto_verdict in ("FALSE_WIKI_CATCHALL", "FALSE_WIKI_NON_WIKI_APP", "NON_WIKI_APP_SHELL"):
         s_proto = 0.0
     elif is_authentic_wiki:
-        s_proto = 0.85
+        s_proto = 0.92
     else:
         s_proto = 0.50
 
@@ -1078,6 +1133,8 @@ async def _crawl_single_wiki_async(
     rate_limited_pages = 0
     error_pages = 0
     page_processing_errors = 0
+    login_walled_pages = 0
+    bot_challenged_pages = 0
     touched_profile_ids: set[int] = set()
     retried_urls: set[str] = set()
     seen_body_sha_urls: dict[str, list[str]] = {}
@@ -1473,7 +1530,10 @@ async def _crawl_single_wiki_async(
                 sig_ctx = {
                     "author": sanitized_author,
                     "page_slug": rev_rec.page_slug,
+                    "page_kind": _rkind,
                     "reference_time": ref_clock,
+                    "revision_timestamp": rev_rec.revision_timestamp,
+                    "has_authoritative_timestamp": bool(rev_rec.has_authoritative_timestamp),
                     "http_method": "GET",
                     "get_mutation_candidate": mut_probe.is_get_mutation_candidate and not is_error_or_tombstone,
                 }
@@ -2061,6 +2121,23 @@ async def _crawl_single_wiki_async(
                     )
                     continue
 
+                if (
+                    snapshot.browser_verification is not None
+                    and snapshot.browser_verification.verdict == BrowserDOMVerdict.BROWSER_ERROR
+                    and not (snapshot.raw_html or "").strip()
+                ):
+                    error_pages += 1
+                    emit(
+                        "pass2_page_error",
+                        {
+                            "pass2_job_id": job.id,
+                            "wiki_id": wiki.id,
+                            "url": snapshot.final_url or item.url,
+                            "error": snapshot.browser_verification.error or "Blank/failed browser navigation",
+                        },
+                    )
+                    continue
+
                 if is_rate_limited_response(snapshot.http_status, snapshot.raw_html):
                     rate_limited_pages += 1
                     emit(
@@ -2070,6 +2147,40 @@ async def _crawl_single_wiki_async(
                             "wiki_id": wiki.id,
                             "url": snapshot.final_url or item.url,
                             "error": f"Rate-limited by wiki host (HTTP {snapshot.http_status})",
+                        },
+                    )
+                    continue
+
+                restr_kind = classify_access_restriction(
+                    snapshot.http_status,
+                    snapshot.raw_html or snapshot.visible_text,
+                    title=snapshot.title,
+                    final_url=snapshot.final_url or item.url,
+                    headers=snapshot.headers,
+                )
+                if restr_kind == "bot_challenged":
+                    bot_challenged_pages += 1
+                    gate_rejections["G3_BOT_CHALLENGE_INTERSTITIAL"] += 1
+                    emit(
+                        "pass2_page_error",
+                        {
+                            "pass2_job_id": job.id,
+                            "wiki_id": wiki.id,
+                            "url": snapshot.final_url or item.url,
+                            "error": "Bot challenge interstitial (Cloudflare/Anubis/WAF)",
+                        },
+                    )
+                    continue
+                if restr_kind == "requires_login":
+                    login_walled_pages += 1
+                    gate_rejections["G3_LOGIN_OR_PERMISSION_WALL"] += 1
+                    emit(
+                        "pass2_page_error",
+                        {
+                            "pass2_job_id": job.id,
+                            "wiki_id": wiki.id,
+                            "url": snapshot.final_url or item.url,
+                            "error": f"Login or permission wall (HTTP {snapshot.http_status})",
                         },
                     )
                     continue
@@ -2092,7 +2203,20 @@ async def _crawl_single_wiki_async(
                     )
                     continue
 
-                frontier.register_redirect_host(snapshot.final_url)
+                if item.depth == 0:
+                    frontier.register_redirect_host(snapshot.final_url)
+                elif snapshot.final_url and not frontier.is_in_scope(snapshot.final_url):
+                    error_pages += 1
+                    emit(
+                        "pass2_page_error",
+                        {
+                            "pass2_job_id": job.id,
+                            "wiki_id": wiki.id,
+                            "url": snapshot.final_url,
+                            "error": f"Off-scope post-redirect URL rejected: {snapshot.final_url[:180]}",
+                        },
+                    )
+                    continue
 
                 # Execute Stage 3 carrier sandbox asynchronously BEFORE entering sync SQLite transaction
                 await _run_carrier_sandboxes_for_snapshot(
@@ -2228,30 +2352,63 @@ async def _crawl_single_wiki_async(
             pages_crawled == 0 and persisted_pages_count == 0
         ):
             wiki = repo.get_wiki_target(wiki.id) or wiki
-            wiki.pass2_status = "failed"
-            fail_reason = (
-                f"No readable wiki pages retrieved "
-                f"(rate_limited={rate_limited_pages}, errors={error_pages + page_processing_errors})"
-            )
-            wiki.error_reason = fail_reason[:512]
             if gate_rejections:
                 wiki.gate_rejection_counts_json = dict(gate_rejections)
-            if wiki.ai_verdict not in ("confirmed_ai_swarm", "suspected_ai_activity", "clean_wiki", "rejected_non_wiki"):
-                wiki.ai_verdict = "unverified"
-            updated_wiki = wiki
-            emit(
-                "pass2_wiki_error",
-                {
-                    "pass2_job_id": job.id,
-                    "wiki_id": wiki.id,
-                    "candidate_url": wiki.candidate_url,
-                    "error": fail_reason,
-                },
-            )
+            if bot_challenged_pages > 0 and bot_challenged_pages >= login_walled_pages:
+                wiki.pass2_status = "bot_challenged"
+                wiki.ai_verdict = "bot_challenged"
+                wiki.error_reason = (
+                    f"Blocked by bot challenge interstitial ({bot_challenged_pages} page(s))"
+                )[:512]
+                wiki.last_crawled_at = datetime.now(UTC)
+                updated_wiki = wiki
+            elif login_walled_pages > 0:
+                wiki.pass2_status = "requires_login"
+                wiki.ai_verdict = "requires_login"
+                wiki.has_open_write_surface = False
+                wiki.error_reason = (
+                    f"Wiki requires authentication to read content ({login_walled_pages} login-walled page(s))"
+                )[:512]
+                wiki.last_crawled_at = datetime.now(UTC)
+                updated_wiki = wiki
+            else:
+                wiki.pass2_status = "failed"
+                fail_reason = (
+                    f"No readable wiki pages retrieved "
+                    f"(rate_limited={rate_limited_pages}, errors={error_pages + page_processing_errors})"
+                )
+                wiki.error_reason = fail_reason[:512]
+                if wiki.ai_verdict not in (
+                    "confirmed_ai_swarm",
+                    "suspected_ai_activity",
+                    "post_disclosure_probe",
+                    "clean_wiki",
+                    "rejected_non_wiki",
+                ):
+                    wiki.ai_verdict = "unverified"
+                updated_wiki = wiki
+                emit(
+                    "pass2_wiki_error",
+                    {
+                        "pass2_job_id": job.id,
+                        "wiki_id": wiki.id,
+                        "candidate_url": wiki.candidate_url,
+                        "error": fail_reason,
+                    },
+                )
         else:
             updated_wiki = repo.rollup_wiki_target_verdict(wiki.id)
             if updated_wiki is not None:
                 updated_wiki.gate_rejection_counts_json = dict(gate_rejections)
+                total_attempted = usable_pages_crawled + login_walled_pages + bot_challenged_pages
+                if (updated_wiki.findings_count or 0) == 0 and total_attempted > 0:
+                    if bot_challenged_pages > 0 and (bot_challenged_pages / total_attempted) >= 0.50:
+                        updated_wiki.pass2_status = "bot_challenged"
+                        updated_wiki.ai_verdict = "bot_challenged"
+                    elif login_walled_pages > 0 and (login_walled_pages / total_attempted) >= 0.50:
+                        updated_wiki.pass2_status = "requires_login"
+                        updated_wiki.ai_verdict = "requires_login"
+                        updated_wiki.has_open_write_surface = False
             if was_stopped and updated_wiki:
                 updated_wiki.pass2_status = "failed"
         session.commit()
@@ -2478,7 +2635,32 @@ async def execute_pass2_crawl_async(
     was_stopped = False
     progress_totals = {"pages": 0, "revs": 0, "findings": 0, "rejected": 0}
 
-    host_limiter = HostRateLimiter(max_per_host=2, min_interval_sec=0.35, cooldown_sec=3.5)
+    # Key HostRateLimiter by resolved backend IP so multi-vhost clusters share rate limits (Change 7 §8.3)
+    host_to_ip: dict[str, str] = {}
+    for t_obj in targets:
+        t_ip = str(t_obj.ip_address or "").strip()
+        if t_ip and t_ip != "0.0.0.0":
+            if t_obj.hostname:
+                host_to_ip[t_obj.hostname.lower()] = t_ip
+            u_host = (safe_urlsplit(t_obj.candidate_url or "").hostname or "").lower()
+            if u_host:
+                host_to_ip[u_host] = t_ip
+    for alias_list in cluster_aliases_by_primary.values():
+        for a_id in alias_list:
+            a_obj = repo.get_wiki_target(a_id)
+            if a_obj is not None and a_obj.ip_address and a_obj.ip_address != "0.0.0.0":
+                if a_obj.hostname:
+                    host_to_ip[a_obj.hostname.lower()] = a_obj.ip_address
+                u_host = (safe_urlsplit(a_obj.candidate_url or "").hostname or "").lower()
+                if u_host:
+                    host_to_ip[u_host] = a_obj.ip_address
+
+    host_limiter = HostRateLimiter(
+        max_per_host=2,
+        min_interval_sec=0.35,
+        cooldown_sec=3.5,
+        host_to_ip=host_to_ip,
+    )
 
     timeout = httpx.Timeout(
         connect=min(5.0, config.request_timeout_sec),
@@ -2541,20 +2723,89 @@ async def execute_pass2_crawl_async(
                         total_rejected += rej_cnt
                         agg_gate_rejections.update(g_counts)
                         refreshed = repo.get_wiki_target(target_id)
-                        if refreshed is not None and target_id in cluster_aliases_by_primary:
+                        # Automatic cluster-alias failover (Change 7 §8.4):
+                        # If the primary clustered target fails (e.g., broken HTTPS/HTTP endpoint)
+                        # try sibling aliases in the same host_cluster_id before marking the cluster failed.
+                        effective_rep = refreshed
+                        if (
+                            refreshed is not None
+                            and refreshed.pass2_status == "failed"
+                            and target_id in cluster_aliases_by_primary
+                            and not stopped_mid
+                        ):
                             for alias_id in cluster_aliases_by_primary[target_id]:
                                 alias_row = repo.get_wiki_target(alias_id)
+                                if alias_row is None:
+                                    continue
+                                try:
+                                    ap_cnt, ar_cnt, af_cnt, arej_cnt, ag_counts, a_stopped = await _crawl_single_wiki_async(
+                                        wiki=alias_row,
+                                        job=job,
+                                        client=client,
+                                        browser_pool=browser_pool,
+                                        config=config,
+                                        session=session,
+                                        repo=repo,
+                                        ctrl=ctrl,
+                                        emit=_emit,
+                                        host_limiter=host_limiter,
+                                        base_pages=total_pages,
+                                        base_revs=total_revs,
+                                        base_findings=total_findings,
+                                        fetch_sem=fetch_sem,
+                                        progress_totals=progress_totals,
+                                    )
+                                    total_pages += ap_cnt
+                                    total_revs += ar_cnt
+                                    total_findings += af_cnt
+                                    total_rejected += arej_cnt
+                                    agg_gate_rejections.update(ag_counts)
+                                    if a_stopped:
+                                        stopped_mid = True
+                                    alias_refreshed = repo.get_wiki_target(alias_id)
+                                    if alias_refreshed is not None and alias_refreshed.pass2_status != "failed":
+                                        effective_rep = alias_refreshed
+                                        p_det = dict(alias_refreshed.protocol_details_json or {})
+                                        p_det["cluster_failover_from_id"] = target_id
+                                        alias_refreshed.protocol_details_json = p_det
+                                        # Update the failed primary to reflect cluster failover
+                                        refreshed = repo.get_wiki_target(target_id)
+                                        if refreshed is not None:
+                                            refreshed.pass2_status = "clustered_alias"
+                                            refreshed.ai_verdict = alias_refreshed.ai_verdict
+                                            refreshed.ai_activity_score = alias_refreshed.ai_activity_score
+                                            refreshed.dominant_population = alias_refreshed.dominant_population
+                                            refreshed.pass2_matched_rules_json = list(
+                                                alias_refreshed.pass2_matched_rules_json or []
+                                            )
+                                            refreshed.last_crawled_at = alias_refreshed.last_crawled_at
+                                            r_det = dict(refreshed.protocol_details_json or {})
+                                            r_det["canonical_cluster_target_id"] = int(alias_refreshed.id)
+                                            r_det["canonical_cluster_url"] = str(alias_refreshed.candidate_url or "")
+                                            refreshed.protocol_details_json = r_det
+                                        break
+                                except Exception:
+                                    session.rollback()
+                                    continue
+
+                        if effective_rep is not None and target_id in cluster_aliases_by_primary:
+                            for alias_id in cluster_aliases_by_primary[target_id]:
+                                if alias_id == int(effective_rep.id):
+                                    continue
+                                alias_row = repo.get_wiki_target(alias_id)
                                 if alias_row is not None and alias_row.pass2_status == "clustered_alias":
-                                    alias_row.ai_verdict = refreshed.ai_verdict
-                                    alias_row.ai_activity_score = refreshed.ai_activity_score
-                                    alias_row.dominant_population = refreshed.dominant_population
-                                    alias_row.pass2_matched_rules_json = list(refreshed.pass2_matched_rules_json or [])
-                                    alias_row.last_crawled_at = refreshed.last_crawled_at
-                        if refreshed and refreshed.pass2_status == "failed":
+                                    alias_row.ai_verdict = effective_rep.ai_verdict
+                                    alias_row.ai_activity_score = effective_rep.ai_activity_score
+                                    alias_row.dominant_population = effective_rep.dominant_population
+                                    alias_row.pass2_matched_rules_json = list(
+                                        effective_rep.pass2_matched_rules_json or []
+                                    )
+                                    alias_row.last_crawled_at = effective_rep.last_crawled_at
+                        if effective_rep and effective_rep.pass2_status == "failed":
                             wikis_failed += 1
                         else:
                             wikis_completed += 1
-                        if refreshed and refreshed.ai_verdict in (
+                        if effective_rep and effective_rep.ai_verdict in (
                             "confirmed_ai_swarm",
                             "suspected_ai_activity",
                         ):
@@ -2719,12 +2970,16 @@ async def promote_wikis_to_pass2_async(
             w for w in repo.get_wiki_targets_by_ids(wiki_target_ids) if w.is_wiki
         ]
     else:
-        candidates = repo.list_wiki_targets(
-            only_wikis=True,
-            min_wiki_score=min_wiki_score,
-            pass1_job_id=pass1_job_id,
-            limit=200,
-        )
+        candidates = [
+            w
+            for w in repo.list_wiki_targets(
+                only_wikis=True,
+                min_wiki_score=min_wiki_score,
+                pass1_job_id=pass1_job_id,
+                limit=200,
+            )
+            if w.pass1_status not in ("wiki_requires_login", "bot_challenged")
+        ]
 
     if not candidates:
         return {

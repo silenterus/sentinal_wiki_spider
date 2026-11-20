@@ -1,9 +1,10 @@
-"""Stage 4 Per-Signature Semantic Verification Registry covering all 38 SIG_* rules."""
+"""Stage 4 Per-Signature Semantic Verification Registry covering all 39 SIG_* rules."""
 
 from __future__ import annotations
 
 from sentinal_wiki_spider.forensics.sig_verifiers.common import (
     ALL_38_RULE_SPECS,
+    ALL_RULE_SPECS,
     BUILTIN_RECOVERED_SEQUENCES,
     RULE_SPEC_BY_ID,
     BenchmarkSequence,
@@ -24,6 +25,7 @@ SIG_VERIFIERS = SIG_VERIFIER_REGISTRY
 
 __all__ = [
     "ALL_38_RULE_SPECS",
+    "ALL_RULE_SPECS",
     "BUILTIN_RECOVERED_SEQUENCES",
     "RULE_SPEC_BY_ID",
     "SIG_VERIFIERS",

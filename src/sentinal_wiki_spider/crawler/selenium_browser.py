@@ -416,6 +416,12 @@ class SeleniumCDPWorkerPool(BrowserBackend):
                     driver.execute_cdp_cmd("Network.setBlockedURLs", {"urls": []})
                 except Exception:
                     pass
+                # Reset pooled tab to about:blank before navigating so failed/download
+                # responses cannot bleed the previous target's DOM into this snapshot.
+                try:
+                    driver.get("about:blank")
+                except Exception:
+                    pass
                 self._drain_logs(driver)
 
                 driver.get(url)
@@ -425,74 +431,94 @@ class SeleniumCDPWorkerPool(BrowserBackend):
                 settle_s = min(0.06, self.render_settle_ms / 1000.0) if is_local_url else (self.render_settle_ms / 1000.0)
                 time.sleep(settle_s)
 
-                raw_html = driver.page_source or ""
-                dom_info = driver.execute_script(DOM_WIKI_ISOLATION_JS, wiki_engine) or {}
-                raw_telemetry = driver.execute_script("return window.__sentinalValidatorTelemetry || {};")
-                # Always drain performance logs so main_doc_status / main_doc_headers are captured accurately
-                perf_logs, browser_logs = self._drain_logs(driver)
-
-                res.final_url = str(dom_info.get("final_url") or driver.current_url or url)
-                res.page_title = str(dom_info.get("title") or driver.title or "")
-                res.wiki_container_selector = dom_info.get("selector")
-                res.isolated_wiki_prose = str(dom_info.get("isolated_prose") or "")
-                res.runtime_telemetry = parse_runtime_telemetry(raw_telemetry)
-
-                cdp_summary, console_errs = parse_cdp_performance_logs(perf_logs, browser_logs)
-                if not capture_cdp:
-                    cdp_summary.requests = []
-                res.cdp_network_summary = cdp_summary
-                res.runtime_telemetry.console_errors.extend(console_errs)
-
-                if res.final_url.startswith("chrome-error://") or (
-                    cdp_summary.main_doc_status is None
-                    and any(
-                        tok in raw_html
-                        for tok in (
-                            "ERR_CONNECTION_REFUSED",
-                            "ERR_NAME_NOT_RESOLVED",
-                            "ERR_TIMED_OUT",
-                            "ERR_EMPTY_RESPONSE",
-                            "ERR_CONNECTION_RESET",
-                        )
-                    )
-                ):
+                cur_url = str(driver.current_url or "")
+                is_http_target = url.lower().startswith(("http://", "https://"))
+                nav_blank_or_download = is_http_target and (
+                    cur_url in ("", "about:blank", "data:,") or cur_url.startswith("data:")
+                )
+                if nav_blank_or_download:
+                    # Drain any partial logs without letting stale/blank DOM pass as valid content
+                    perf_logs, browser_logs = self._drain_logs(driver)
+                    cdp_summary, console_errs = parse_cdp_performance_logs(perf_logs, browser_logs)
+                    if not capture_cdp:
+                        cdp_summary.requests = []
+                    res.cdp_network_summary = cdp_summary
+                    res.runtime_telemetry.console_errors.extend(console_errs)
+                    res.final_url = url
                     res.verdict = BrowserDOMVerdict.BROWSER_ERROR
                     res.browser_score = 0.0
-                    res.error = f"Browser network navigation error for {url}"
+                    res.error = f"Navigation did not commit (blank/download response) for {url}"
+                    raw_html = ""
+                    dom_info = {}
                 else:
-                    if capture_screenshot and (cdp_summary.main_doc_status or 200) < 400:
-                        try:
-                            shot = driver.execute_cdp_cmd(
-                                "Page.captureScreenshot", {"format": "png", "fromSurface": True}
+                    raw_html = driver.page_source or ""
+                    dom_info = driver.execute_script(DOM_WIKI_ISOLATION_JS, wiki_engine) or {}
+                    raw_telemetry = driver.execute_script("return window.__sentinalValidatorTelemetry || {};")
+                    # Always drain performance logs so main_doc_status / main_doc_headers are captured accurately
+                    perf_logs, browser_logs = self._drain_logs(driver)
+
+                    res.final_url = str(dom_info.get("final_url") or cur_url or url)
+                    res.page_title = str(dom_info.get("title") or driver.title or "")
+                    res.wiki_container_selector = dom_info.get("selector")
+                    res.isolated_wiki_prose = str(dom_info.get("isolated_prose") or "")
+                    res.runtime_telemetry = parse_runtime_telemetry(raw_telemetry)
+
+                    cdp_summary, console_errs = parse_cdp_performance_logs(perf_logs, browser_logs)
+                    if not capture_cdp:
+                        cdp_summary.requests = []
+                    res.cdp_network_summary = cdp_summary
+                    res.runtime_telemetry.console_errors.extend(console_errs)
+
+                    if res.final_url.startswith("chrome-error://") or (
+                        cdp_summary.main_doc_status is None
+                        and any(
+                            tok in raw_html
+                            for tok in (
+                                "ERR_CONNECTION_REFUSED",
+                                "ERR_NAME_NOT_RESOLVED",
+                                "ERR_TIMED_OUT",
+                                "ERR_EMPTY_RESPONSE",
+                                "ERR_CONNECTION_RESET",
                             )
-                            if shot and shot.get("data"):
-                                res.screenshot_full_bytes = base64.b64decode(shot["data"])
-                        except Exception:
-                            try:
-                                res.screenshot_full_bytes = driver.get_screenshot_as_png()
-                            except Exception:
-                                pass
-
-                        if (
-                            res.wiki_container_selector
-                            and not res.wiki_container_selector.startswith("body>")
-                            and ":prowiki-" not in res.wiki_container_selector
-                        ):
-                            try:
-                                from selenium.webdriver.common.by import By
-
-                                el = driver.find_element(By.CSS_SELECTOR, res.wiki_container_selector)
-                                res.screenshot_element_bytes = el.screenshot_as_png
-                            except Exception:
-                                pass
-
-                    if res.wiki_container_selector and res.isolated_wiki_prose:
-                        res.verdict = BrowserDOMVerdict.DOM_PROSE_CONFIRMED
-                        res.browser_score = 0.96
-                    else:
-                        res.chrome_bleed_detected = True
-                        res.verdict = BrowserDOMVerdict.DOM_CHROME_OR_SCRIPT_BLEED
+                        )
+                    ):
+                        res.verdict = BrowserDOMVerdict.BROWSER_ERROR
                         res.browser_score = 0.0
+                        res.error = f"Browser network navigation error for {url}"
+                    else:
+                        if capture_screenshot and (cdp_summary.main_doc_status or 200) < 400:
+                            try:
+                                shot = driver.execute_cdp_cmd(
+                                    "Page.captureScreenshot", {"format": "png", "fromSurface": True}
+                                )
+                                if shot and shot.get("data"):
+                                    res.screenshot_full_bytes = base64.b64decode(shot["data"])
+                            except Exception:
+                                try:
+                                    res.screenshot_full_bytes = driver.get_screenshot_as_png()
+                                except Exception:
+                                    pass
+
+                            if (
+                                res.wiki_container_selector
+                                and not res.wiki_container_selector.startswith("body>")
+                                and ":prowiki-" not in res.wiki_container_selector
+                            ):
+                                try:
+                                    from selenium.webdriver.common.by import By
+
+                                    el = driver.find_element(By.CSS_SELECTOR, res.wiki_container_selector)
+                                    res.screenshot_element_bytes = el.screenshot_as_png
+                                except Exception:
+                                    pass
+
+                        if res.wiki_container_selector and res.isolated_wiki_prose:
+                            res.verdict = BrowserDOMVerdict.DOM_PROSE_CONFIRMED
+                            res.browser_score = 0.96
+                        else:
+                            res.chrome_bleed_detected = True
+                            res.verdict = BrowserDOMVerdict.DOM_CHROME_OR_SCRIPT_BLEED
+                            res.browser_score = 0.0
         except Exception as exc:
             res.verdict = BrowserDOMVerdict.BROWSER_ERROR
             res.browser_score = 0.50
@@ -572,6 +598,10 @@ class SeleniumCDPWorkerPool(BrowserBackend):
                         "Network.setBlockedURLs",
                         {"urls": _SANDBOX_BLOCKED_URL_PATTERNS},
                     )
+                except Exception:
+                    pass
+                try:
+                    driver.get("about:blank")
                 except Exception:
                     pass
                 self._drain_logs(driver)

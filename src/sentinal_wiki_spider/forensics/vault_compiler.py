@@ -1264,7 +1264,28 @@ async def validate_records_async(
 
                 for f in rev.findings:
                     g_hard = 0.0 if f.hard_rejected else 1.0
+                    eff_s_proto = (
+                        0.95
+                        if (
+                            t.protocol_result is not None
+                            and (
+                                t.protocol_result.verdict == ProtocolVerdict.SKIPPED_OFFLINE_MODE
+                                or (
+                                    t.protocol_result.verdict == ProtocolVerdict.LIKELY_WIKI_PARTIAL
+                                    and "offline_html_wiki_markers" in (t.protocol_result.engine_markers_found or [])
+                                )
+                            )
+                            and is_auth_wiki
+                            and not is_non_wiki
+                        )
+                        else s_proto
+                    )
                     s_browser = f.browser_result.browser_score if f.browser_result else 0.0
+                    if (
+                        f.browser_result is not None
+                        and f.browser_result.verdict == BrowserDOMVerdict.OFFLINE_DOM_PROSE_CONFIRMED
+                    ):
+                        s_browser = max(0.92, s_browser)
                     if (
                         s_browser == 0.0
                         and f.sig_result is not None
@@ -1278,7 +1299,7 @@ async def validate_records_async(
                     breakdown = compute_composite_score(
                         g_hard=g_hard,
                         s_struct=f.struct_score,
-                        s_proto=s_proto,
+                        s_proto=eff_s_proto,
                         s_browser=s_browser,
                         s_sig=f.sig_result.semantic_score if f.sig_result else 0.0,
                         s_corpus=f.corpus_match.corpus_score,

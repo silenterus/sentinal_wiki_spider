@@ -50,7 +50,6 @@ _WRITE_INPUT_FIELDS = {
 }
 
 STATE_CHANGE_ACTIONS = {
-    "edit",
     "save",
     "submit",
     "post",
@@ -61,6 +60,17 @@ STATE_CHANGE_ACTIONS = {
     "update",
     "revert",
     "comment",
+}
+
+_INLINE_WRITE_PAYLOAD_KEYS = {
+    "text",
+    "content",
+    "body",
+    "wikitext",
+    "wptextbox1",
+    "data",
+    "payload",
+    "summary",
 }
 
 
@@ -106,6 +116,15 @@ def inspect_url_and_forms_for_get_mutation(
         q_pairs = parse_qsl(split.query.replace(";", "&"), keep_blank_values=True)
         if any(k.lower() in REDIRECT_PARAM_KEYS for k, _ in q_pairs) and SPIDER_PROBE_MARKERS_RE.search(candidate_url):
             continue
+        has_inline_write_payload = any(
+            pk.lower() in _INLINE_WRITE_PAYLOAD_KEYS and len(pv.strip()) > 5
+            for pk, pv in q_pairs
+        )
+        has_verb_override = any(
+            pk.lower() in {"_method", "http_method", "x-http-method-override"}
+            and pv.strip().upper() in {"POST", "PUT", "PATCH", "DELETE"}
+            for pk, pv in q_pairs
+        )
         for k, v in q_pairs:
             kl = k.lower()
             vl = v.lower()
@@ -121,9 +140,11 @@ def inspect_url_and_forms_for_get_mutation(
                 effective_method = vl.upper()
                 reasons.append(f"Query verb override {k}={v}")
             elif kl in {"action", "op", "operation"} and vl in STATE_CHANGE_ACTIONS:
-                matched_keys.append(k)
-                effective_method = "SIMULATED_MUTATION"
-                reasons.append(f"State-mutating query action {k}={v}")
+                if has_inline_write_payload or has_verb_override:
+                    matched_keys.append(k)
+                    if effective_method == "GET":
+                        effective_method = "SIMULATED_MUTATION"
+                    reasons.append(f"State-mutating query action {k}={v} with inline payload/override")
             elif kl in MUTATION_QUERY_KEYS and (len(v) > 120 or len(candidate_url) > 380):
                 matched_keys.append(k)
                 effective_method = "SIMULATED_MUTATION"
@@ -139,10 +160,12 @@ def inspect_url_and_forms_for_get_mutation(
             if nm:
                 input_names.add(str(nm).lower())
         has_textarea = bool(f.get("textareas") or f.get("has_textarea"))
+        has_password = any(str(inp.get("type") or "").lower() == "password" for inp in inputs)
         write_fields = input_names & _WRITE_INPUT_FIELDS
-        # Reject benign site search / auth forms (e.g. PrestaShop /search?s=..., WordPress /?s=...)
+        # Reject benign site search / auth / password forms (e.g. PrestaShop /search?s=..., WordPress /?s=..., wiki login)
         if not has_textarea and (
-            _SEARCH_FORM_ACTION_RE.search(f_action)
+            has_password
+            or _SEARCH_FORM_ACTION_RE.search(f_action)
             or LOGIN_AUTH_PATH_RE.search(f_action)
             or (input_names and input_names.issubset(_SEARCH_ONLY_INPUTS))
         ):

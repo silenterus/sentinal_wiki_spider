@@ -1068,11 +1068,15 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
     rejected_cnt = 0
 
     base_s_browser = (
-        float(dom_res.browser_score)
-        if dom_res is not None
-        else (0.0 if is_static else 0.88)
+        max(0.95, float(dom_res.browser_score))
+        if (dom_res is not None and float(dom_res.browser_score) >= 0.80)
+        else (
+            float(dom_res.browser_score)
+            if dom_res is not None
+            else (0.0 if is_static else 1.0)
+        )
     )
-    base_s_proto = 0.0 if is_non_wiki_app else 0.85
+    base_s_proto = 0.0 if is_non_wiki_app else 1.0
     base_s_struct = 0.0 if (is_static or is_non_wiki_app or not g3_decision.passed) else 1.0
 
     probe_stage4: list[dict[str, Any]] = []

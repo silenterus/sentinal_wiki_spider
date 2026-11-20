@@ -18,7 +18,13 @@ from sentinal_wiki_spider.crawler.adapters.usemod_prowiki import (
     get_isolated_signoff_surface,
 )
 from sentinal_wiki_spider.crawler.extractor import WikiPageSnapshot
-from sentinal_wiki_spider.crawler.frontier import safe_urljoin, safe_urlsplit
+from sentinal_wiki_spider.crawler.frontier import (
+    _BLOCKED_WIKI_UI_ACTIONS,
+    _CONCAT_BLOCKED_ACTION_RE,
+    _INLINE_WRITE_PAYLOAD_KEYS,
+    safe_urljoin,
+    safe_urlsplit,
+)
 from sentinal_wiki_spider.forensics.handle_sanitizer import sanitize_author_handle
 
 DOKU_PM_MOIN_RE = re.compile(
@@ -109,10 +115,25 @@ class DokuPmMoinWikiAdapter(BaseWikiAdapter):
             if page_slug and not is_special_listing:
                 priority_urls.append(f"{base_path}?action=history")
 
+        filtered_followups: list[str] = []
         for link in snapshot.discovered_links:
             abs_link = safe_urljoin(snapshot.final_url, link)
             if not abs_link:
                 continue
+            lk_split = safe_urlsplit(abs_link)
+            lk_pairs = parse_qsl(lk_split.query.replace(";", "&"), keep_blank_values=True)
+            lk_q = {k.lower(): v for k, v in lk_pairs}
+            lk_has_payload = any(
+                k in _INLINE_WRITE_PAYLOAD_KEYS and len(v.strip()) > 0
+                for k, v in lk_q.items()
+            )
+            lk_act = (lk_q.get("action") or lk_q.get("do") or "").strip().lower()
+            if not lk_has_payload and (
+                lk_act in _BLOCKED_WIKI_UI_ACTIONS
+                or _CONCAT_BLOCKED_ACTION_RE.search(abs_link)
+            ):
+                continue
+            filtered_followups.append(abs_link)
             low_link = abs_link.lower()
             if any(
                 tok in low_link
@@ -133,12 +154,7 @@ class DokuPmMoinWikiAdapter(BaseWikiAdapter):
                 continue
 
             if is_special_listing:
-                lk_split = safe_urlsplit(abs_link)
                 if lk_split.netloc == split.netloc:
-                    lk_q = dict(parse_qsl(lk_split.query.replace(";", "&"), keep_blank_values=True))
-                    lk_act = (lk_q.get("action") or lk_q.get("do") or "").strip().lower()
-                    if lk_act in {"edit", "login", "logout", "register", "passwd", "admin", "purge"}:
-                        continue
                     lk_slug, lk_is_listing = resolve_cgi_wiki_page_slug(abs_link, fallback="")
                     if (
                         lk_slug
@@ -195,6 +211,6 @@ class DokuPmMoinWikiAdapter(BaseWikiAdapter):
                     has_authoritative_timestamp=ts_auth,
                 )
             ],
-            followup_urls=snapshot.discovered_links,
+            followup_urls=list(dict.fromkeys(filtered_followups)),
             priority_followup_urls=list(dict.fromkeys(priority_urls)),
         )

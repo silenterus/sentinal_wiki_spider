@@ -194,7 +194,15 @@ def infer_wiki_page_kind(url: str, page_slug: str) -> str:
         or "titleindex" in low_s
     ):
         return "page_index"
-    if "action=history" in low_u or "do=revisions" in low_u or "action=info" in low_u or "action=diff" in low_u:
+    if (
+        "action=history" in low_u
+        or "do=revisions" in low_u
+        or "action=info" in low_u
+        or "action=diff" in low_u
+        or "list=logevents" in low_u
+        or "special:log" in low_u
+        or "special:log" in low_s
+    ):
         return "history"
     if "revision=" in low_u or "oldid=" in low_u or "rev=" in low_u or "prop=revisions" in low_u:
         return "revision"

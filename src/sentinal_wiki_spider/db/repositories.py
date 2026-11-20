@@ -38,6 +38,37 @@ from sentinal_wiki_spider.forensics.diff_engine import (
 )
 from sentinal_wiki_spider.forensics.portrait_summarizer import summarize_handle_cohort_metrics
 from sentinal_wiki_spider.forensics.signatures import SIGNATURE_RULES
+from sentinal_wiki_spider.forensics.structural_signals import (
+    StructuralEditEvent,
+    analyze_wiki_structural_signals,
+)
+
+# High-specificity anchor rules capable of confirming an AI swarm on their own
+# when verified as VERIFIED_TRUE_POSITIVE with confidence >= 0.80 (Change 7 §8.2).
+ANCHOR_SWARM_RULES = frozenset(
+    {
+        "SIG_PRNG_SEED_CRACKING",
+        "SIG_STATE5_SIGNAL_TOKEN",
+        "SIG_DELIMITER_ENVELOPE",
+        "SIG_ZERO_CONTEXT_CONTINUATION",
+        "SIG_YOURLS_BOARD_INBOX_RELAY",
+        "SIG_JQP_SERVER_SIDE_FILTER",
+        "SIG_CROSS_SITE_FILTER_HASH_REUSE",
+        "SIG_NO_PROXY_HOST_FORGERY",
+        "SIG_HEARTBEAT_COUNTER_BEACON",
+        "SIG_WIKI_TEMPLATE_URL_ASSEMBLY",
+        "SIG_RUBYGEMS_METADATA_TUNNEL",
+        "SIG_BASE64_HTML_CARRIER",
+        "SIG_ANTIBOT_SCRIPT_HARNESS",
+        "SIG_BAXIA_TOKEN_INTERCEPTOR",
+        "SIG_AMAP_POI_SCRAPE_HARNESS",
+        "SIG_WEBHOOK_NTFY_EXFIL",
+        "SIG_EXPLICIT_AGENT_SELF_DISCLOSURE",
+        "SIG_NTFY_SWARM_TOPIC_STREAM",
+        "SIG_AUTONOMOUS_MAILBOX_CALLBACK",
+    }
+)
+POST_DISCLOSURE_PROBE_RULES = frozenset({"SIG_POST_DISCLOSURE_REPLICA_PROBE"})
 
 _RULE_CATALOG: dict[str, dict[str, Any]] = {
     r.rule_id: {
@@ -426,6 +457,7 @@ def serialize_wiki_target(w: WikiTarget) -> dict[str, Any]:
         "protocol_verdict": w.protocol_verdict or "UNVERIFIED",
         "protocol_score": round(float(w.protocol_score if w.protocol_score is not None else 0.5), 4),
         "protocol_details": w.protocol_details_json or {},
+        "structural_signals": (w.protocol_details_json or {}).get("structural_signals"),
         "landing_screenshot_path": w.landing_screenshot_path,
         "rejection_summary": w.rejection_summary or "",
         "gate_rejection_counts": w.gate_rejection_counts_json or {},
@@ -566,6 +598,17 @@ def _build_verdict_summary(wiki: WikiTarget, pages: list[WikiPage], findings: li
             f"Rejected as non-wiki / catch-all endpoint "
             f"(pass1_status={wiki.pass1_status}, protocol={wiki.protocol_verdict})."
         )
+    if wiki.ai_verdict == "requires_login" or wiki.pass1_status == "wiki_requires_login" or wiki.pass2_status == "requires_login":
+        detail = f" ({wiki.error_reason})" if wiki.error_reason else ""
+        return (
+            f"Wiki requires login/authentication to view or read content{detail} "
+            f"({wiki.wiki_engine}, Pass 1 confidence {wiki.wiki_confidence_score:.2f})."
+        )
+    if wiki.ai_verdict == "bot_challenged" or wiki.pass1_status == "bot_challenged" or wiki.pass2_status == "bot_challenged":
+        detail = f" ({wiki.error_reason})" if wiki.error_reason else ""
+        return (
+            f"Target is gated behind a bot-challenge interstitial (Cloudflare/Anubis/WAF){detail}."
+        )
     if wiki.pass2_status == "failed":
         reason_detail = f": {wiki.error_reason}" if wiki.error_reason else " or target was unreachable"
         return (
@@ -602,6 +645,13 @@ def _build_verdict_summary(wiki: WikiTarget, pages: list[WikiPage], findings: li
             f"Confirmed autonomous AI agent activity ({wiki.dominant_population}) across "
             f"{wiki.revisions_analyzed_count} revision(s) on {slug_text}. "
             f"Triggered {wiki.findings_count} signature match(es) ({top_rules})."
+        )
+    if wiki.ai_verdict == "post_disclosure_probe":
+        top_rules = ", ".join(dict.fromkeys(f.rule_id for f in findings[:4]))
+        return (
+            f"Post-disclosure human/researcher replica probe activity detected across "
+            f"{wiki.revisions_analyzed_count} revision(s) on {slug_text} ({top_rules}). "
+            f"Isolated from confirmed original AI swarm verdicts."
         )
     if wiki.ai_verdict == "suspected_ai_activity":
         return (
@@ -866,7 +916,16 @@ class WikiSpiderRepository:
                 pass1_matched_rules_json=list(pass1_matched_rules or []),
                 response_snippet_redacted=response_snippet_redacted,
                 last_probed_at=last_probed_at or datetime.now(UTC),
-                ai_verdict=ai_verdict or ("rejected_non_wiki" if pass1_status in ("non_wiki_app_shell", "false_wiki_catchall", "false_wiki_non_wiki_app") else "unverified"),
+                ai_verdict=ai_verdict
+                or (
+                    "rejected_non_wiki"
+                    if pass1_status in ("non_wiki_app_shell", "false_wiki_catchall", "false_wiki_non_wiki_app")
+                    else (
+                        "requires_login"
+                        if pass1_status == "wiki_requires_login"
+                        else ("bot_challenged" if pass1_status == "bot_challenged" else "unverified")
+                    )
+                ),
             )
             self.session.add(row)
             self.session.flush()
@@ -923,6 +982,10 @@ class WikiSpiderRepository:
             existing.ai_verdict = ai_verdict[:32]
         elif pass1_status in ("non_wiki_app_shell", "false_wiki_catchall", "false_wiki_non_wiki_app"):
             existing.ai_verdict = "rejected_non_wiki"
+        elif pass1_status == "wiki_requires_login":
+            existing.ai_verdict = "requires_login"
+        elif pass1_status == "bot_challenged":
+            existing.ai_verdict = "bot_challenged"
         if page_title:
             existing.page_title = page_title[:1024]
         existing.has_open_write_surface = has_open_write_surface
@@ -977,6 +1040,22 @@ class WikiSpiderRepository:
                     WikiTarget.pass1_status.in_(
                         ("non_wiki_app_shell", "false_wiki_catchall", "false_wiki_non_wiki_app")
                     ),
+                )
+            )
+        elif ai_verdict == "bot_challenged":
+            stmt = stmt.where(
+                or_(
+                    WikiTarget.ai_verdict == "bot_challenged",
+                    WikiTarget.pass1_status == "bot_challenged",
+                    WikiTarget.pass2_status == "bot_challenged",
+                )
+            )
+        elif ai_verdict == "requires_login":
+            stmt = stmt.where(
+                or_(
+                    WikiTarget.ai_verdict == "requires_login",
+                    WikiTarget.pass1_status == "wiki_requires_login",
+                    WikiTarget.pass2_status == "requires_login",
                 )
             )
         else:
@@ -1034,50 +1113,138 @@ class WikiSpiderRepository:
 
         revs_count = sum(len(p.revisions) for p in pages)
         handles_set: set[str] = set()
+        struct_events: list[StructuralEditEvent] = []
+        rc_texts: list[str] = []
         for p in pages:
             for r in p.revisions:
                 if r.author_handle and not r.author_handle.startswith("(") and not getattr(r, "handle_was_sanitized", False):
                     handles_set.add(r.author_handle)
+                struct_events.append(
+                    StructuralEditEvent(
+                        page_slug=p.page_slug or "",
+                        author_handle=r.author_handle or "(unattributed)",
+                        timestamp=r.revision_timestamp,
+                    )
+                )
+                if (p.page_kind or "").lower() == "recent_changes":
+                    rc_body = r.cleaned_text_redacted or r.isolated_wiki_prose_redacted or ""
+                    if rc_body:
+                        rc_texts.append(rc_body)
+
+        struct_signals = analyze_wiki_structural_signals(struct_events, rc_texts=rc_texts)
+        proto_details = dict(wiki.protocol_details_json or {})
+        proto_details["structural_signals"] = struct_signals
+        wiki.protocol_details_json = proto_details
 
         # Active (non-rejected) findings drive verdict rollup
         active_findings = [
             f for f in findings if (f.validation_verdict or "VERIFIED_TRUE_POSITIVE") != "REJECTED_FALSE_POSITIVE"
         ]
+        probe_findings = [
+            f
+            for f in active_findings
+            if f.rule_id in POST_DISCLOSURE_PROBE_RULES
+            or (f.evidence_metadata_json or {}).get("activity_epoch") == "post_disclosure_probe"
+        ]
+        non_probe_findings = [f for f in active_findings if f not in probe_findings]
+
         unique_rules = list(dict.fromkeys(f.rule_id for f in active_findings))
-        max_conf = max((float(f.confidence_score or 0.0) for f in active_findings), default=0.0)
+        non_probe_unique_rules = list(dict.fromkeys(f.rule_id for f in non_probe_findings))
+        max_conf = max((float(f.confidence_score or 0.0) for f in non_probe_findings), default=0.0)
+        max_probe_conf = max((float(f.confidence_score or 0.0) for f in probe_findings), default=0.0)
         max_page_score = max((float(p.composite_ai_score or 0.0) for p in pages), default=0.0)
-        verified_tp = [
-            f for f in active_findings
-            if (f.validation_verdict or "") == "VERIFIED_TRUE_POSITIVE" and float(f.confidence_score or 0.0) >= 0.80
+
+        verified_tp_anchor = [
+            f
+            for f in non_probe_findings
+            if f.rule_id in ANCHOR_SWARM_RULES
+            and (f.validation_verdict or "") == "VERIFIED_TRUE_POSITIVE"
+            and float(f.confidence_score or 0.0) >= 0.80
         ]
-        corroborated = [
-            f for f in active_findings if (f.validation_verdict or "") == "CORROBORATED_SUSPICIOUS"
-        ]
-        corroborated_lanes = {f.technique_lane for f in corroborated}
-        has_high_or_crit = any(f.severity in ("high", "critical") for f in active_findings)
+        distinct_lanes = {f.technique_lane for f in non_probe_findings if f.technique_lane}
+        distinct_families = {f.family for f in non_probe_findings if f.family}
+        has_high_or_crit = any(f.severity in ("high", "critical") for f in non_probe_findings)
+
+        distinct_camel_ids: set[str] = set()
+        for f in non_probe_findings:
+            if f.rule_id == "SIG_CAMELCASE_SWARM_HANDLE_OR_PAGE" and (f.validation_verdict or "") in (
+                "VERIFIED_TRUE_POSITIVE",
+                "CORROBORATED_SUSPICIOUS",
+            ):
+                em = f.evidence_metadata_json or {}
+                multi_ids = em.get("matched_identifiers") or (em.get("semantic_artifacts") or {}).get("matched_identifiers")
+                if isinstance(multi_ids, list):
+                    for mid in multi_ids:
+                        mid_s = str(mid or "").strip().lower()
+                        if mid_s:
+                            distinct_camel_ids.add(mid_s)
+                ident = (
+                    str(em.get("handle_or_slug") or "")
+                    or str((em.get("semantic_artifacts") or {}).get("identifier") or "")
+                    or str(f.clean_matched_token or "")
+                    or str(f.matched_snippet or "")
+                ).strip().lower()
+                if ident:
+                    distinct_camel_ids.add(ident)
 
         is_rejected_non_wiki = (
             wiki.ai_verdict == "rejected_non_wiki"
             or wiki.pass1_status in ("non_wiki_app_shell", "false_wiki_catchall", "false_wiki_non_wiki_app")
             or (wiki.protocol_verdict or "") in ("FALSE_WIKI_CATCHALL", "FALSE_WIKI_NON_WIKI_APP")
         )
+        struct_triggered_count = len(struct_signals.get("signals_triggered") or [])
+        struct_boost = float(struct_signals.get("structural_boost") or 0.0)
 
-        if is_rejected_non_wiki and not verified_tp:
+        if is_rejected_non_wiki and not verified_tp_anchor:
             ai_score = 0.0
             verdict = "rejected_non_wiki"
-        elif active_findings:
-            multi_rule_bonus = min(0.08, 0.02 * max(0, len(unique_rules) - 1))
-            if verified_tp or has_high_or_crit or len(unique_rules) >= 2:
-                ai_score = round(min(1.0, max(max_conf, max_page_score) + multi_rule_bonus), 4)
+        elif not non_probe_findings and probe_findings:
+            ai_score = round(min(0.65, max(0.35, max_probe_conf)), 4)
+            verdict = "post_disclosure_probe"
+        elif non_probe_findings:
+            multi_rule_bonus = min(0.08, 0.02 * max(0, len(non_probe_unique_rules) - 1))
+            cohort_bonus = 0.05 if len(distinct_camel_ids) >= 3 else 0.0
+            if (
+                verified_tp_anchor
+                or has_high_or_crit
+                or len(non_probe_unique_rules) >= 2
+                or len(distinct_camel_ids) >= 3
+            ):
+                ai_score = round(
+                    min(1.0, max(max_conf, max_page_score) + multi_rule_bonus + cohort_bonus + struct_boost),
+                    4,
+                )
             else:
-                ai_score = round(min(0.62, max(0.32, max_conf * 0.72)), 4)
+                ai_score = round(min(0.62, max(0.32, max_conf * 0.72 + struct_boost)), 4)
 
-            if verified_tp or (len(corroborated) >= 2 and len(corroborated_lanes) >= 2 and ai_score >= 0.65):
+            has_multi_signal = (
+                len(non_probe_unique_rules) >= 2
+                and (
+                    len(distinct_lanes) >= 2
+                    or len(distinct_families) >= 2
+                    or len(non_probe_unique_rules) >= 3
+                )
+            )
+            has_multi_camel_cohort = len(distinct_camel_ids) >= 3 and ai_score >= 0.65
+            has_structural_corroboration = struct_triggered_count >= 2 and ai_score >= 0.75
+
+            if (
+                verified_tp_anchor
+                or (has_multi_signal and ai_score >= 0.75)
+                or has_multi_camel_cohort
+                or has_structural_corroboration
+            ):
                 verdict = "confirmed_ai_swarm"
-            elif ai_score >= 0.25 or active_findings:
+            elif ai_score >= 0.25 or non_probe_findings:
                 verdict = "suspected_ai_activity"
             else:
                 verdict = "clean_wiki"
+        elif (
+            struct_triggered_count >= 2
+            and "M_identity_multiplicity" in (struct_signals.get("signals_triggered") or [])
+        ):
+            ai_score = round(max(0.45, min(0.65, max_page_score + struct_boost)), 4)
+            verdict = "suspected_ai_activity"
         else:
             ai_score = round(min(0.24, max_page_score), 4)
             verdict = "clean_wiki"
@@ -1085,7 +1252,9 @@ class WikiSpiderRepository:
         tq_max = max((float(p.timed_quiz_score or 0.0) for p in pages), default=0.0)
         rc_max = max((float(p.retrieval_cache_score or 0.0) for p in pages), default=0.0)
         ce_max = max((float(p.carrier_exfil_score or 0.0) for p in pages), default=0.0)
-        if verdict in ("clean_wiki", "rejected_non_wiki") and max(tq_max, rc_max, ce_max) < 0.20:
+        if verdict == "post_disclosure_probe":
+            dom_pop = "post_disclosure_probe"
+        elif verdict in ("clean_wiki", "rejected_non_wiki", "requires_login", "bot_challenged") and max(tq_max, rc_max, ce_max) < 0.20:
             dom_pop = "benign"
         else:
             dom_pop = resolve_dominant_population(tq_max, rc_max, ce_max, ai_score)
@@ -3036,6 +3205,20 @@ class WikiSpiderRepository:
         wikis = [t for t in all_targets if t.is_wiki]
 
         verdict_counts: Counter[str] = Counter(w.ai_verdict for w in wikis)
+        requires_login_count = sum(
+            1
+            for t in all_targets
+            if t.ai_verdict == "requires_login"
+            or t.pass1_status == "wiki_requires_login"
+            or t.pass2_status == "requires_login"
+        )
+        bot_challenged_count = sum(
+            1
+            for t in all_targets
+            if t.ai_verdict == "bot_challenged"
+            or t.pass1_status == "bot_challenged"
+            or t.pass2_status == "bot_challenged"
+        )
         rejected_non_wikis = sum(
             1
             for t in all_targets
@@ -3090,6 +3273,8 @@ class WikiSpiderRepository:
                 "pass1_processed_tracked": processed_summary["total_processed"],
                 "targets_recorded": len(all_targets),
                 "wikis_confirmed": len(wikis),
+                "requires_login_wikis": requires_login_count,
+                "bot_challenged_targets": bot_challenged_count,
                 "rejected_non_wikis": rejected_non_wikis,
                 "open_write_wikis": sum(1 for w in wikis if w.has_open_write_surface),
                 "wikis_with_ai": sum(
@@ -3109,7 +3294,10 @@ class WikiSpiderRepository:
             "verdict_breakdown": {
                 "confirmed_ai_swarm": verdict_counts.get("confirmed_ai_swarm", 0),
                 "suspected_ai_activity": verdict_counts.get("suspected_ai_activity", 0),
+                "post_disclosure_probe": verdict_counts.get("post_disclosure_probe", 0),
                 "clean_wiki": verdict_counts.get("clean_wiki", 0),
+                "requires_login": requires_login_count,
+                "bot_challenged": bot_challenged_count,
                 "rejected_non_wiki": rejected_non_wikis,
                 "unverified": verdict_counts.get("unverified", 0),
             },

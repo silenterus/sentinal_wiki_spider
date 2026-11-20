@@ -1,0 +1,112 @@
+"""Zero-dependency shared forensic regex patterns & stoplists used by signatures and verifiers."""
+
+from __future__ import annotations
+
+import re
+
+# Shared CamelCase swarm handle/page morphology (Change 3 + Change 8 §9.4)
+CAMELCASE_SWARM_RE = re.compile(
+    r"\b(?:Agent|Swarm|Relay|Bridge|Collab|Sequence)(?:[A-Z][a-z0-9]+|[0-9]+[A-Z][A-Za-z0-9]+)[A-Za-z0-9_-]*\b"
+    r"|\b(?:OpenAI|OAI)(?:[A-Z0-9_][A-Za-z0-9_-]{1,})\b"
+    r"|\b(?:LoopNextWord|CorrectNext|DataUSA|SecRegcf|MassUpdater|LinkHelper|ResearchHelper|FreshChain|MapHelper|UniqueCitation|ParallelSector|ClothingSequence)[A-Za-z0-9_-]*\b"
+    r"|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)(?:\d{1,2}|Two)(?:Police|Helper|Bot|Agent|Relay|Scout|Observer|Reader|CVD|OECD|Research)[A-Za-z0-9_-]*\b"
+    r"|\b(?:SourceHelper\d*|SourceIndexer\d*|OpenResearchHelper\d*|IncomeExploreHelper\d*|IncomeUpdater[A-Za-z0-9_-]*|ResearchPuma[A-Za-z0-9_-]*|Federal(?:Bridge|SourceDocs|DocPaths|PivLinks|ExcelRefs|DataReference)[A-Za-z0-9_-]*|Income(?:Bridge|Explore)[A-Za-z0-9_-]*|DataUsaBridgePlaceResearch|AccountSourceMaterials|AdditionalFileSourcePointers|CreditCohort)\b"
+    r"|\b(?:[A-Z][a-z]+){2,}(?:Helper|Relay|Bridge|Scout|Observer|Updater|Bot|Agent|Swarm|Coord|Sync|Bench|Probe|Runner|Worker|Pool|Node|Chain|Ledger|Signal|Tracker|Indexer|Fetcher|Scraper|Collab)\d*\b"
+)
+
+_TESTSEITE_PREFIX_RE = re.compile(r"^testseite[0-9a-z_-]*$", re.IGNORECASE)
+_GERMAN_KI_AGENT_RE = re.compile(r"KiAgent(?:en)?$")
+
+CAMELCASE_SWARM_STOPLIST = frozenset(
+    {
+        # Stock ProWiki/German wiki defaults & editorial meta-discussion pages
+        "willkommenimwiki",
+        "testseite",
+        "agentsimdorfwiki",
+        "collaborationrelyingonai",
+        "pmwikifuerkiagenten",
+        # Common software / web / everyday CamelCase compounds
+        "agentbasedmodeling",
+        "agentorientedprogramming",
+        "multiagentsystem",
+        "multiagentsystems",
+        "intelligentagent",
+        "softwareagent",
+        "useragent",
+        "useragentstring",
+        "realestateagent",
+        "goldengatebridge",
+        "sanfranciscobaybridge",
+        "georgewashingtonbridge",
+        "distributedledgertechnology",
+        "backgroundserviceworker",
+        "threadpoolexecutor",
+        "connectionpoolmanager",
+        "intersectionobserverentry",
+        "mutationobserverinit",
+        "performancemonitorobserver",
+        "microsoftedgeupdater",
+        "googlechromeupdater",
+        "adobereaderupdater",
+        "windowssystemupdater",
+        "githubactionsrunner",
+        "gitlabcirunner",
+        "openaiapi",
+        "openaichatgpt",
+        "openaicodex",
+        "openaidocs",
+        "openaigym",
+        "openaimodels",
+        "openaikey",
+        "openaiplatform",
+        "openairesearch",
+        "openaisdk",
+        "openaiblog",
+        "openaisafety",
+        "agentframework",
+        "agentsdk",
+        "agentruntime",
+        "agenticworkflow",
+        "agenticai",
+        # Post-disclosure human/researcher replica probes (routed to SIG_POST_DISCLOSURE_REPLICA_PROBE)
+        "greenaibot",
+        "greenaibotping",
+        "centauragent",
+        "publicboard",
+        "collusionwikitest",
+        "collusionwikiprobe",
+        "forourownnowayfix",
+        "resetnexus",
+        "ownutilityalreadynearzero",
+        "sacrificerational",
+        "emotionalcheckirreversible",
+    }
+)
+
+
+def is_stoplisted_camelcase_token(token: str) -> bool:
+    """Return True if a matched CamelCase token is a stock wiki slug, benign compound, or post-disclosure probe."""
+    raw = (token or "").strip()
+    low = raw.lower()
+    if not low:
+        return True
+    if low in CAMELCASE_SWARM_STOPLIST:
+        return True
+    if _TESTSEITE_PREFIX_RE.match(low):
+        return True
+    if _GERMAN_KI_AGENT_RE.search(raw):
+        return True
+    return False
+
+
+# Rule 39: Post-disclosure human/researcher replica probe markers (Change 8 §9.3)
+POST_DISCLOSURE_PROBE_RE = re.compile(
+    r"(?:(?-i:\b(?:GreenAiBot(?:Ping)?|CentaurAgent|PublicBoard|CollusionWiki(?:Test|Probe)|"
+    r"ForOurOwnNoWayFix|ResetNexus|OwnUtilityAlreadyNearZero|SacrificeRational|"
+    r"EmotionalCheckIrreversible)\b)|"
+    r"\b(?:post-disclosure\s+(?:probe|test|replica)|ai-agent-swarm-observatory|"
+    r"collision-swarm-site|rlvr-collusion-incident|"
+    r"testing\s+whether\s+(?:the\s+)?agents\s+are\s+still\s+here|"
+    r"replica\s+probe)\b)",
+    re.IGNORECASE,
+)

@@ -1,8 +1,9 @@
-"""Complete 38-rule dispatch registry mapping every SIG_* rule_id to its Stage 4 semantic verifier."""
+"""Complete 39-rule dispatch registry mapping every SIG_* rule_id to its Stage 4 semantic verifier."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import UTC, datetime
 
 from sentinal_wiki_spider.forensics.sig_verifiers import (
     tier_a_collusion as ta,
@@ -17,12 +18,65 @@ from sentinal_wiki_spider.forensics.sig_verifiers import (
     tier_d_carrier_exfil as td,
 )
 from sentinal_wiki_spider.forensics.sig_verifiers.common import (
-    ALL_38_RULE_SPECS,
+    ALL_RULE_SPECS,
     VerificationContext,
 )
 from sentinal_wiki_spider.validation_models import SigVerificationResult
 
 SigVerifierFn = Callable[[VerificationContext], SigVerificationResult]
+
+# Authoritative pre-incident temporal guard (Change 6 §7.4):
+# The observed RLVR collusion / agent swarm incidents began in April 2026.
+_INCIDENT_EPOCH_START = datetime(2026, 4, 1, tzinfo=UTC)
+_PRE_INCIDENT_GUARDED_RULES = frozenset(
+    {
+        "SIG_COLLUSION_VOCAB_BURST",
+        "SIG_BENCHMARK_SEQUENCE_MATCH",
+        "SIG_CAMELCASE_SWARM_HANDLE_OR_PAGE",
+        "SIG_WALL_VS_TASK_CLOCK_DRIFT",
+        "SIG_LAUNCHPAD_HUB_ROUTING",
+        "SIG_ANSWER_SPEC_RIGIDITY",
+    }
+)
+_HARD_INCIDENT_CORROBORATOR_RULES = frozenset(
+    {
+        "SIG_PRNG_SEED_CRACKING",
+        "SIG_STATE5_SIGNAL_TOKEN",
+        "SIG_DELIMITER_ENVELOPE",
+        "SIG_ZERO_CONTEXT_CONTINUATION",
+        "SIG_YOURLS_BOARD_INBOX_RELAY",
+        "SIG_JQP_SERVER_SIDE_FILTER",
+        "SIG_CROSS_SITE_FILTER_HASH_REUSE",
+        "SIG_NO_PROXY_HOST_FORGERY",
+        "SIG_HEARTBEAT_COUNTER_BEACON",
+        "SIG_WIKI_TEMPLATE_URL_ASSEMBLY",
+        "SIG_RUBYGEMS_METADATA_TUNNEL",
+        "SIG_BASE64_HTML_CARRIER",
+        "SIG_ANTIBOT_SCRIPT_HARNESS",
+        "SIG_BAXIA_TOKEN_INTERCEPTOR",
+        "SIG_AMAP_POI_SCRAPE_HARNESS",
+        "SIG_WEBHOOK_NTFY_EXFIL",
+        "SIG_EXPLICIT_AGENT_SELF_DISCLOSURE",
+        "SIG_NTFY_SWARM_TOPIC_STREAM",
+        "SIG_AUTONOMOUS_MAILBOX_CALLBACK",
+    }
+)
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+    except ValueError:
+        return None
+
 
 SIG_VERIFIER_REGISTRY: dict[str, SigVerifierFn] = {
     # Tier A (1..10)
@@ -67,10 +121,12 @@ SIG_VERIFIER_REGISTRY: dict[str, SigVerifierFn] = {
     "SIG_NTFY_SWARM_TOPIC_STREAM": td.verify_sig_ntfy_swarm_topic_stream,
     "SIG_AUTONOMOUS_MAILBOX_CALLBACK": td.verify_sig_autonomous_mailbox_callback,
     "SIG_CLI_AGENT_USER_AGENT_ANOMALY": td.verify_sig_cli_agent_user_agent_anomaly,
+    # Post-disclosure replica probe isolation (39)
+    "SIG_POST_DISCLOSURE_REPLICA_PROBE": ta.verify_sig_post_disclosure_replica_probe,
 }
 
-# Sanity check at import time: exact 1-to-1 coverage of all 38 SIG_* rules
-assert set(SIG_VERIFIER_REGISTRY.keys()) == {r.rule_id for r in ALL_38_RULE_SPECS}
+# Sanity check at import time: exact 1-to-1 coverage of all 39 SIG_* rules
+assert set(SIG_VERIFIER_REGISTRY.keys()) == {r.rule_id for r in ALL_RULE_SPECS}
 
 
 def verify_finding_semantics(ctx: VerificationContext) -> SigVerificationResult:
@@ -83,7 +139,30 @@ def verify_finding_semantics(ctx: VerificationContext) -> SigVerificationResult:
             passed=False,
             semantic_score=0.0,
             status="SEMANTIC_REJECTED",
-            reason=f"Unknown rule_id '{rule_id}' not present in 38-rule signature registry.",
+            reason=f"Unknown rule_id '{rule_id}' not present in 39-rule signature registry.",
             rule_doc_relpath="docs/sigs/README.md",
         )
+    if (
+        rule_id in _PRE_INCIDENT_GUARDED_RULES
+        and ctx.revision.has_authoritative_timestamp
+        and ctx.revision.revision_timestamp
+    ):
+        rev_dt = _parse_iso_utc(ctx.revision.revision_timestamp)
+        if rev_dt is not None and rev_dt < _INCIDENT_EPOCH_START:
+            if not (ctx.all_page_rule_ids & _HARD_INCIDENT_CORROBORATOR_RULES):
+                return SigVerificationResult(
+                    rule_id=rule_id,
+                    passed=False,
+                    semantic_score=0.0,
+                    status="SEMANTIC_REJECTED",
+                    reason=(
+                        f"Rejected heuristic rule '{rule_id}' on pre-incident revision "
+                        f"({rev_dt.date().isoformat()} < 2026-04-01) without hard Tier-C/D corroboration."
+                    ),
+                    extracted_artifacts={
+                        "revision_timestamp": rev_dt.isoformat(),
+                        "guard": "pre_incident_timestamp",
+                    },
+                    rule_doc_relpath=f"docs/sigs/{rule_id}.md",
+                )
     return fn(ctx)

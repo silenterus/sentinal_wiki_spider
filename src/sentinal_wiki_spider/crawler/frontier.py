@@ -32,7 +32,7 @@ HIGH_PRIORITY_WIKI_PATTERNS = re.compile(
     r"do=(?:recent|revisions|export_raw|index)|"
     r"revision=\d+|oldid=\d+|raw=1|api\.php|"
     r"RecentChanges|Special:RecentChanges|Special:AllPages|PageIndex|Template:|"
-    r"WillkommenImWiki|TestSeite|Sandbox)",
+    r"Sandbox)",
     re.IGNORECASE,
 )
 
@@ -58,11 +58,84 @@ STATIC_ASSET_EXTS = (
     ".zip",
     ".gz",
     ".tar",
+    ".tar.gz",
+    ".tgz",
+    ".deb",
+    ".dsc",
+    ".rpm",
+    ".bz2",
+    ".xz",
+    ".7z",
+    ".rar",
+    ".bin",
+    ".exe",
+    ".dmg",
     ".pdf",
     ".xml",
     ".rss",
     ".atom",
 )
+
+_BLOCKED_WIKI_UI_ACTIONS = frozenset(
+    {
+        "login",
+        "logout",
+        "register",
+        "createaccount",
+        "userlogin",
+        "prefs",
+        "preferences",
+        "edit",
+        "editprefs",
+        "passwd",
+        "admin",
+        "attr",
+        "upload",
+        "crypt",
+        "purge",
+        "watch",
+        "unwatch",
+        "delete",
+        "rollback",
+        "protect",
+        "block",
+    }
+)
+_INLINE_WRITE_PAYLOAD_KEYS = frozenset({"text", "content", "wikitext", "_method", "wptextbox1"})
+_CONCAT_BLOCKED_ACTION_RE = re.compile(
+    r"[?&;](?:action|do)=(?:edit|editprefs|login|logout|register|passwd|admin|attr|crypt|upload|purge|watch|unwatch|delete|rollback|protect|block)\b",
+    re.IGNORECASE,
+)
+_SUBWIKI_SCRIPT_PREFIX_RE = re.compile(
+    r"^(/[^?#]+)/(?:wiki2?\.cgi|wiki\.pl|pmwiki\.php|doku\.php|index\.php|api\.php)$",
+    re.IGNORECASE,
+)
+_SUBWIKI_WIKI_PATH_PREFIX_RE = re.compile(
+    r"^(/[^/?#]+(?:/[^/?#]+)*)/wiki(?:/.*)?$",
+    re.IGNORECASE,
+)
+
+
+def _extract_subwiki_path_prefix(path: str) -> str | None:
+    """Return `/subwiki/` prefix when a URL targets a sub-wiki on a shared farm, else `None`."""
+    clean_path = (path or "").strip()
+    if not clean_path or clean_path == "/":
+        return None
+    m_script = _SUBWIKI_SCRIPT_PREFIX_RE.match(clean_path)
+    if m_script:
+        dir_part = m_script.group(1).rstrip("/")
+        if not dir_part or dir_part.lower() in {"/w", "/cgi-bin"}:
+            return None
+        if dir_part.lower().endswith("/cgi-bin"):
+            parent = dir_part[: -len("/cgi-bin")].rstrip("/")
+            return f"{parent}/" if parent else None
+        return f"{dir_part}/"
+    m_wiki = _SUBWIKI_WIKI_PATH_PREFIX_RE.match(clean_path)
+    if m_wiki:
+        dir_part = m_wiki.group(1).rstrip("/")
+        if dir_part and dir_part.lower() not in {"/w"}:
+            return f"{dir_part}/"
+    return None
 
 
 _EMPTY_SPLIT = urlsplit("")
@@ -192,6 +265,8 @@ class PriorityFrontierQueue:
         self.seed_domains: set[str] = set()
         self.seed_netlocs: set[str] = set()
         self.seed_reg_domains: set[str] = set()
+        self.allowed_path_prefixes: dict[str, set[str] | None] = {}
+        self._reg_path_prefixes: dict[str, set[str] | None] = {}
 
         for u in seed_urls:
             canon = canonicalize_url(u)
@@ -202,7 +277,22 @@ class PriorityFrontierQueue:
             netloc = _effective_netloc(parsed)
             if host:
                 self.seed_domains.add(host)
-                self.seed_reg_domains.add(registrable_domain(host))
+                reg = registrable_domain(host)
+                self.seed_reg_domains.add(reg)
+                prefix = _extract_subwiki_path_prefix(parsed.path)
+                if prefix is None:
+                    self.allowed_path_prefixes[host] = None
+                    self._reg_path_prefixes[reg] = None
+                else:
+                    low_pref = prefix.lower()
+                    if host not in self.allowed_path_prefixes:
+                        self.allowed_path_prefixes[host] = {low_pref}
+                    elif self.allowed_path_prefixes[host] is not None:
+                        self.allowed_path_prefixes[host].add(low_pref)
+                    if reg not in self._reg_path_prefixes:
+                        self._reg_path_prefixes[reg] = {low_pref}
+                    elif self._reg_path_prefixes[reg] is not None:
+                        self._reg_path_prefixes[reg].add(low_pref)
             if netloc:
                 self.seed_netlocs.add(netloc)
             self.enqueue(
@@ -233,6 +323,9 @@ class PriorityFrontierQueue:
             if netloc and netloc not in self.seed_netlocs:
                 self.seed_netlocs.add(netloc)
                 added = True
+            if host not in self.allowed_path_prefixes and reg in self._reg_path_prefixes:
+                reg_prefs = self._reg_path_prefixes[reg]
+                self.allowed_path_prefixes[host] = set(reg_prefs) if reg_prefs is not None else None
             return added
 
     def is_in_scope(self, url: str) -> bool:
@@ -260,27 +353,46 @@ class PriorityFrontierQueue:
         if is_auth_redir:
             return False
 
-        # Skip destructive or authentication action URLs if present in links
+        # Skip edit/auth/admin/destructive UI action URLs unless carrying an inline write payload
         ql = split.query.lower()
         pl = split.path.lower()
-        if any(
-            bad in ql
-            for bad in (
-                "action=logout",
-                "action=login",
-                "action=register",
-                "special:userlogin",
-                "special:search",
-                "do=logout",
-                "do=login",
-                "do=admin",
-            )
-        ) or any(bad in pl for bad in ("special:userlogin", "special:userlogout")):
+        q_pairs = parse_qsl(split.query.replace(";", "&"), keep_blank_values=True)
+        has_inline_write_payload = any(
+            k.lower() in _INLINE_WRITE_PAYLOAD_KEYS and bool(v.strip())
+            for k, v in q_pairs
+        ) or bool(re.search(r"[?&;]_method=(?:POST|PUT|PATCH|DELETE)\b", url, re.IGNORECASE))
+
+        if any(bad in ql for bad in ("special:userlogin", "special:search")) or any(
+            bad in pl for bad in ("special:userlogin", "special:userlogout")
+        ):
             return False
 
+        if not has_inline_write_payload:
+            for k, v in q_pairs:
+                if k.lower() in {"action", "do"} and v.strip().lower() in _BLOCKED_WIKI_UI_ACTIONS:
+                    return False
+            if _CONCAT_BLOCKED_ACTION_RE.search(url):
+                return False
+
         if self.scope_mode == "same-registrable-domain":
-            return registrable_domain(host) in self.seed_reg_domains
-        return netloc in self.seed_netlocs or (host in self.seed_domains and host in self.seed_netlocs)
+            in_host = registrable_domain(host) in self.seed_reg_domains
+        else:
+            in_host = netloc in self.seed_netlocs or (host in self.seed_domains and host in self.seed_netlocs)
+        if not in_host:
+            return False
+
+        # Enforce wiki installation subpath prefix scoping on shared wiki-farm domains (e.g. wikiservice.at/<subwiki>/)
+        prefixes = self.allowed_path_prefixes.get(host)
+        if prefixes is None and host not in self.allowed_path_prefixes:
+            prefixes = self._reg_path_prefixes.get(registrable_domain(host))
+        if prefixes:
+            norm_path = lower_path or "/"
+            if not any(
+                norm_path.startswith(pref) or norm_path == pref.rstrip("/")
+                for pref in prefixes
+            ):
+                return False
+        return True
 
     def enqueue(
         self,
@@ -360,10 +472,55 @@ _RATE_LIMIT_BODY_RE = re.compile(
     r"|your access rate is too high)",
     re.IGNORECASE,
 )
-_ACCESS_LOCKED_BODY_RE = re.compile(
-    r"(?:Sie haben keinen Zugriff auf dieses WikiWeb|You don't have access to this WikiWeb)",
+_LOGIN_OR_PERMISSION_TITLE_RE = re.compile(
+    r"(?:"
+    r":\s*(?:Bitte\s+anmelden|Please\s+login|Bitte\s+Benutzername\s+eingeben|Anmeldung)\b"
+    r"|\b(?:Anmeldung\s+erforderlich|Login\s+required|Permission\s+error|Berechtigungsfehler)\b"
+    r"|\b(?:Editing\s+Denied|Access\s+Denied|Zugriff\s+verweigert|Требуется\s+авторизация)\b"
+    r"|\b(?:Special:UserLogin|Spezial:Anmelden|Special:Badtitle)\b"
+    r")",
     re.IGNORECASE,
 )
+_LOGIN_OR_PERMISSION_BODY_RE = re.compile(
+    r"(?:"
+    r"Sie\s+haben\s+keinen\s+Zugriff\s+auf\s+dieses\s+WikiWeb"
+    r"|You\s+don't\s+have\s+access\s+to\s+this\s+WikiWeb"
+    r"|Diese\s+Funktion\s+erfordert\s+(?:einen\s+g(?:ü|&uuml;)ltigen\s+Benutzernamen|eine\s+Berechtigung\s+als)"
+    r"|Bitte\s+Benutzername\s+eingeben\s*:"
+    r"|This\s+function\s+requires\s+(?:a\s+valid\s+user\s*name|authorization\s+as)"
+    r"|You\s+do\s+not\s+have\s+permission\s+to\s+(?:read|view|edit)\s+this\s+page"
+    r"|The\s+action\s+you\s+have\s+requested\s+is\s+limited\s+to\s+users\s+in\s+the\s+group"
+    r"|Bitte\s+melde\s+dich\s+an,\s+um\s+andere\s+Seiten\s+zu\s+sehen"
+    r"|Editing\s+not\s+allowed\s*:\s*[^\n<]{0,80}\bis\s+read-only"
+    r"|Требуется\s+авторизация"
+    r")",
+    re.IGNORECASE,
+)
+_BOT_CHALLENGE_INTERSTITIAL_RE = re.compile(
+    r"(?:"
+    r"<title[^>]*>\s*(?:Just\s+a\s+moment|Nur\s+einen\s+Moment|Attention\s+Required!?\s*\|\s*Cloudflare|Verify\s+you\s+are\s+human|Making\s+sure\s+you(?:'|&#39;)re\s+not\s+a\s+bot)"
+    r"|cf-browser-verification|cf_chl_opt|challenge-platform/h/[bg]/orchestrate"
+    r"|id=['\"]anubis_(?:challenge|version)['\"]|anubis_challenge"
+    r"|Bevor\s+wir\s+fortfahren,\s+m(?:ü|&uuml;)ssen\s+wir\s+die\s+Sicherheit\s+Ihres\s+Browsers"
+    r"|Checking\s+if\s+the\s+site\s+connection\s+is\s+secure"
+    r")",
+    re.IGNORECASE,
+)
+_PASSWORD_FORM_RE = re.compile(
+    r"<input\b[^>]*\btype\s*=\s*['\"]?password['\"]?[^>]*>",
+    re.IGNORECASE,
+)
+_PASSWORD_PROMPT_KW_RE = re.compile(
+    r"\b(?:Password\s+required|Enter\s+password|Passwort|Kennwort|authpw|upname)\b",
+    re.IGNORECASE,
+)
+_STRONG_PASSWORD_PROMPT_RE = re.compile(
+    r"\b(?:Password\s+required|Enter\s+password|authpw|upname)\b",
+    re.IGNORECASE,
+)
+_HTML_TITLE_TAG_RE = re.compile(r"<title[^>]*>([\s\S]{0,300}?)</title>", re.IGNORECASE)
+_HTML_H1_TAG_RE = re.compile(r"<h1[^>]*>([\s\S]{0,200}?)</h1>", re.IGNORECASE)
+_HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
 
 
 def is_loopback_host(host: str | None) -> bool:
@@ -390,12 +547,62 @@ def is_rate_limited_response(http_status: int, body_text: str) -> bool:
     return bool(_RATE_LIMIT_BODY_RE.search(snippet))
 
 
-def is_access_locked_response(http_status: int, body_text: str) -> bool:
-    """Detect HTTP 401/403 or ProWiki access-denied lock pages."""
-    status = int(http_status or 0)
-    if status in (401, 403):
-        return True
-    return bool(_ACCESS_LOCKED_BODY_RE.search((body_text or "")[:8192]))
+_LOGIN_URL_RE = re.compile(
+    r"(?:Special:UserLogin|Spezial:Anmelden|[?&;]action=login\b|[?&;]do=login\b)",
+    re.IGNORECASE,
+)
+
+
+def classify_access_restriction(
+    http_status: int | None,
+    raw_html: str = "",
+    title: str = "",
+    *,
+    final_url: str = "",
+    headers: dict[str, str] | None = None,
+) -> str | None:
+    """Return `'bot_challenged'`, `'requires_login'`, or `None` for login/permission walls and bot challenges."""
+    if headers:
+        low_hdrs = {str(k).lower(): str(v).lower() for k, v in headers.items()}
+        if low_hdrs.get("cf-mitigated") == "challenge":
+            return "bot_challenged"
+    head_slice = (raw_html or "")[:24576]
+    if _BOT_CHALLENGE_INTERSTITIAL_RE.search(head_slice):
+        return "bot_challenged"
+    if int(http_status or 0) in (401, 403):
+        return "requires_login"
+    if final_url and _LOGIN_URL_RE.search(final_url):
+        return "requires_login"
+    if title and _LOGIN_OR_PERMISSION_TITLE_RE.search(title):
+        return "requires_login"
+    title_head = head_slice[:8192]
+    m_title = _HTML_TITLE_TAG_RE.search(title_head)
+    if m_title and _LOGIN_OR_PERMISSION_TITLE_RE.search(m_title.group(1)):
+        return "requires_login"
+    m_h1 = _HTML_H1_TAG_RE.search(title_head)
+    if m_h1:
+        h1_txt = _HTML_TAG_STRIP_RE.sub(" ", m_h1.group(1))
+        if _LOGIN_OR_PERMISSION_TITLE_RE.search(h1_txt):
+            return "requires_login"
+    if not m_title and "<html" not in title_head[:512].lower() and "<body" not in title_head[:512].lower():
+        if _LOGIN_OR_PERMISSION_TITLE_RE.search(head_slice[:1024]):
+            return "requires_login"
+    if _LOGIN_OR_PERMISSION_BODY_RE.search(head_slice):
+        return "requires_login"
+    # PmWiki / UseMod password prompt pages where the main body is a password prompt form
+    if _PASSWORD_FORM_RE.search(head_slice) and _PASSWORD_PROMPT_KW_RE.search(head_slice):
+        if _STRONG_PASSWORD_PROMPT_RE.search(head_slice):
+            return "requires_login"
+        no_scripts = re.sub(r"<(script|style)\b[\s\S]*?</\1>", " ", head_slice, flags=re.IGNORECASE)
+        plain = re.sub(r"\s+", " ", _HTML_TAG_STRIP_RE.sub(" ", no_scripts)).strip()
+        if len(plain) < 1800:
+            return "requires_login"
+    return None
+
+
+def is_access_locked_response(http_status: int, body_text: str, title: str = "") -> bool:
+    """Detect HTTP 401/403, login/permission walls, password prompts, or anti-bot challenge interstitials."""
+    return classify_access_restriction(http_status, body_text, title=title) is not None
 
 
 def _extract_limiter_host(url_or_host: str) -> str:
@@ -415,7 +622,7 @@ class _HostRateState:
 
 
 class HostRateLimiter:
-    """Async per-host concurrency cap and bounded-memory polite request pacing."""
+    """Async per-host/shared-IP concurrency cap and bounded-memory polite request pacing."""
 
     def __init__(
         self,
@@ -424,12 +631,42 @@ class HostRateLimiter:
         min_interval_sec: float = 0.30,
         cooldown_sec: float = 3.0,
         max_tracked_hosts: int = 8192,
+        host_to_ip: dict[str, str] | None = None,
     ):
         self.max_per_host = max(1, int(max_per_host))
         self.min_interval_sec = max(0.0, float(min_interval_sec))
         self.cooldown_sec = max(0.0, float(cooldown_sec))
         self.max_tracked_hosts = max(64, int(max_tracked_hosts))
         self._states: OrderedDict[str, _HostRateState] = OrderedDict()
+        self._host_to_ip: dict[str, str] = {}
+        for h, ip in (host_to_ip or {}).items():
+            self.register_host_ip(h, ip)
+
+    def register_host_ip(self, host_or_url: str, ip_address: str | None) -> None:
+        """Map a hostname (and apex/www variant) to its resolved backend IP for shared-IP throttling."""
+        clean_ip = (ip_address or "").strip().strip("[]")
+        if not clean_ip or clean_ip in ("0.0.0.0", "::"):
+            return
+        host = _extract_limiter_host(host_or_url)
+        if not host:
+            return
+        self._host_to_ip[host] = clean_ip
+        bare = host.removeprefix("www.")
+        if bare and bare != host:
+            self._host_to_ip.setdefault(bare, clean_ip)
+
+    def _host_key(self, url_or_host: str) -> tuple[str, bool]:
+        """Return `(limiter_key, is_loopback)` keyed by backend `ip:<ip>` when shared IP is known."""
+        host = _extract_limiter_host(url_or_host)
+        if not host:
+            return "", False
+        loopback = is_loopback_host(host)
+        if loopback:
+            return host, True
+        mapped_ip = self._host_to_ip.get(host) or self._host_to_ip.get(host.removeprefix("www."))
+        if mapped_ip and not is_loopback_host(mapped_ip):
+            return f"ip:{mapped_ip}", False
+        return (registrable_domain(host) or host), False
 
     def _evict_if_needed(self) -> None:
         if len(self._states) < self.max_tracked_hosts:
@@ -466,12 +703,10 @@ class HostRateLimiter:
 
     @asynccontextmanager
     async def slot(self, url_or_host: str) -> AsyncIterator[None]:
-        host = _extract_limiter_host(url_or_host)
-        if not host:
+        key, loopback = self._host_key(url_or_host)
+        if not key:
             yield
             return
-        loopback = is_loopback_host(host)
-        key = host if loopback else (registrable_domain(host) or host)
         state = self._get_state(key, loopback=loopback)
         async with state.sem:
             async with state.pacing_lock:
@@ -487,11 +722,10 @@ class HostRateLimiter:
             yield
 
     def cooldown(self, url_or_host: str, delay_sec: float | None = None) -> float:
-        """Push back next request window for a host after HTTP 429 or a ProWiki lock page."""
-        host = _extract_limiter_host(url_or_host)
-        if not host:
+        """Push back next request window for a host/shared-IP after HTTP 429 or a ProWiki lock page."""
+        key, loopback = self._host_key(url_or_host)
+        if not key:
             return 0.0
-        loopback = is_loopback_host(host)
         wait_sec = float(
             delay_sec
             if delay_sec is not None
@@ -499,7 +733,6 @@ class HostRateLimiter:
         )
         if wait_sec <= 0:
             return 0.0
-        key = host if loopback else (registrable_domain(host) or host)
         state = self._get_state(key, loopback=loopback)
         loop = asyncio.get_running_loop()
         state.next_allowed_at = max(state.next_allowed_at, loop.time() + wait_sec)

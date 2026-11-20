@@ -316,7 +316,10 @@
             <button type="button" class="filter-pill active" data-verdict="all">All Discovered Wikis</button>
             <button type="button" class="filter-pill" data-verdict="confirmed_ai_swarm">Confirmed AI Activity</button>
             <button type="button" class="filter-pill" data-verdict="suspected_ai_activity">Suspected AI</button>
+            <button type="button" class="filter-pill" data-verdict="post_disclosure_probe">Post-Disclosure Probes</button>
             <button type="button" class="filter-pill" data-verdict="clean_wiki">Clean Wikis</button>
+            <button type="button" class="filter-pill" data-verdict="requires_login">Requires Login</button>
+            <button type="button" class="filter-pill" data-verdict="bot_challenged">Bot Challenged</button>
             <button type="button" class="filter-pill" data-verdict="unverified">Pending Pass 2</button>
             <button type="button" class="filter-pill" data-verdict="rejected_non_wiki">Rejected Non-Wiki</button>
           </div>
@@ -431,7 +434,7 @@
             <div class="lane-strip" id="matrixLaneCounts"></div>
             <div class="matrix-filter-row">
               <select id="matrixFamilyFilter">
-                <option value="all">All 5 Families (38 Rules)</option>
+                <option value="all">All 5 Families (39 Rules)</option>
                 <option value="SWARM_COLLUSION">SWARM_COLLUSION (Tier A — 10)</option>
                 <option value="RETRIEVAL_CACHE">RETRIEVAL_CACHE (Tier B — 8)</option>
                 <option value="EGRESS_BYPASS">EGRESS_BYPASS (Tier C — 6)</option>
@@ -554,7 +557,7 @@
         <div class="card-header">
           <div>
             <h2 class="card-title">Global Forensic Exports &amp; Rule Catalog Summary</h2>
-            <p class="card-sub" id="globalCatalogCounts">38 SIG_* Rules across 5 Families · 39 Embedded 7-Round
+            <p class="card-sub" id="globalCatalogCounts">39 SIG_* Rules across 5 Families · 39 Embedded 7-Round
               Benchmark Sequences</p>
           </div>
           <div class="export-buttons">
@@ -567,7 +570,7 @@
         </div>
 
         <details class="catalog-details" id="globalCatalogDetails">
-          <summary class="catalog-summary">Browse Full Forensic Catalog (38 SIG_* Rules &amp; 39 Benchmark Sequences)
+          <summary class="catalog-summary">Browse Full Forensic Catalog (39 SIG_* Rules &amp; 39 Benchmark Sequences)
           </summary>
           <div class="catalog-tabs">
             <button type="button" class="subtab active" data-catalog-tab="catalogRulesPanel" id="btnCatalogRules">38

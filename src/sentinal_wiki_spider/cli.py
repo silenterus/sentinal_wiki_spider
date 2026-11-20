@@ -899,10 +899,10 @@ def cmd_compile_vault(
 
 @app.command("audit-sigs")
 def cmd_audit_sigs() -> None:
-    """Audit all 38 SIG_* rules to verify 100% Stage 4 semantic verifier and docs/sigs/ coverage."""
+    """Audit all SIG_* rules to verify 100% Stage 4 semantic verifier and docs/sigs/ coverage."""
     sigs_dir = Path(settings.sigs_dir).resolve()
     table = Table(
-        title=f"38-Rule Semantic Verifier & Documentation Audit ({len(SIGNATURE_RULES)} Rules)",
+        title=f"{len(SIGNATURE_RULES)}-Rule Semantic Verifier & Documentation Audit ({len(SIGNATURE_RULES)} Rules)",
         show_header=True,
         header_style="bold cyan",
     )

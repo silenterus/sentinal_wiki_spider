@@ -19,7 +19,11 @@ from sentinal_wiki_spider.crawler.adapters.usemod_prowiki import (
     get_isolated_signoff_surface,
 )
 from sentinal_wiki_spider.crawler.extractor import WikiPageSnapshot
-from sentinal_wiki_spider.crawler.frontier import safe_urlsplit
+from sentinal_wiki_spider.crawler.frontier import (
+    _BLOCKED_WIKI_UI_ACTIONS,
+    _INLINE_WRITE_PAYLOAD_KEYS,
+    safe_urlsplit,
+)
 from sentinal_wiki_spider.forensics.handle_sanitizer import sanitize_author_handle
 
 MEDIAWIKI_RE = re.compile(
@@ -66,7 +70,15 @@ class MediaWikiAdapter(BaseWikiAdapter):
         default_slug = (
             "Special:RecentChanges"
             if q_list == "recentchanges"
-            else ("Special:AllPages" if q_list == "allpages" else ("Special:SiteInfo" if q_meta == "siteinfo" else "Main_Page"))
+            else (
+                "Special:AllPages"
+                if q_list == "allpages"
+                else (
+                    "Special:Log/delete"
+                    if q_list == "logevents"
+                    else ("Special:SiteInfo" if q_meta == "siteinfo" else "Main_Page")
+                )
+            )
         )
         page_slug = (
             str(mw_meta.get("wgPageName") or "")
@@ -102,6 +114,7 @@ class MediaWikiAdapter(BaseWikiAdapter):
             build_article_url("Special:AllPages"),
             f"{script_prefix}/api.php?action=query&list=recentchanges&rcprop=title|ids|sizes|flags|user|timestamp|comment&rclimit=50&format=json",
             f"{script_prefix}/api.php?action=query&list=allpages&aplimit=50&format=json",
+            f"{script_prefix}/api.php?action=query&list=logevents&letype=delete&leprop=title|user|timestamp|comment|ids&lelimit=200&format=json",
         ]
         if page_kind not in ("recent_changes", "page_index") and "api.php" not in snapshot.final_url.lower():
             priority_urls.append(f"{script_prefix}/index.php?title={encoded_slug}&action=history")
@@ -110,15 +123,21 @@ class MediaWikiAdapter(BaseWikiAdapter):
         api_json = self.extract_json_payload(snapshot)
         is_listing_html = api_json is None and page_kind in ("recent_changes", "page_index")
         ignored_ns = ("special:", "help:", "user:", "user_talk:", "talk:", "file:", "mediawiki:", "category:")
+        filtered_followups: list[str] = []
         for link in snapshot.discovered_links:
             lk_split = safe_urlsplit(link)
-            lk_q = dict(parse_qsl(lk_split.query, keep_blank_values=True))
+            lk_q = {k.lower(): v for k, v in parse_qsl(lk_split.query, keep_blank_values=True)}
             lk_act = (lk_q.get("action") or "").lower()
+            lk_has_payload = any(
+                k in _INLINE_WRITE_PAYLOAD_KEYS and len(v.strip()) > 0
+                for k, v in lk_q.items()
+            )
             low_link = link.lower()
-            if lk_act in {"edit", "purge", "login", "logout", "watch"} or any(
-                auth in low_link for auth in ("special:userlogin", "special:userlogout")
+            if (not lk_has_payload and lk_act in _BLOCKED_WIKI_UI_ACTIONS) or any(
+                auth in low_link for auth in ("special:userlogin", "special:userlogout", "special:createaccount")
             ):
                 continue
+            filtered_followups.append(link)
             if any(
                 k in link
                 for k in (
@@ -207,6 +226,36 @@ class MediaWikiAdapter(BaseWikiAdapter):
                     if ap_title:
                         priority_urls.append(build_article_url(ap_title))
                         priority_urls.append(build_revisions_api_url(ap_title))
+
+                # MediaWiki deletion-log harvester (preserves deleted Template:Nsifilter* /
+                # swarm-artifact titles & comments even after wiki admins purge the pages)
+                for ev_idx, ev in enumerate(query_obj.get("logevents") or [], 1):
+                    if not isinstance(ev, dict):
+                        continue
+                    ev_title = str(ev.get("title") or "").strip()
+                    if not ev_title:
+                        continue
+                    ev_user = str(ev.get("user") or "(mediawiki-admin)").strip()
+                    ev_comment = str(ev.get("comment") or "").strip()
+                    ev_logid = ev.get("logid")
+                    ev_ts_raw = ev.get("timestamp")
+                    ev_ts = parse_timestamp_text(str(ev_ts_raw)) if ev_ts_raw else None
+                    ev_ts_auth = ev_ts is not None
+                    ev_body = f"[DELETED_PAGE_LOG] title={ev_title} user={ev_user}"
+                    if ev_comment:
+                        ev_body += f" comment={ev_comment}"
+                    revisions.append(
+                        ExtractedRevisionRecord(
+                            page_slug=ev_title,
+                            body_text=ev_body,
+                            author_handle=ev_user,
+                            sequence_num=ev_idx,
+                            external_rev_id=f"logid-{ev_logid}" if ev_logid is not None else f"log-{ev_idx}",
+                            revision_timestamp=ev_ts,
+                            has_authoritative_timestamp=ev_ts_auth,
+                            was_deleted_and_recreated=True,
+                        )
+                    )
             except Exception:
                 pass
 
@@ -247,6 +296,6 @@ class MediaWikiAdapter(BaseWikiAdapter):
             page_slug=page_slug,
             page_kind=page_kind,
             revisions=revisions,
-            followup_urls=snapshot.discovered_links,
+            followup_urls=list(dict.fromkeys(filtered_followups)),
             priority_followup_urls=list(dict.fromkeys(priority_urls)),
         )

@@ -74,7 +74,10 @@ _STORAGE_VIEWER_RE = re.compile(
 # Rule 18: Cross-site filter hash & object reuse
 _NSI_FILTER_RE = re.compile(r"site-test\.nsi\.bg/en/infostat/54\?filters=([0-9a-f]{32})", re.IGNORECASE)
 _LCDL_RE = re.compile(r"\b(lcdl\d+[A-Za-z0-9]*)\b", re.IGNORECASE)
-_IOWA_RE = re.compile(r"(AnnualThyroidCancer\.csv\?:showVizHome=no|rspace\.library\.cofc\.edu(?:/iiif/|\b)|2346466575|\bSF133\b)", re.IGNORECASE)
+_IOWA_RE = re.compile(
+    r"(AnnualThyroidCancer\.csv\?:showVizHome=no|rspace\.library\.cofc\.edu(?:/iiif/|\b)|piv\.max\.gov/maxportal/eb/SF133/Budget/attachments/\d+|2346466575|2374423602|\bSF133\b)",
+    re.IGNORECASE,
+)
 
 
 def _reject(rule_id: str, reason: str, artifacts: dict[str, Any] | None = None) -> SigVerificationResult:

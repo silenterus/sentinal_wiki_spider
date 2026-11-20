@@ -431,6 +431,12 @@
     if (verdict === "rejected_non_wiki") {
       return '<span class="badge verdict-rejected_non_wiki">REJECTED NON-WIKI</span>';
     }
+    if (verdict === "requires_login" || pass2Status === "requires_login") {
+      return '<span class="badge verdict-requires_login">REQUIRES LOGIN</span>';
+    }
+    if (verdict === "bot_challenged" || pass2Status === "bot_challenged") {
+      return '<span class="badge verdict-bot_challenged">BOT CHALLENGED</span>';
+    }
     if (!isWiki && verdict === "unverified") {
       return '<span class="badge verdict-unverified">NON-WIKI HOST</span>';
     }
@@ -445,7 +451,10 @@
     const labels = {
       confirmed_ai_swarm: "CONFIRMED AI SWARM",
       suspected_ai_activity: "SUSPECTED AI",
+      post_disclosure_probe: "POST-DISCLOSURE PROBE",
       clean_wiki: "CLEAN WIKI",
+      requires_login: "REQUIRES LOGIN",
+      bot_challenged: "BOT CHALLENGED",
       unverified: "PENDING PASS 2",
       rejected_non_wiki: "REJECTED NON-WIKI",
     };
@@ -880,6 +889,7 @@
     const isDetailed = (document.body.dataset.uiMode || "simple") === "detailed";
     const showNonWiki =
       currentVerdictFilter === "rejected_non_wiki" ||
+      currentVerdictFilter === "bot_challenged" ||
       (isDetailed && Boolean(document.getElementById("chkShowNonWiki")?.checked));
     const engine = document.getElementById("filterWikiEngine")?.value || "all";
     const searchQ = String(document.getElementById("filterWikiSearch")?.value || "").trim();

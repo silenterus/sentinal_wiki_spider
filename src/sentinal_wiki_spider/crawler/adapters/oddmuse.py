@@ -108,6 +108,6 @@ class OddmuseAdapter(BaseWikiAdapter):
                     has_authoritative_timestamp=ts_auth,
                 )
             ],
-            followup_urls=followup_urls or snapshot.discovered_links,
+            followup_urls=followup_urls,
             priority_followup_urls=priority_urls,
         )

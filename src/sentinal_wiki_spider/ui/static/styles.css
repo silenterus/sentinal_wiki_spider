@@ -889,6 +889,27 @@ th {
   font-weight: 600;
 }
 
+.verdict-requires_login {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: #38bdf8;
+  color: #7dd3fc;
+  font-weight: 600;
+}
+
+.verdict-bot_challenged {
+  background: rgba(168, 85, 247, 0.16);
+  border-color: #a855f7;
+  color: #d8b4fe;
+  font-weight: 600;
+}
+
+.verdict-post_disclosure_probe {
+  background: rgba(14, 165, 233, 0.16);
+  border-color: #0ea5e9;
+  color: #bae6fd;
+  font-weight: 600;
+}
+
 .badge-proto-confirmed {
   background: rgba(34, 197, 94, 0.14);
   border-color: var(--success);
@@ -1026,6 +1047,21 @@ th {
 .verdict-banner.failed {
   border-color: var(--danger);
   background: rgba(239, 68, 68, 0.09);
+}
+
+.verdict-banner.requires_login {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.09);
+}
+
+.verdict-banner.bot_challenged {
+  border-color: #a855f7;
+  background: rgba(168, 85, 247, 0.1);
+}
+
+.verdict-banner.post_disclosure_probe {
+  border-color: #0ea5e9;
+  background: rgba(14, 165, 233, 0.1);
 }
 
 .simple-drawer-grid {

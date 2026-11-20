@@ -627,7 +627,7 @@ def test_cli_audit_sigs_and_compile_vault(tmp_path: Path) -> None:
 
     res_audit = runner.invoke(cli_app, ["audit-sigs"])
     assert res_audit.exit_code == 0, res_audit.output
-    assert "38/38" in res_audit.output
+    assert "39/39" in res_audit.output
 
     # Build a small synthetic export file and compile vault via CLI
     sample_export = tmp_path / "sample_export.json"

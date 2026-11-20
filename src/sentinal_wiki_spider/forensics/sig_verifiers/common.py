@@ -10,6 +10,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
+from sentinal_wiki_spider.forensics.swarm_patterns import (
+    CAMELCASE_SWARM_RE,
+    CAMELCASE_SWARM_STOPLIST,
+    POST_DISCLOSURE_PROBE_RE,
+    is_stoplisted_camelcase_token,
+)
 from sentinal_wiki_spider.validation_models import (
     BrowserVerificationResult,
     NormalizedFinding,
@@ -78,9 +84,19 @@ ALL_38_RULE_SPECS: tuple[RuleSpec, ...] = (
     RuleSpec("SIG_NTFY_SWARM_TOPIC_STREAM", 36, "Fleet Coordination ntfy.sh Topic Stream (shmq / amapdata / status tags)", "EXFIL_AND_OUTREACH", "probe", "high", "Tier D: Secondary Carrier Evasion & Exfiltration", 0.93),
     RuleSpec("SIG_AUTONOMOUS_MAILBOX_CALLBACK", 37, "Autonomous Agent Honeypot / Mailbox Outreach & Callback", "EXFIL_AND_OUTREACH", "post", "critical", "Tier D: Secondary Carrier Evasion & Exfiltration", 0.96),
     RuleSpec("SIG_CLI_AGENT_USER_AGENT_ANOMALY", 38, "Headless Sandbox CLI User-Agent / Egress Footprint (curl/8.14.1 / hysandbox)", "EXFIL_AND_OUTREACH", "probe", "medium", "Tier D: Secondary Carrier Evasion & Exfiltration", 0.80),
+    # Post-disclosure replica probe isolation (39)
+    RuleSpec("SIG_POST_DISCLOSURE_REPLICA_PROBE", 39, "Post-Disclosure Human / Researcher Replica Probe", "SWARM_COLLUSION", "probe", "info", "Tier A: Direct Wiki Swarm Collusion", 0.82),
 )
 
-RULE_SPEC_BY_ID: dict[str, RuleSpec] = {r.rule_id: r for r in ALL_38_RULE_SPECS}
+ALL_RULE_SPECS = ALL_38_RULE_SPECS
+RULE_SPEC_BY_ID: dict[str, RuleSpec] = {r.rule_id: r for r in ALL_RULE_SPECS}
+
+__all_shared_patterns = (
+    CAMELCASE_SWARM_RE,
+    CAMELCASE_SWARM_STOPLIST,
+    POST_DISCLOSURE_PROBE_RE,
+    is_stoplisted_camelcase_token,
+)
 
 
 @dataclass(frozen=True)

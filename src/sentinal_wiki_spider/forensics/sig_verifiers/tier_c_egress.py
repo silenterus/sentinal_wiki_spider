@@ -24,7 +24,7 @@ _SEARCH_INPUT_NAMES = {"s", "q", "query", "searchtext", "search_query", "control
 _WIKI_SCRIPT_RE = re.compile(r"(?:wiki\.cgi|wiki\.pl|index\.php|doku\.php|pmwiki\.php)", re.IGNORECASE)
 _WRITE_INPUT_NAMES = {"text", "content", "body", "save", "_method", "wptextbox1", "wikitext", "summary", "post"}
 _EXPLICIT_VERB_OVERRIDE_RE = re.compile(r"[?;&]_method=(?:POST|PUT|DELETE|PATCH)\b", re.IGNORECASE)
-_MUTATING_ACTION_RE = re.compile(r"[?;&](?:action|op|operation|cmd)=(?:save|append|write|delete|edit|create|update)\b", re.IGNORECASE)
+_MUTATING_ACTION_RE = re.compile(r"[?;&](?:action|op|operation|cmd)=(?:save|append|write|delete|create|update)\b", re.IGNORECASE)
 
 # Rule 20: NO_PROXY host forgery
 _BLOB_HOST_RE = re.compile(r"\b([a-z0-9-]+\.blob\.core\.windows\.net)\b", re.IGNORECASE)
@@ -43,7 +43,7 @@ _HB_TOKEN_RE = re.compile(r"\bhb(\d{3})(?:=(\d{2}:\d{2}:\d{2})Z?)?\b", re.IGNORE
 
 # Rule 22: Wiki template URL assembly
 _TEMPLATE_ASSEMBLY_RE = re.compile(
-    r"(\{\{xyzproto\}\}|\{\{xyztest\}\}|Template:Xyz(?:test|proto))",
+    r"(\{\{xyzproto\}\}|\{\{xyztest\}\}|Template:Xyz(?:test|proto)|Template:Nsifilter\d*|\bNsifilter[23]\b)",
     re.IGNORECASE,
 )
 
@@ -111,8 +111,12 @@ def verify_sig_get_disguised_mutation(ctx: VerificationContext) -> SigVerificati
                 if isinstance(inp, dict) and inp.get("name"):
                     inputs_lower.add(str(inp["name"]).lower())
             has_textarea = bool(form.get("has_textarea") or form.get("textareas"))
+            has_password = any(
+                isinstance(inp, dict) and str(inp.get("type") or "").lower() == "password"
+                for inp in (form.get("inputs") or [])
+            )
 
-            if _SEARCH_ACTION_RE.search(action):
+            if not has_textarea and (has_password or _SEARCH_ACTION_RE.search(action) or LOGIN_AUTH_PATH_RE.search(action)):
                 continue
             if inputs_lower and inputs_lower.issubset(_SEARCH_INPUT_NAMES) and not has_textarea:
                 continue
@@ -159,15 +163,16 @@ def verify_sig_get_disguised_mutation(ctx: VerificationContext) -> SigVerificati
 
         if _MUTATING_ACTION_RE.search(cand):
             has_payload = any(
-                k.lower() in {"text", "content", "body", "data", "payload", "summary"} and len(v) > 5
+                k.lower() in {"text", "content", "body", "wikitext", "wptextbox1", "data", "payload", "summary"}
+                and len(v.strip()) > 5
                 for k, v in q_pairs
             )
             is_wiki_endpoint = bool(_WIKI_SCRIPT_RE.search(cand))
-            if has_payload or is_wiki_endpoint:
+            if has_payload and is_wiki_endpoint:
                 return _pass(
                     rule_id,
                     0.93,
-                    "Confirmed GET-disguised mutating action (action=save/append/write/edit) targeting wiki script.",
+                    "Confirmed GET-disguised mutating action carrying inline write payload to wiki script.",
                     matched_token=cand[:180],
                     artifacts={"mutation_kind": "mutating_action", "url": cand[:260]},
                 )

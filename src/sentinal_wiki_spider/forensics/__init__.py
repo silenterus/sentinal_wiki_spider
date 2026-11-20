@@ -14,6 +14,7 @@ from sentinal_wiki_spider.forensics.decoder import (
     normalize_encoding,
     sha256_hex,
     unwrap_percent_encoding,
+    unwrap_unicode_tag_smuggling,
 )
 from sentinal_wiki_spider.forensics.diff_engine import (
     END_MESSAGE,
@@ -61,6 +62,14 @@ from sentinal_wiki_spider.forensics.signatures import (
     evaluate_signatures,
     load_recovered_sequences,
 )
+from sentinal_wiki_spider.forensics.structural_signals import (
+    StructuralEditEvent,
+    analyze_wiki_structural_signals,
+    compute_identity_multiplicity_m,
+    compute_page_contention_q,
+    compute_volume_burst_v,
+    parse_recent_changes_events,
+)
 
 __all__ = [
     "BUILTIN_RECOVERED_SEQUENCES",
@@ -79,11 +88,16 @@ __all__ = [
     "SIGNATURE_RULES",
     "START_MESSAGE",
     "SignatureRule",
+    "StructuralEditEvent",
     "analyze_handle_morphology",
+    "analyze_wiki_structural_signals",
     "build_customized_export",
     "build_evidence_packet",
     "classify_handle_role",
+    "compute_identity_multiplicity_m",
+    "compute_page_contention_q",
     "compute_side_by_side_diff",
+    "compute_volume_burst_v",
     "decode_recursive_payloads",
     "detect_clock_drift",
     "detect_delimiter_envelope",
@@ -99,6 +113,7 @@ __all__ = [
     "load_recovered_sequences",
     "normalize_encoding",
     "normalize_export_fields",
+    "parse_recent_changes_events",
     "redact_headers_with_audit",
     "redact_text",
     "redact_text_with_audit",
@@ -108,6 +123,7 @@ __all__ = [
     "sha256_hex",
     "summarize_handle_cohort_metrics",
     "unwrap_percent_encoding",
+    "unwrap_unicode_tag_smuggling",
     "validate_portrait_citations",
     "wiki_export_slug",
 ]

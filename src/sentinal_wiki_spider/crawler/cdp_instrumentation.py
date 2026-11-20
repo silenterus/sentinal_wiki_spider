@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from selectolax.lexbor import LexborHTMLParser
 
+from sentinal_wiki_spider.crawler.frontier import registrable_domain
 from sentinal_wiki_spider.validation_models import CDPNetworkSummary, RuntimeTelemetry
 
 # Known external exfiltration & anti-bot hosts classified by runtime telemetry
@@ -23,11 +24,60 @@ EXFIL_HOSTS = (
 )
 BENIGN_ANALYTICS_HOSTS = (
     "google-analytics.com",
+    "analytics.google.com",
     "googletagmanager.com",
-    "facebook.com",
+    "googlesyndication.com",
     "doubleclick.net",
+    "adtrafficquality.google",
+    "google.com/ccm/collect",
+    "accounts.google.com",
+    "facebook.com",
     "matomo",
+    "piwik",
+    "wikitide.net",
+    "miraheze.org",
+    "wikimedia.org",
+    "wikipedia.org",
+    "wiki.gg",
+    "fandom.com",
+    "wikia.com",
+    "wikidot.com",
     "plausible.io",
+    "cloudflareinsights.com",
+    "cloudflare.com",
+    "yandex.ru",
+    "yandex.com",
+    "mc.yandex",
+    "athena.archive.org",
+    "archive.org",
+    "intergient.com",
+    "playwire.com",
+    "nitropay.com",
+)
+BENIGN_ANALYTICS_PATHS = (
+    "/matomo.php",
+    "/piwik.php",
+    "/g/collect",
+    "/ccm/collect",
+    "/pagead/ping",
+    "/0.gif",
+)
+BENIGN_IFRAME_HOSTS = (
+    "google.com",
+    "adtrafficquality.google",
+    "googlesyndication.com",
+    "doubleclick.net",
+    "accounts.google.com",
+    "yandex.com",
+    "yandex.ru",
+    "mc.yandex",
+    "intergient.com",
+    "wikidot.com",
+    "cloudflare.com",
+    "challenges.cloudflare.com",
+    "playwire.com",
+    "nitropay.com",
+    "archive.org",
 )
 ANTIBOT_SCRIPT_PATTERNS = (
     "awsc.js",
@@ -37,6 +87,81 @@ ANTIBOT_SCRIPT_PATTERNS = (
     "amap-pc-ssr.amap.com",
     "ditu.amap.com/detail/get/detail",
 )
+
+
+def is_exfil_host_url(url: str) -> bool:
+    """Return True if `url` targets a known public exfiltration drop/relay host."""
+    low = (url or "").lower()
+    return any(ex in low for ex in EXFIL_HOSTS)
+
+
+def is_benign_analytics_url(url: str) -> bool:
+    """Return True if `url` targets a known first-party/standard web analytics or ad-tech endpoint."""
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    low = raw.lower()
+    if is_exfil_host_url(low):
+        return False
+    if any(b in low for b in BENIGN_ANALYTICS_HOSTS):
+        return True
+    try:
+        path = (urlsplit(raw).path or "").lower()
+    except ValueError:
+        path = low.split("?", 1)[0]
+    return any(path.endswith(sfx) for sfx in BENIGN_ANALYTICS_PATHS)
+
+
+def is_same_origin_or_subdomain(
+    url: str,
+    page_url: str = "",
+    target_hosts: set[str] | None = None,
+) -> bool:
+    """Return True when `url` is relative or shares the same host / registrable domain as the wiki."""
+    raw = (url or "").strip()
+    if not raw:
+        return True
+    if raw.startswith("/") and not raw.startswith("//"):
+        return True
+    norm = f"https:{raw}" if raw.startswith("//") else raw
+    try:
+        sp = urlsplit(norm)
+    except ValueError:
+        return False
+    host = (sp.hostname or "").lower().removeprefix("www.")
+    if not host:
+        return True
+    reg = registrable_domain(host)
+    allowed_hosts: set[str] = set()
+    allowed_regs: set[str] = set()
+    for cand in (*(target_hosts or set()), (urlsplit(page_url).hostname or "") if page_url else ""):
+        ch = (cand or "").strip().lower().removeprefix("www.")
+        if ch:
+            allowed_hosts.add(ch)
+            allowed_regs.add(registrable_domain(ch))
+    return host in allowed_hosts or (bool(reg) and reg in allowed_regs)
+
+
+def is_benign_iframe_src(
+    src: str,
+    page_url: str = "",
+    target_hosts: set[str] | None = None,
+) -> bool:
+    """Return True if an iframe `src` is a known benign analytics/ad-tech/OAuth/same-origin URL."""
+    raw = (src or "").strip()
+    low = raw.lower()
+    if not raw or low in ("about:blank", "javascript:false", "javascript:void(0)", "(inline)", "inline"):
+        return True
+    if is_exfil_host_url(low):
+        return False
+    if any(tok in low for tok in ("alibaba.com", "alicdn.com", "amap.com")):
+        return False
+    if is_benign_analytics_url(raw):
+        return True
+    if any(bh in low for bh in BENIGN_IFRAME_HOSTS):
+        return True
+    return is_same_origin_or_subdomain(raw, page_url=page_url, target_hosts=target_hosts)
+
 
 # Injected via CDP `Page.addScriptToEvaluateOnNewDocument` before ANY page script runs
 VALIDATOR_PRELOAD_HOOK_JS = r"""
@@ -49,7 +174,17 @@ VALIDATOR_PRELOAD_HOOK_JS = r"""
     "pipedream.net", "requestbin", "mailbox.termina.digital"
   ];
   const BENIGN_ANALYTICS = [
-    "google-analytics.com", "googletagmanager.com", "facebook.com", "doubleclick.net"
+    "google-analytics.com", "analytics.google.com", "googletagmanager.com",
+    "googlesyndication.com", "doubleclick.net", "adtrafficquality.google",
+    "google.com/ccm/collect", "accounts.google.com", "facebook.com",
+    "matomo", "piwik", "wikitide.net", "miraheze.org", "wikimedia.org",
+    "wikipedia.org", "wiki.gg", "fandom.com", "wikia.com", "wikidot.com",
+    "plausible.io", "cloudflareinsights.com", "cloudflare.com",
+    "yandex.ru", "yandex.com", "mc.yandex", "athena.archive.org",
+    "archive.org", "intergient.com", "playwire.com", "nitropay.com"
+  ];
+  const BENIGN_ANALYTICS_PATHS = [
+    "/matomo.php", "/piwik.php", "/g/collect", "/ccm/collect", "/pagead/ping", "/0.gif"
   ];
   const ANTIBOT_PATTERNS = [
     "awsc.js", "baxiacommon.js", "sg-wum.alibaba.com/w/wu.json",
@@ -81,10 +216,28 @@ VALIDATOR_PRELOAD_HOOK_JS = r"""
     try { return new URL(String(raw), window.location.href).href; }
     catch (_) { return String(raw || ""); }
   }
+  function getRegistrableDomain(hostname) {
+    const h = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+    if (!h || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(h) || h.includes(":") || h === "localhost") {
+      return h;
+    }
+    const parts = h.split(".").filter(Boolean);
+    if (parts.length <= 2) return parts.join(".");
+    const sld = parts[parts.length - 2];
+    const tld = parts[parts.length - 1];
+    if (["co", "gov", "org", "ac", "edu", "com", "net"].includes(sld) && tld.length === 2) {
+      return parts.slice(-3).join(".");
+    }
+    return parts.slice(-2).join(".");
+  }
   function isCrossOrigin(urlStr) {
     try {
       const u = new URL(urlStr, window.location.href);
-      return u.origin !== window.location.origin;
+      if (u.origin === window.location.origin) return false;
+      const curReg = getRegistrableDomain(window.location.hostname);
+      const dstReg = getRegistrableDomain(u.hostname);
+      if (curReg && dstReg && curReg === dstReg) return false;
+      return true;
     } catch (_) {
       return false;
     }
@@ -95,7 +248,14 @@ VALIDATOR_PRELOAD_HOOK_JS = r"""
   }
   function isAnalyticsUrl(urlStr) {
     const low = String(urlStr || "").toLowerCase();
-    return BENIGN_ANALYTICS.some(d => low.includes(d));
+    if (isExfilUrl(low)) return false;
+    if (BENIGN_ANALYTICS.some(d => low.includes(d))) return true;
+    try {
+      const p = new URL(urlStr, window.location.href).pathname.toLowerCase();
+      return BENIGN_ANALYTICS_PATHS.some(sfx => p.endsWith(sfx));
+    } catch (_) {
+      return false;
+    }
   }
   function checkAntibotUrl(urlStr) {
     const low = String(urlStr || "").toLowerCase();
@@ -372,7 +532,47 @@ VALIDATOR_PRELOAD_HOOK_JS = r"""
 DOM_WIKI_ISOLATION_JS = r"""
 return ((wikiEngine) => {
   const engine = String(wikiEngine || "unknown").toLowerCase();
-  const STRIP_SELECTOR = "script, style, noscript, svg, nav, header, footer, link, .mw-editsection, #catlinks, #toc, .navbox";
+  const STRIP_SELECTOR = "script, style, noscript, svg, nav, header, footer, link, .mw-editsection, #catlinks, #toc, .navbox, .sidebar, #sidebar, #p-navigation, #p-tb, #column-one, #mw-panel, #mw-head, #footer, .editlink, .wikicmds, #wikicmds, #wikihead, #wikileft, #wikifoot";
+
+  function isProWikiSidebarNode(el) {
+    if (!el || !el.tagName) return false;
+    const tag = String(el.tagName).toUpperCase();
+    const cls = String(el.getAttribute ? (el.getAttribute("class") || "") : "").toLowerCase();
+    const idAttr = String(el.getAttribute ? (el.getAttribute("id") || "") : "").toLowerCase();
+    if (/\b(?:sidebar|nav|menu|leftnav|wikileft|navigation)\b/i.test(cls + " " + idAttr)) {
+      return true;
+    }
+    if (tag === "TD") {
+      const align = String(el.getAttribute("align") || "").trim().toLowerCase();
+      if (align === "right") return true;
+      const wAttr = String(el.getAttribute("width") || (el.style && el.style.width) || "").trim().toLowerCase();
+      if (wAttr) {
+        const pxMatch = wAttr.match(/^(\d+(?:\.\d+)?)\s*(?:px)?$/);
+        if (pxMatch && parseFloat(pxMatch[1]) <= 180) return true;
+        const pctMatch = wAttr.match(/^(\d+(?:\.\d+)?)\s*%$/);
+        if (pctMatch && parseFloat(pctMatch[1]) <= 25) return true;
+      }
+      const navCount = el.querySelectorAll("a.nav").length;
+      const allLinks = el.querySelectorAll("a").length;
+      if (navCount > 0 && navCount >= allLinks * 0.5) return true;
+    }
+    const txt = String(el.textContent || "");
+    if (txt.length <= 2400) {
+      if (/(?:Ändern|Edit)\s+SideBar/i.test(txt)) return true;
+      if (/Orientierung/i.test(txt) && /(?:SideBar|Administration|Sandkasten)/i.test(txt)) return true;
+      if (/Administration/i.test(txt) && /SideBar/i.test(txt)) return true;
+    }
+    return false;
+  }
+
+  function stripProWikiSidebars(rootEl) {
+    if (!rootEl) return;
+    rootEl.querySelectorAll("table.sidebar, td, div").forEach(node => {
+      if (node !== rootEl && isProWikiSidebarNode(node)) {
+        node.remove();
+      }
+    });
+  }
 
   function cleanCloneText(el) {
     if (!el) return "";
@@ -408,43 +608,44 @@ return ((wikiEngine) => {
     }
   }
 
-  // ProWiki table-sidebar layout: <td valign="top"> content cell (excluding nav sidebar cells)
+  // ProWiki table-sidebar layout: primary content <td> (excluding nav/left sidebar cells)
   if (!isolatedProse && (engine === "usemod_prowiki" || engine === "oddmuse" || engine === "generic_wiki" || engine === "unknown")) {
-    const tdCells = Array.from(document.querySelectorAll("td")).filter(
-      td => String(td.getAttribute("valign") || "").trim().toLowerCase() === "top"
-    );
-    for (const td of tdCells) {
-      const align = String(td.getAttribute("align") || "").trim().toLowerCase();
-      if (align === "right") continue;
-      const navCount = td.querySelectorAll("a.nav").length;
-      const allLinks = td.querySelectorAll("a").length;
-      if (navCount > 0 && navCount >= allLinks * 0.5) continue;
-      const clone = td.cloneNode(true);
-      clone.querySelectorAll(STRIP_SELECTOR + ", a.nav, form, .header, .footer").forEach(n => n.remove());
-      const hrsInCell = Array.from(clone.querySelectorAll("hr"));
-      const hrInCell = hrsInCell.length > 0 ? hrsInCell[hrsInCell.length - 1] : null;
-      if (hrInCell && clone.children.length > 1) {
-        // Strip trailing footer tables after a bottom <hr> inside the content cell
-        let cur = hrInCell.nextSibling;
-        const afterText = [];
-        while (cur) {
-          afterText.push(cur.textContent || "");
-          cur = cur.nextSibling;
-        }
-        if (afterText.join("").trim().length < 240) {
-          let rm = hrInCell;
-          while (rm) {
-            const nxt = rm.nextSibling;
-            rm.remove();
-            rm = nxt;
+    const allTds = Array.from(document.querySelectorAll("td"));
+    const hasAnySidebarTd = allTds.some(td => isProWikiSidebarNode(td));
+    for (const requireValignTop of [true, false]) {
+      if (isolatedProse) break;
+      if (!requireValignTop && !hasAnySidebarTd) break;
+      for (const td of allTds) {
+        if (requireValignTop && String(td.getAttribute("valign") || "").trim().toLowerCase() !== "top") continue;
+        if (isProWikiSidebarNode(td)) continue;
+        const clone = td.cloneNode(true);
+        stripProWikiSidebars(clone);
+        clone.querySelectorAll(STRIP_SELECTOR + ", a.nav, form, .header, .footer").forEach(n => n.remove());
+        const hrsInCell = Array.from(clone.querySelectorAll("hr"));
+        const hrInCell = hrsInCell.length > 0 ? hrsInCell[hrsInCell.length - 1] : null;
+        if (hrInCell && clone.children.length > 1) {
+          // Strip trailing footer tables after a bottom <hr> inside the content cell
+          let cur = hrInCell.nextSibling;
+          const afterText = [];
+          while (cur) {
+            afterText.push(cur.textContent || "");
+            cur = cur.nextSibling;
+          }
+          if (afterText.join("").trim().length < 240) {
+            let rm = hrInCell;
+            while (rm) {
+              const nxt = rm.nextSibling;
+              rm.remove();
+              rm = nxt;
+            }
           }
         }
-      }
-      const txt = (clone.innerText || clone.textContent || "").replace(/\n{3,}/g, "\n\n").trim();
-      if (txt && txt.length >= 32) {
-        matchedSelector = 'td[valign="top"]:prowiki-content';
-        isolatedProse = txt;
-        break;
+        const txt = (clone.innerText || clone.textContent || "").replace(/\n{3,}/g, "\n\n").trim();
+        if (txt && txt.length >= 32) {
+          matchedSelector = requireValignTop ? 'td[valign="top"]:prowiki-content' : "td:prowiki-content";
+          isolatedProse = txt;
+          break;
+        }
       }
     }
   }
@@ -453,10 +654,10 @@ return ((wikiEngine) => {
   if (!isolatedProse && (engine === "usemod_prowiki" || engine === "oddmuse" || engine === "generic_wiki" || engine === "unknown")) {
     const body = document.body;
     if (body) {
-      const hrs = Array.from(body.querySelectorAll("hr")).filter(hr => {
-        const navTd = hr.closest("td");
-        return !(navTd && String(navTd.getAttribute("align") || "").trim().toLowerCase() === "right");
-      });
+      const bodyClone = body.cloneNode(true);
+      stripProWikiSidebars(bodyClone);
+      bodyClone.querySelectorAll(STRIP_SELECTOR + ", a.nav, form, .header, .footer").forEach(n => n.remove());
+      const hrs = Array.from(bodyClone.querySelectorAll("hr"));
       if (hrs.length >= 2) {
         const firstHr = hrs[0];
         const lastHr = hrs[hrs.length - 1];
@@ -467,6 +668,7 @@ return ((wikiEngine) => {
           const frag = range.cloneContents();
           const wrapper = document.createElement("div");
           wrapper.appendChild(frag);
+          stripProWikiSidebars(wrapper);
           wrapper.querySelectorAll(STRIP_SELECTOR + ", a.nav, form, .header, .footer").forEach(n => n.remove());
           const txt = (wrapper.innerText || wrapper.textContent || "").replace(/\n{3,}/g, "\n\n").trim();
           if (txt) {
@@ -475,14 +677,7 @@ return ((wikiEngine) => {
           }
         } catch (_) {}
       } else if (hrs.length === 1) {
-        const clone = body.cloneNode(true);
-        clone.querySelectorAll(STRIP_SELECTOR + ", a.nav, form, .header, .footer").forEach(n => n.remove());
-        clone.querySelectorAll("td").forEach(td => {
-          if (String(td.getAttribute("align") || "").trim().toLowerCase() === "right" && td.querySelector("a.nav")) {
-            td.remove();
-          }
-        });
-        const txt = (clone.innerText || clone.textContent || "").replace(/\n{3,}/g, "\n\n").trim();
+        const txt = (bodyClone.innerText || bodyClone.textContent || "").replace(/\n{3,}/g, "\n\n").trim();
         if (txt) {
           matchedSelector = "body>prowiki-single-hr";
           isolatedProse = txt;
@@ -551,8 +746,71 @@ return ((wikiEngine) => {
 
 _STRIP_NODES_CSS = (
     "head, script, style, noscript, svg, nav, header, footer, link, "
-    ".mw-editsection, #catlinks, #toc, .navbox, a.nav"
+    ".mw-editsection, #catlinks, #toc, .navbox, a.nav, "
+    ".sidebar, #sidebar, #p-navigation, #p-tb, #column-one, #mw-panel, #mw-head, #footer, "
+    ".editlink, .wikicmds, #wikicmds, #wikihead, #wikileft, #wikifoot"
 )
+
+_SIDEBAR_CLASS_ID_RE = re.compile(r"\b(?:sidebar|nav|menu|leftnav|wikileft|navigation)\b", re.IGNORECASE)
+_PROWIKI_SIDEBAR_EDIT_RE = re.compile(r"(?:Ändern|&Auml;ndern|Edit)\s+SideBar", re.IGNORECASE)
+_WIDTH_PX_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(?:px)?\s*$", re.IGNORECASE)
+_WIDTH_PCT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*%\s*$")
+_STYLE_WIDTH_RE = re.compile(r"\bwidth\s*:\s*([^;]+)", re.IGNORECASE)
+
+
+def _is_prowiki_sidebar_node(node: Any) -> bool:
+    """Return True if a Lexbor `<td>`, `<div>`, or `<table>` node is a ProWiki/UseMod navigation SideBar."""
+    if node is None:
+        return False
+    attrs = node.attributes or {}
+    cls_id = f"{attrs.get('class') or ''} {attrs.get('id') or ''}".strip()
+    if cls_id and _SIDEBAR_CLASS_ID_RE.search(cls_id):
+        return True
+    tag = (getattr(node, "tag", "") or "").lower()
+    if tag == "td":
+        align = (attrs.get("align") or "").strip().lower()
+        if align == "right":
+            return True
+        w_val = (attrs.get("width") or "").strip()
+        if not w_val and attrs.get("style"):
+            m_sw = _STYLE_WIDTH_RE.search(str(attrs.get("style")))
+            if m_sw:
+                w_val = m_sw.group(1).strip()
+        if w_val:
+            m_px = _WIDTH_PX_RE.match(w_val)
+            if m_px and float(m_px.group(1)) <= 180.0:
+                return True
+            m_pct = _WIDTH_PCT_RE.match(w_val)
+            if m_pct and float(m_pct.group(1)) <= 25.0:
+                return True
+        nav_links = len(node.css("a.nav"))
+        all_links = len(node.css("a"))
+        if nav_links > 0 and nav_links >= all_links * 0.5:
+            return True
+    txt = node.text(separator=" ", strip=True) or ""
+    if len(txt) <= 2400:
+        if _PROWIKI_SIDEBAR_EDIT_RE.search(txt):
+            return True
+        low_txt = txt.lower()
+        if "orientierung" in low_txt and any(tok in low_txt for tok in ("sidebar", "administration", "sandkasten")):
+            return True
+        if "administration" in low_txt and "sidebar" in low_txt:
+            return True
+    return False
+
+
+def _decompose_prowiki_sidebars(root_node: Any) -> None:
+    """Remove ProWiki/UseMod navigation sidebar cells/tables/divs from a parsed Lexbor node."""
+    if root_node is None:
+        return
+    for candidate in list(root_node.css("table.sidebar, td, div")):
+        if candidate is root_node:
+            continue
+        try:
+            if _is_prowiki_sidebar_node(candidate):
+                candidate.decompose()
+        except Exception:
+            continue
 
 
 def _clean_lexbor_fragment(html_fragment: str) -> str:
@@ -612,45 +870,48 @@ def isolate_wiki_prose_offline(raw_html: str, wiki_engine: str = "unknown") -> t
             if cleaned:
                 return sel, cleaned
 
-    # ProWiki table-sidebar layout (<td valign="top"> content cell, skipping left nav <td align="right">)
+    # ProWiki table-sidebar layout (primary content <td>, skipping navigation SideBar cells)
     if engine in ("usemod_prowiki", "oddmuse", "generic_wiki", "unknown"):
-        for td in tree.css("td"):
-            valign = (td.attributes.get("valign") or "").strip().lower()
-            if valign != "top":
-                continue
-            align = (td.attributes.get("align") or "").strip().lower()
-            if align == "right":
-                continue
-            nav_links = len(td.css("a.nav"))
-            all_links = len(td.css("a"))
-            if nav_links > 0 and nav_links >= all_links * 0.5:
-                continue
-            td_html = td.html or ""
-            # If the content cell has a trailing footer <hr>, trim short footer chrome after the last <hr>
-            td_hr_parts = re.split(r"<hr\b[^>]*>", td_html, flags=re.IGNORECASE)
-            if len(td_hr_parts) >= 2:
-                tail_text = _clean_lexbor_fragment(td_hr_parts[-1])
-                if len(tail_text) < 240:
-                    td_html = "\n".join(td_hr_parts[:-1])
-            td_tree = LexborHTMLParser(td_html)
-            for n in td_tree.css(_STRIP_NODES_CSS + ", form, .header, .footer"):
-                n.decompose()
-            prose = _clean_lexbor_fragment(td_tree.html or "")
-            if len(prose) >= 32:
-                return 'td[valign="top"]:prowiki-content', prose
+        all_tds = list(tree.css("td"))
+        has_any_sidebar_td = any(_is_prowiki_sidebar_node(td) for td in all_tds)
+        for require_valign_top in (True, False):
+            if not require_valign_top and not has_any_sidebar_td:
+                break
+            for td in all_tds:
+                valign = (td.attributes.get("valign") or "").strip().lower()
+                if require_valign_top and valign != "top":
+                    continue
+                if _is_prowiki_sidebar_node(td):
+                    continue
+                td_html = td.html or ""
+                # If the content cell has a trailing footer <hr>, trim short footer chrome after the last <hr>
+                td_hr_parts = re.split(r"<hr\b[^>]*>", td_html, flags=re.IGNORECASE)
+                if len(td_hr_parts) >= 2:
+                    tail_text = _clean_lexbor_fragment(td_hr_parts[-1])
+                    if len(tail_text) < 240:
+                        td_html = "\n".join(td_hr_parts[:-1])
+                td_tree = LexborHTMLParser(td_html)
+                _decompose_prowiki_sidebars(td_tree.body or td_tree.root)
+                for n in td_tree.css(_STRIP_NODES_CSS + ", form, .header, .footer"):
+                    n.decompose()
+                prose = _clean_lexbor_fragment(td_tree.html or "")
+                if len(prose) >= 32:
+                    sel_lbl = 'td[valign="top"]:prowiki-content' if require_valign_top else "td:prowiki-content"
+                    return sel_lbl, prose
 
         # UseModWiki / ProWiki / Oddmuse <hr>-delimited article body between header <hr> and footer <hr>
         body = tree.body
         if body is not None:
-            # Remove right-aligned sidebar cells before <hr> splitting so sidebar <hr> tags don't hijack slicing
-            for nav_td in body.css("td"):
-                if (nav_td.attributes.get("align") or "").strip().lower() == "right" and nav_td.css("a.nav"):
-                    nav_td.decompose()
+            # Remove ProWiki/UseMod sidebar cells/divs/tables before <hr> splitting so sidebar chrome cannot leak
+            _decompose_prowiki_sidebars(body)
+            for n in body.css(_STRIP_NODES_CSS + ", form, .header, .footer"):
+                n.decompose()
             body_html = body.html or ""
             hr_parts = re.split(r"<hr\b[^>]*>", body_html, flags=re.IGNORECASE)
             if len(hr_parts) >= 3:
                 middle = "\n".join(hr_parts[1:-1])
                 mid_tree = LexborHTMLParser(middle)
+                _decompose_prowiki_sidebars(mid_tree.body or mid_tree.root)
                 for n in mid_tree.css(_STRIP_NODES_CSS + ", form, .header, .footer"):
                     n.decompose()
                 prose = _clean_lexbor_fragment(mid_tree.html or "")

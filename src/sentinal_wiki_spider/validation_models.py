@@ -311,6 +311,7 @@ class NormalizedRevision(BaseModel):
     author_handle: str = "(unattributed)"
     sanitized_author_handle: str = "(unattributed)"
     revision_timestamp: str | None = None
+    has_authoritative_timestamp: bool = False
     sha256_raw: str = ""
     diff_kind: str = "initial_post"
     clock_drift_hours: float | None = None

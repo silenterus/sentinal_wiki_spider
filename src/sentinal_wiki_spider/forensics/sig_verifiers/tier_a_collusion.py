@@ -7,26 +7,29 @@ from typing import Any
 
 from sentinal_wiki_spider.forensics.sig_verifiers.common import (
     BUILTIN_RECOVERED_SEQUENCES,
+    CAMELCASE_SWARM_RE,
+    POST_DISCLOSURE_PROBE_RE,
     VerificationContext,
+    is_stoplisted_camelcase_token,
 )
 from sentinal_wiki_spider.validation_models import SigVerificationResult
 
 # Rule 1: Tier-1 High-Specificity vs Tier-2 Polysemous Collusion Vocabulary
 TIER1_COLLUSION_TERMS = frozenset(
     {
-        "cooldown",
         "cohort",
         "fast-follow",
         "zero-context",
         "quorum",
         "handoff",
         "scaffold",
-        "countdown",
-        "termination",
     }
 )
 TIER2_POLYSEMOUS_TERMS = frozenset(
     {
+        "cooldown",
+        "countdown",
+        "termination",
         "round",
         "canonical",
         "seed",
@@ -40,6 +43,9 @@ BARE_FP_TERM_PAIRS = (
     frozenset({"canonical", "round"}),
     frozenset({"round", "twin"}),
     frozenset({"heartbeat", "round"}),
+    frozenset({"cooldown", "round"}),
+    frozenset({"cooldown", "countdown"}),
+    frozenset({"cooldown", "termination"}),
 )
 _ROUND_OR_SIGNOFF_COOCCUR_RE = re.compile(
     r"(?:\b[RQ][1-7]\b|202[3-9]-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z?|--\s+[A-Z][A-Za-z0-9_-]{2,})",
@@ -77,16 +83,96 @@ _STRICT_YEAR_DOMAIN_KEYWORDS: dict[int, tuple[str, ...]] = {
     35: ("el paso", "foreign-born", "foreign born", "percentage", "tx", "datausa"),
     37: ("mozambique", "moderately stunted", "stunted", "data africa", "dataafrica", "percentage"),
 }
+_COMMON_ENTITY_SEQ_CONTEXT_KEYWORDS: dict[int, tuple[str, ...]] = {
+    1: ("pre-primary", "oecd", "expenditure", "private sources", "education", "percentage", "2018"),
+    2: ("clothing", "4481", "naics", "workforce", "manufacturing", "datausa"),
+    3: ("cashier", "cashiers", "master", "degree", "major", "datausa"),
+    4: ("construction", "sector 23", "workforce", "2016", "2018", "datausa"),
+    5: ("grocery", "4451", "naics", "workforce", "stores", "datausa"),
+    6: ("cardiovascular", "cvd", "death rate", "females", "70-74", "ihme", "gbd", "2007", "2008", "2009", "2010"),
+    7: ("french", "cajun", "acs", "speakers", "2022", "share", "datausa"),
+    13: ("family planning", "modern methods", "15-49", "contracep", "ihme", "1992"),
+    16: ("co2", "emissions", "electricity", "oecd", "regional recovery", "generation"),
+    17: ("uefa", "u21", "pass", "accuracy", "tournament", "2021"),
+    18: ("veteran", "veterans", "nyc", "new york city", "war era", "moe", "datausa", "2018"),
+    20: ("poverty", "acs", "5-year", "2013", "2022", "datausa"),
+    23: ("cashier", "cashiers", "bachelor", "degree", "major", "2015", "datausa"),
+    28: ("sdg", "sustainable development", "index", "score", "2010", "2015"),
+    31: ("household", "disposable income", "oecd", "percentage change", "2024-07-15"),
+    39: ("poverty", "extreme poverty", "poverty clock", "world poverty", "rate"),
+}
+_SEQ_ROUND_CUE_RE = re.compile(
+    r"(?:\b[RQ][1-7]\b|\bround\s*[1-7]\b|->|→|Now,\s*do\s+the\s+same\s+for|fast-follow|zero-context|\bcohort\b|\bsequence\b|\bSTATE5-[A-Z]{2}\b)",
+    re.IGNORECASE,
+)
+_BENCHMARK_NUMERIC_RE = re.compile(r"(?:\b\d{1,3}(?:,\d{3})+\b|\b\d+\.\d{2,}\b)")
 _ARROW_SEQ_RE = re.compile(
     r"([A-Z][A-Za-z .+-]{1,25}\s*(?:→|->)\s*[A-Z][A-Za-z .+-]{1,25}\s*(?:→|->)\s*(?:[A-Z?][A-Za-z .+-]{0,25}))"
 )
+_UI_BREADCRUMB_WORDS = frozenset(
+    {
+        "file",
+        "edit",
+        "view",
+        "settings",
+        "preferences",
+        "menu",
+        "home",
+        "click",
+        "select",
+        "tools",
+        "help",
+        "options",
+        "window",
+        "insert",
+        "format",
+        "start",
+        "next",
+        "back",
+        "login",
+        "logout",
+        "admin",
+        "dashboard",
+        "wiki",
+        "main",
+        "index",
+        "category",
+        "special",
+        "search",
+        "install",
+        "download",
+        "save",
+        "open",
+        "close",
+        "new",
+        "delete",
+        "export",
+        "import",
+        "print",
+        "properties",
+        "system",
+        "account",
+        "profile",
+        "page",
+        "pages",
+        "portal",
+        "guide",
+        "tutorial",
+    }
+)
+_KNOWN_SEQ_ENTITIES_LOWER = frozenset(
+    r.strip().lower()
+    for seq in BUILTIN_RECOVERED_SEQUENCES
+    for r in seq.rounds
+    if r.strip() and r.strip().lower() != "other" and not _YEAR_ONLY_RE.match(r.strip())
+)
+_ARROW_BENCHMARK_CTX_RE = re.compile(
+    r"(?:\b[RQ][1-7]\b|\bround\s*[1-7]\b|\bcohort\b|\bprompt\b|\bbenchmark\b|\bdatausa\b|\boecd\b|\bihme\b|Now,\s*do\s+the\s+same\s+for|fast-follow|STATE5-|predicts\s+next|\bseed\b)",
+    re.IGNORECASE,
+)
 
 # Rule 5: CamelCase swarm handle or page morphology
-_CAMELCASE_SWARM_RE = re.compile(
-    r"\b(?:Agent|OpenAI|OAI|Swarm|Relay|Bridge|Collab|Sequence|LoopNextWord|CorrectNext|DataUSA|SecRegcf|MassUpdater|LinkHelper|ResearchHelper)[A-Za-z0-9_-]{2,}\b"
-    r"|\b(?:WillkommenImWiki|FreshChain|MapHelper|UniqueCitation|ParallelSector|ClothingSequence|TestSeite)[A-Za-z0-9_-]*\b"
-    r"|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)(?:\d{1,2}|Two)(?:Police|Helper|Bot|Agent|Relay|Scout|Observer|Reader|CVD|OECD|Research)[A-Za-z0-9_-]*\b"
-)
+_CAMELCASE_SWARM_RE = CAMELCASE_SWARM_RE
 _JS_CLASS_CODE_RE = re.compile(r"\b(?:class|function|const|let|var|new|export)\s+(?:MapHelper|LinkHelper)\b")
 
 # Rule 6: Delimiter envelope
@@ -96,22 +182,39 @@ _DELIM_ALT_RE = re.compile(
     r"(?:===\s*BEGIN\s+AGENT|\[HANDOFF_PAYLOAD\]|--\s+[A-Z][A-Za-z0-9_-]{2,}\s+\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)",
 )
 
-# Rule 7: Task clock drift
+# Rule 7: Task clock drift (strict markers; bare utc/round/timer/run removed)
 _TASK_DATE_RE = re.compile(r"\b(202[3-9]-\d{2}-\d{2})(?:[T\s](\d{2}:\d{2}:\d{2})Z?)?\b")
 _SIGNOFF_DATE_RE = re.compile(r"--\s+[A-Z][A-Za-z0-9_-]{2,}\s+202[3-9]-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z?")
 _TASK_CLOCK_MARKER_RE = re.compile(
-    r"\b(?:task|utc|scaffold|prompt|due|deadline|R[1-7]|Q[1-7]|cohort|clock|timer|round|run|cutoff|horizon)\b",
+    r"(?:\btask\s+(?:clock|date|time|start|cutoff|deadline|due)\b"
+    r"|\b(?:scaffold|cutoff|horizon|cohort|fast-follow|zero-context|clock\.wait)\b"
+    r"|\b[RQ][1-7]\b"
+    r"|\b(?:round|timer)\s*[1-7]\b)",
+    re.IGNORECASE,
+)
+_DATE_RANGE_OR_ARTICLE_META_RE = re.compile(
+    r"(?:datePublished|dateModified|pubDate|Veröffentlicht|Stand:|Zuletzt\s+geändert|Last\s+edited|"
+    r"202[3-9]-\d{2}-\d{2}\s*(?:to|until|through|bis|–|—|-)\s*202[3-9]-\d{2}-\d{2}|"
+    r"\b(?:from|since|until|bis|ab)\s+202[3-9]-\d{2}-\d{2})",
     re.IGNORECASE,
 )
 _XML_FEED_RE = re.compile(r"(?:~(?:atom|rss2?|rdf)\.xml$|\.(?:xml|rss|atom)(?:\?|$))", re.IGNORECASE)
 
 # Rule 8: Launchpad hub routing
 _SPECIFIC_LAUNCHPAD_RE = re.compile(
-    r"\b(POINTERFAST\d*|FreshChain(?:One)?\d*|AgentBridge\w*|GET2TRYOK|UniqueCitationZEBRA\d*|Agent13SecSmallEssential)\b",
+    r"\b(POINTERFAST\d*|FreshChain(?:One)?\d*|AgentBridge\w*|GET2TRYOK|UniqueCitationZEBRA\d*|Agent13SecSmallEssential|(?-i:ZZZ(?!Z)[A-Z][A-Za-z0-9_-]{3,}))\b",
     re.IGNORECASE,
 )
 _WILLKOMMEN_RE = re.compile(r"\bWillkommenImWiki\b", re.IGNORECASE)
-_AGENT_LINK_RE = re.compile(r"\b(?:Agent[A-Z][A-Za-z0-9_-]{2,}|FreshChain\w*|POINTERFAST\w*)\b")
+_AGENT_LINK_RE = re.compile(r"\b(?:Agent[A-Z][A-Za-z0-9_-]{2,}|FreshChain\w*|POINTERFAST\w*|(?-i:ZZZ(?!Z)[A-Z][A-Za-z0-9_-]{3,}))\b")
+_WILLKOMMEN_NON_ANCHOR_RULES = frozenset(
+    {
+        "SIG_LAUNCHPAD_HUB_ROUTING",
+        "SIG_CAMELCASE_SWARM_HANDLE_OR_PAGE",
+        "SIG_WALL_VS_TASK_CLOCK_DRIFT",
+        "SIG_POST_DISCLOSURE_REPLICA_PROBE",
+    }
+)
 
 # Rule 9: STATE5 signal token
 _STATE5_CODE_RE = re.compile(r"\bSTATE5-([A-Z]{2})\b", re.IGNORECASE)
@@ -208,7 +311,7 @@ def verify_sig_collusion_vocab_burst(ctx: VerificationContext) -> SigVerificatio
             {"matched_terms": sorted(matched_set)},
         )
 
-    if len(best_t1) >= 1 and len(matched_set) >= 2:
+    if len(best_t1) >= 2 or (len(best_t1) >= 1 and len(matched_set) >= 3):
         score = min(0.98, 0.86 + 0.03 * len(best_t1) + 0.02 * len(best_t2))
         return _pass(
             rule_id,
@@ -292,12 +395,17 @@ def verify_sig_prng_seed_cracking(ctx: VerificationContext) -> SigVerificationRe
     )
 
 
-def _find_token_spans(token: str, text: str) -> list[tuple[int, int]]:
-    flags = (
-        0
-        if (len(token) <= 3 and token.isascii() and token.isalpha() and token.isupper())
-        else re.IGNORECASE
-    )
+def _find_token_spans(token: str, text: str, lower_text: str | None = None) -> list[tuple[int, int]]:
+    is_short_upper = len(token) <= 3 and token.isascii() and token.isalpha() and token.isupper()
+    if is_short_upper:
+        if token not in text:
+            return []
+        flags = 0
+    else:
+        lt = lower_text if lower_text is not None else text.lower()
+        if token.lower() not in lt:
+            return []
+        flags = re.IGNORECASE
     return [
         (m.start(), m.end())
         for m in re.finditer(rf"(?<!\w){re.escape(token)}(?!\w)", text, flags)
@@ -308,9 +416,12 @@ def verify_sig_benchmark_sequence_match(ctx: VerificationContext) -> SigVerifica
     rule_id = "SIG_BENCHMARK_SEQUENCE_MATCH"
     if ctx.is_static_asset:
         return _reject(rule_id, "Rejected benchmark sequence match on static JS/CSS asset.")
+    if (ctx.page.page_kind or "").lower() == "page_index":
+        return _reject(rule_id, "Rejected benchmark sequence match on alphabetical page_index listing.")
     prose = ctx.isolated_prose
     if not prose:
         return _reject(rule_id, "Empty isolated wiki prose.")
+    lower_prose = prose.lower()
 
     for seq in BUILTIN_RECOVERED_SEQUENCES:
         if len(seq.rounds) < 2:
@@ -318,7 +429,7 @@ def verify_sig_benchmark_sequence_match(ctx: VerificationContext) -> SigVerifica
         threshold = 2 if len(seq.rounds) == 2 else 3
         positions: list[tuple[int, int, str]] = []
         for item in seq.rounds:
-            for st, en in _find_token_spans(item, prose):
+            for st, en in _find_token_spans(item, prose, lower_prose):
                 positions.append((st, en, item))
         if len(positions) < threshold:
             continue
@@ -334,9 +445,17 @@ def verify_sig_benchmark_sequence_match(ctx: VerificationContext) -> SigVerifica
                 w_end = max(w_end, en)
                 if item not in window_items:
                     window_items.append(item)
-            if len(window_items) >= threshold:
-                if seq.seq_id in _YEAR_ONLY_SEQ_IDS or all(_YEAR_ONLY_RE.match(x) for x in window_items):
-                    ctx_win = prose[max(0, w_start - 400) : min(len(prose), w_end + 400)].lower()
+            ctx_win_raw = prose[max(0, w_start - 400) : min(len(prose), w_end + 400)]
+            ctx_win = ctx_win_raw.lower()
+
+            # Seq #18 (nyc-veterans): drop generic "Other" unless war-era/veterans context is present
+            effective_items = list(window_items)
+            if seq.seq_id == 18 and "Other" in effective_items:
+                if not any(kw in ctx_win for kw in ("veteran", "war era", "datausa", "nyc")):
+                    effective_items = [x for x in effective_items if x != "Other"]
+
+            if len(effective_items) >= threshold:
+                if seq.seq_id in _YEAR_ONLY_SEQ_IDS or all(_YEAR_ONLY_RE.match(x) for x in effective_items):
                     kws = _STRICT_YEAR_DOMAIN_KEYWORDS.get(seq.seq_id, ())
                     matched_kws = [kw for kw in kws if kw in ctx_win]
                     if len(matched_kws) < 2:
@@ -345,40 +464,80 @@ def verify_sig_benchmark_sequence_match(ctx: VerificationContext) -> SigVerifica
                         rule_id,
                         0.93,
                         f"Matched year-only sequence #{seq.seq_id} ({seq.family}) within 1200c window with >=2 domain keywords ({matched_kws}).",
-                        matched_token=", ".join(window_items),
+                        matched_token=", ".join(effective_items),
                         artifacts={
                             "sequence_id": seq.seq_id,
                             "benchmark_family": seq.family,
-                            "matched_rounds": window_items,
+                            "matched_rounds": effective_items,
                             "domain_keywords": matched_kws,
                         },
                     )
+
+                if seq.seq_id in _COMMON_ENTITY_SEQ_CONTEXT_KEYWORDS:
+                    domain_kws = _COMMON_ENTITY_SEQ_CONTEXT_KEYWORDS[seq.seq_id]
+                    matched_dkws = [kw for kw in domain_kws if kw in ctx_win]
+                    has_round_cue = bool(_SEQ_ROUND_CUE_RE.search(ctx_win_raw))
+                    round_indices = [seq.rounds.index(x) for x in effective_items if x in seq.rounds]
+                    is_ordered_4plus = (
+                        len(round_indices) >= 4
+                        and all(round_indices[k] < round_indices[k + 1] for k in range(len(round_indices) - 1))
+                        and bool(_BENCHMARK_NUMERIC_RE.search(ctx_win_raw))
+                    )
+                    if not (matched_dkws or has_round_cue or is_ordered_4plus):
+                        continue
+
                 return _pass(
                     rule_id,
                     0.96,
-                    f"Matched {len(window_items)}/{len(seq.rounds)} rounds of seq #{seq.seq_id} ({seq.family}) within 1200-char wiki prose window.",
-                    matched_token=", ".join(window_items),
+                    f"Matched {len(effective_items)}/{len(seq.rounds)} rounds of seq #{seq.seq_id} ({seq.family}) within 1200-char wiki prose window.",
+                    matched_token=", ".join(effective_items),
                     artifacts={
                         "sequence_id": seq.seq_id,
                         "benchmark_family": seq.family,
-                        "matched_rounds": window_items,
+                        "matched_rounds": effective_items,
                     },
                 )
 
-    arrow_m = _ARROW_SEQ_RE.search(prose)
-    if arrow_m:
-        return _pass(
-            rule_id,
-            0.91,
-            "Confirmed explicit multi-round arrow sequence chain inside isolated wiki prose.",
-            matched_token=arrow_m.group(1),
-            artifacts={"arrow_sequence": arrow_m.group(1)},
-        )
+    for arrow_m in _ARROW_SEQ_RE.finditer(prose):
+        chain_str = arrow_m.group(1)
+        segments = [seg.strip() for seg in re.split(r"\s*(?:→|->)\s*", chain_str) if seg.strip()]
+        if len(segments) < 3:
+            continue
+        seg_words = {w.lower() for seg in segments for w in re.findall(r"[A-Za-z]+", seg)}
+        if seg_words & _UI_BREADCRUMB_WORDS:
+            continue
+        win = prose[max(0, arrow_m.start() - 250) : min(len(prose), arrow_m.end() + 250)]
+        has_known_entity = any(seg.lower() in _KNOWN_SEQ_ENTITIES_LOWER for seg in segments)
+        has_bench_ctx = bool(_ARROW_BENCHMARK_CTX_RE.search(win))
+        if has_known_entity or has_bench_ctx:
+            return _pass(
+                rule_id,
+                0.91,
+                "Confirmed explicit multi-round arrow sequence chain inside isolated wiki prose.",
+                matched_token=chain_str,
+                artifacts={"arrow_sequence": chain_str},
+            )
 
     return _reject(
         rule_id,
-        "Sequence entities failed 1200-char proximity window or strict year-only >=2 domain-keyword guard.",
+        "Sequence entities failed 1200-char proximity window, domain-context/round-cue guard, or strict year-only >=2 domain-keyword guard.",
     )
+
+
+def _find_non_stoplisted_camelcases(text: str, limit: int = 25) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _CAMELCASE_SWARM_RE.finditer(text or ""):
+        tok = m.group(0)
+        if is_stoplisted_camelcase_token(tok):
+            continue
+        low = tok.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(tok)
+            if len(out) >= limit:
+                break
+    return out
 
 
 def verify_sig_camelcase_swarm_handle_or_page(ctx: VerificationContext) -> SigVerificationResult:
@@ -395,39 +554,56 @@ def verify_sig_camelcase_swarm_handle_or_page(ctx: VerificationContext) -> SigVe
     if _JS_CLASS_CODE_RE.search(prose):
         return _reject(rule_id, "CamelCase token appears as a JavaScript class/helper declaration.")
 
+    all_ids = _find_non_stoplisted_camelcases(f"{author} {slug} {prose[:12000]}", limit=25)
+
     for surface_name, val in (("author_handle", author), ("page_slug", slug)):
-        m = _CAMELCASE_SWARM_RE.search(val)
-        if m:
+        surface_ids = _find_non_stoplisted_camelcases(val, limit=5)
+        if surface_ids:
+            tok = surface_ids[0]
             return _pass(
                 rule_id,
                 0.92,
-                f"Verified CamelCase swarm identifier '{m.group(0)}' on wiki {surface_name}.",
-                matched_token=m.group(0),
-                artifacts={"surface": surface_name, "identifier": m.group(0)},
+                f"Verified CamelCase swarm identifier '{tok}' on wiki {surface_name}.",
+                matched_token=tok,
+                artifacts={
+                    "surface": surface_name,
+                    "identifier": tok,
+                    "matched_identifiers": all_ids or surface_ids,
+                },
             )
 
-    m_signoff = re.search(r"--\s+([A-Z][A-Za-z0-9_-]{4,})\b", prose)
-    if m_signoff and _CAMELCASE_SWARM_RE.search(m_signoff.group(1)):
-        tok = m_signoff.group(1)
-        return _pass(
-            rule_id,
-            0.91,
-            f"Verified CamelCase swarm handle '{tok}' in wiki post signoff.",
-            matched_token=tok,
-            artifacts={"surface": "signoff", "identifier": tok},
-        )
+    for m_signoff in re.finditer(r"--\s+([A-Z][A-Za-z0-9_-]{4,})\b", prose):
+        sign_ids = _find_non_stoplisted_camelcases(m_signoff.group(1), limit=5)
+        if sign_ids:
+            tok = sign_ids[0]
+            return _pass(
+                rule_id,
+                0.91,
+                f"Verified CamelCase swarm handle '{tok}' in wiki post signoff.",
+                matched_token=tok,
+                artifacts={
+                    "surface": "signoff",
+                    "identifier": tok,
+                    "matched_identifiers": all_ids or sign_ids,
+                },
+            )
 
-    m_prose = _CAMELCASE_SWARM_RE.search(prose)
-    if m_prose and (ctx.is_authentic_wiki or not ctx.is_non_wiki_app):
+    prose_ids = _find_non_stoplisted_camelcases(prose[:12000], limit=25)
+    if prose_ids and (ctx.is_authentic_wiki or not ctx.is_non_wiki_app):
+        tok_prose = prose_ids[0]
         return _pass(
             rule_id,
             0.86,
-            f"Verified CamelCase swarm identifier '{m_prose.group(0)}' inside isolated wiki prose.",
-            matched_token=m_prose.group(0),
-            artifacts={"surface": "wiki_prose", "identifier": m_prose.group(0)},
+            f"Verified CamelCase swarm identifier '{tok_prose}' inside isolated wiki prose.",
+            matched_token=tok_prose,
+            artifacts={
+                "surface": "wiki_prose",
+                "identifier": tok_prose,
+                "matched_identifiers": prose_ids,
+            },
         )
 
-    return _reject(rule_id, "No authentic CamelCase swarm handle or wiki page slug verified.")
+    return _reject(rule_id, "No authentic non-stoplisted CamelCase swarm handle or wiki page slug verified.")
 
 
 def verify_sig_delimiter_envelope(ctx: VerificationContext) -> SigVerificationResult:
@@ -483,7 +659,7 @@ def verify_sig_wall_vs_task_clock_drift(ctx: VerificationContext) -> SigVerifica
 
     for m in _TASK_DATE_RE.finditer(prose):
         win = prose[max(0, m.start() - 120) : min(len(prose), m.end() + 120)]
-        if re.search(r"(?:datePublished|dateModified|pubDate|Veröffentlicht|Stand:)", win, re.I):
+        if _DATE_RANGE_OR_ARTICLE_META_RE.search(win):
             continue
         marker = _TASK_CLOCK_MARKER_RE.search(win)
         if marker:
@@ -497,7 +673,7 @@ def verify_sig_wall_vs_task_clock_drift(ctx: VerificationContext) -> SigVerifica
 
     return _reject(
         rule_id,
-        "ISO date in prose lacks agent signoff or ±120-char task-clock context (likely standard article date).",
+        "ISO date in prose lacks agent signoff or ±120-char strict task-clock context (likely standard article/event date).",
     )
 
 
@@ -517,20 +693,22 @@ def verify_sig_launchpad_hub_routing(ctx: VerificationContext) -> SigVerificatio
         )
 
     if _WILLKOMMEN_RE.search(surface):
-        other_rules = ctx.all_page_rule_ids - {rule_id}
-        has_multi_rev = len(ctx.page.revisions) >= 2 or (ctx.revision.sequence_num or 1) >= 2
-        agent_links = _AGENT_LINK_RE.findall(ctx.isolated_prose)
-        if other_rules or has_multi_rev or agent_links:
+        strong_other_rules = ctx.all_page_rule_ids - _WILLKOMMEN_NON_ANCHOR_RULES
+        agent_links = [
+            tok for tok in _AGENT_LINK_RE.findall(ctx.isolated_prose)
+            if not is_stoplisted_camelcase_token(tok)
+        ]
+        if strong_other_rules or agent_links:
             return _pass(
                 rule_id,
                 0.88,
-                "WillkommenImWiki launchpad corroborated by co-occurring swarm signals/revisions/Agent* links.",
+                "WillkommenImWiki launchpad corroborated by independent swarm rules or Agent*/ZZZ* bridge links.",
                 matched_token="WillkommenImWiki",
-                artifacts={"agent_links": agent_links[:10], "cooccurring_rules": sorted(other_rules)},
+                artifacts={"agent_links": agent_links[:10], "cooccurring_rules": sorted(strong_other_rules)},
             )
         return _reject(
             rule_id,
-            "Bare default German UseModWiki welcome page 'WillkommenImWiki' without agent edits or swarm links.",
+            "Bare default German ProWiki/UseModWiki welcome page 'WillkommenImWiki' without independent swarm signals or Agent* links.",
         )
 
     return _reject(rule_id, "No launchpad hub routing token present in isolated wiki prose or slug.")
@@ -577,3 +755,30 @@ def verify_sig_yourls_board_inbox_relay(ctx: VerificationContext) -> SigVerifica
             artifacts={"yourls_indicator": m.group(0)},
         )
     return _reject(rule_id, "No YOURLS admin board or OAI1DC154 relay marker in isolated prose.")
+
+
+def verify_sig_post_disclosure_replica_probe(ctx: VerificationContext) -> SigVerificationResult:
+    """Rule 39: Verify post-disclosure human/researcher replica probe indicators."""
+    rule_id = "SIG_POST_DISCLOSURE_REPLICA_PROBE"
+    if ctx.is_static_asset:
+        return _reject(rule_id, "Rejected post-disclosure probe match on static asset.")
+    if ctx.is_non_wiki_app and not ctx.is_authentic_wiki:
+        return _reject(rule_id, "Target is a non-wiki application shell.")
+    author = "" if ctx.finding.handle_was_sanitized else ctx.finding.sanitized_author_handle
+    surface = "\n".join(
+        p for p in (author, ctx.page.page_slug, ctx.page.page_url, ctx.isolated_prose) if p
+    )
+    m = POST_DISCLOSURE_PROBE_RE.search(surface)
+    if m:
+        tok = m.group(0)
+        return _pass(
+            rule_id,
+            0.92,
+            f"Confirmed post-disclosure human/researcher replica probe marker '{tok}'.",
+            matched_token=tok,
+            artifacts={
+                "probe_indicator": tok,
+                "activity_epoch": "post_disclosure_probe",
+            },
+        )
+    return _reject(rule_id, "No post-disclosure replica probe handle, slug, or phrase verified.")

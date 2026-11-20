@@ -493,6 +493,9 @@ def render_wiki_html_report(
   .badge {{ display:inline-block; padding:2px 8px; border-radius:12px; background:#161d2b; border:1px solid #31405e; font-size:11px; }}
   .verdict-confirmed_ai_swarm {{ border-color:#ef4444; color:#fca5a5; background:rgba(239,68,68,0.14); }}
   .verdict-suspected_ai_activity {{ border-color:#f59e0b; color:#fcd34d; background:rgba(245,158,11,0.14); }}
+  .verdict-post_disclosure_probe {{ border-color:#0ea5e9; color:#bae6fd; background:rgba(14,165,233,0.14); }}
+  .verdict-requires_login {{ border-color:#38bdf8; color:#7dd3fc; background:rgba(56,189,248,0.14); }}
+  .verdict-bot_challenged {{ border-color:#a855f7; color:#d8b4fe; background:rgba(168,85,247,0.14); }}
   .verdict-clean_wiki {{ border-color:#22c55e; color:#86efac; background:rgba(34,197,94,0.14); }}
   table {{ width:100%; border-collapse:collapse; margin-top:8px; font-size:12.5px; background:#111621; }}
   th, td {{ border:1px solid #232d42; padding:7px 9px; text-align:left; vertical-align:top; }}
