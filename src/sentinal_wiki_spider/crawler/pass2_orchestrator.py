@@ -386,7 +386,11 @@ def _build_wiki_seed_urls(wiki: WikiTarget) -> list[str]:
             f"&rcprop=title|ids|sizes|flags|user|timestamp|comment&rclimit=500&format=json"
         )
         ap_api = f"{api_base}?action=query&list=allpages&aplimit=50&format=json"
-        for api_u in (rc_api, ap_api):
+        del_api = (
+            f"{api_base}?action=query&list=logevents&letype=delete"
+            f"&leprop=title|user|timestamp|comment|ids&lelimit=200&format=json"
+        )
+        for api_u in (rc_api, ap_api, del_api):
             if api_u not in seeds:
                 seeds.append(api_u)
 
@@ -1731,15 +1735,17 @@ async def _crawl_single_wiki_async(
                     if part
                 )
                 pop_class = score_and_classify_population(
-                    pop_eval_surface,
+                    pop_eval_surface if kept_finding_matches else "",
                     url=snapshot.final_url if kept_finding_matches else "",
                     findings=kept_finding_matches,
                 )
 
-                page_tq = max(page_tq, pop_class.timed_quiz_score)
-                page_rc = max(page_rc, pop_class.retrieval_cache_score)
-                page_ce = max(page_ce, pop_class.carrier_exfil_score)
-                page_comp = max(page_comp, pop_class.overall_ai_score)
+                if kept_finding_matches:
+                    page_tq = max(page_tq, pop_class.timed_quiz_score)
+                    page_rc = max(page_rc, pop_class.retrieval_cache_score)
+                    page_ce = max(page_ce, pop_class.carrier_exfil_score)
+                    max_kept_conf = max(f.confidence_score for f in kept_finding_matches)
+                    page_comp = max(page_comp, max_kept_conf)
 
                 red_html = redact_text_with_audit(
                     snapshot.raw_html[:65536],
@@ -2893,7 +2899,13 @@ async def execute_pass2_crawl_async(
                         effective_rep = refreshed
                         if (
                             refreshed is not None
-                            and refreshed.pass2_status == "failed"
+                            and (
+                                refreshed.pass2_status == "failed"
+                                or (
+                                    (refreshed.pages_crawled_count or 0) == 0
+                                    and refreshed.ai_verdict == "unverified"
+                                )
+                            )
                             and target_id in cluster_aliases_by_primary
                             and not stopped_mid
                         ):

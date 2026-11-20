@@ -22,8 +22,11 @@ SWARM_LISTING_URL_PATTERNS = re.compile(
 
 SWARM_SLUG_PRIORITY_PATTERNS = re.compile(
     r"(?:(?i:OpenAI|Anthropic|Claude|GPT|Llama|Mistral|DeepSeek|"
-    r"FreshChain|PointerFast|NoteJump|CiteList|ChainLedger|SignalAtlas|Route[_%20+]?Ledger)|"
-    r"(?<![a-zA-Z])Agent[A-Z0-9_][a-zA-Z0-9_-]{2,}|"
+    r"FreshChain|PointerFast|NoteJump|CiteList|ChainLedger|SignalAtlas|Route[_%20+]?Ledger|"
+    r"DataUsaBridge|AccountSourceMaterials|AdditionalFileSourcePointers|CreditCohort|"
+    r"LoopNextWord|CorrectNext|UniqueCitation|ParallelSector|ClothingSequence|Nsifilter|Xyzproto|Xyztest)|"
+    r"(?<![a-zA-Z])(?:SourceHelper|SourceIndexer|Federal(?:Bridge|SourceDocs|DocPaths|PivLinks|ExcelRefs|DataReference)|Income(?:Bridge|Explore|Updater))[A-Za-z0-9_-]*|"
+    r"(?<![a-zA-Z])(?:Agent|ZZZ)[A-Z0-9_][a-zA-Z0-9_-]{2,}|"
     r"[A-Z][a-z]+(?:Weaver|Node|Bot|Agent|Synth|Matrix|Protocol|Nexus|Vector|Oracle|Scribe)\d*)"
 )
 

@@ -1213,8 +1213,10 @@ class WikiSpiderRepository:
             or wiki.pass1_status in ("non_wiki_app_shell", "false_wiki_catchall", "false_wiki_non_wiki_app")
             or (wiki.protocol_verdict or "") in ("FALSE_WIKI_CATCHALL", "FALSE_WIKI_NON_WIKI_APP")
         )
-        struct_triggered_count = len(struct_signals.get("signals_triggered") or [])
-        struct_boost = float(struct_signals.get("structural_boost") or 0.0)
+        struct_triggered_list = list(struct_signals.get("signals_triggered") or [])
+        struct_triggered_count = len(struct_triggered_list)
+        has_struct_m = "M_identity_multiplicity" in struct_triggered_list
+        struct_boost = float(struct_signals.get("structural_boost") or 0.0) if has_struct_m else min(0.05, float(struct_signals.get("structural_boost") or 0.0))
 
         if is_rejected_non_wiki and not verified_tp_anchor:
             ai_score = 0.0
@@ -1232,7 +1234,7 @@ class WikiSpiderRepository:
                 or len(distinct_camel_ids) >= 3
             ):
                 ai_score = round(
-                    min(1.0, max(max_conf, max_page_score) + multi_rule_bonus + cohort_bonus + struct_boost),
+                    min(1.0, max_conf + multi_rule_bonus + cohort_bonus + struct_boost),
                     4,
                 )
             else:
@@ -1247,7 +1249,8 @@ class WikiSpiderRepository:
                 )
             )
             has_multi_camel_cohort = len(distinct_camel_ids) >= 3 and ai_score >= 0.65
-            has_structural_corroboration = struct_triggered_count >= 2 and ai_score >= 0.75
+            # swarm-detection-spec.md §5: never promote V+Q without M (identity multiplicity)
+            has_structural_corroboration = struct_triggered_count >= 2 and has_struct_m and ai_score >= 0.75
 
             if (
                 verified_tp_anchor
@@ -1260,10 +1263,7 @@ class WikiSpiderRepository:
                 verdict = "suspected_ai_activity"
             else:
                 verdict = "clean_wiki"
-        elif (
-            struct_triggered_count >= 2
-            and "M_identity_multiplicity" in (struct_signals.get("signals_triggered") or [])
-        ):
+        elif struct_triggered_count >= 2 and has_struct_m:
             ai_score = round(max(0.45, min(0.65, max_page_score + struct_boost)), 4)
             verdict = "suspected_ai_activity"
         else:
@@ -1275,7 +1275,7 @@ class WikiSpiderRepository:
         ce_max = max((float(p.carrier_exfil_score or 0.0) for p in pages), default=0.0)
         if verdict == "post_disclosure_probe":
             dom_pop = "post_disclosure_probe"
-        elif verdict in ("clean_wiki", "rejected_non_wiki", "requires_login", "bot_challenged") and max(tq_max, rc_max, ce_max) < 0.20:
+        elif verdict in ("clean_wiki", "rejected_non_wiki", "requires_login", "bot_challenged"):
             dom_pop = "benign"
         else:
             dom_pop = resolve_dominant_population(tq_max, rc_max, ce_max, ai_score)

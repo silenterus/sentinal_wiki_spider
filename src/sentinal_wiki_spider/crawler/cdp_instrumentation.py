@@ -534,12 +534,21 @@ return ((wikiEngine) => {
   const engine = String(wikiEngine || "unknown").toLowerCase();
   const STRIP_SELECTOR = "script, style, noscript, svg, nav, header, footer, link, .mw-editsection, #catlinks, #toc, .navbox, .sidebar, #sidebar, #p-navigation, #p-tb, #column-one, #mw-panel, #mw-head, #footer, .editlink, .wikicmds, #wikicmds, #wikihead, #wikileft, #wikifoot";
 
+  const PROWIKI_FOOTER_RE = /(?:Seite\s*(?:ä|&auml;)ndern|Edit\s+text|Letzte\s*(?:Ä|&Auml;)nderung|Last\s+edited|Page\s+created|Seite\s+erzeugt|AlleSeiten|Einstellungen|EditPreferences|Search\s*:|Suchen\s*:)/i;
+
   function isProWikiSidebarNode(el) {
     if (!el || !el.tagName) return false;
     const tag = String(el.tagName).toUpperCase();
+    // Never classify an outer layout container wrapping main wiki content as a sidebar
+    if ((tag === "TD" || tag === "DIV") && el.querySelector && el.querySelector("div.content, td.content, #content, #wikitext, #mw-content-text")) {
+      return false;
+    }
     const cls = String(el.getAttribute ? (el.getAttribute("class") || "") : "").toLowerCase();
     const idAttr = String(el.getAttribute ? (el.getAttribute("id") || "") : "").toLowerCase();
     if (/\b(?:sidebar|nav|menu|leftnav|wikileft|navigation)\b/i.test(cls + " " + idAttr)) {
+      return true;
+    }
+    if (tag === "TD" && /\bleft\b/i.test(cls + " " + idAttr)) {
       return true;
     }
     if (tag === "TD") {
@@ -552,12 +561,17 @@ return ((wikiEngine) => {
         const pctMatch = wAttr.match(/^(\d+(?:\.\d+)?)\s*%$/);
         if (pctMatch && parseFloat(pctMatch[1]) <= 25) return true;
       }
+      const nestedTds = el.querySelectorAll ? el.querySelectorAll("td").length : 0;
+      if (nestedTds >= 2) return false;
       const navCount = el.querySelectorAll("a.nav").length;
       const allLinks = el.querySelectorAll("a").length;
       if (navCount > 0 && navCount >= allLinks * 0.5) return true;
     }
     const txt = String(el.textContent || "");
     if (txt.length <= 2400) {
+      if (tag === "DIV" && el.querySelectorAll && el.querySelectorAll("td").length >= 2) {
+        return false;
+      }
       if (/(?:Ändern|Edit)\s+SideBar/i.test(txt)) return true;
       if (/Orientierung/i.test(txt) && /(?:SideBar|Administration|Sandkasten)/i.test(txt)) return true;
       if (/Administration/i.test(txt) && /SideBar/i.test(txt)) return true;
@@ -594,9 +608,9 @@ return ((wikiEngine) => {
   } else if (engine === "moinmoin") {
     candidates.push("#content #page", "#page");
   } else if (engine === "usemod_prowiki" || engine === "oddmuse") {
-    candidates.push("div.content", "#content");
+    candidates.push("div.content", "td.content", "#content");
   } else {
-    candidates.push("#mw-content-text .mw-parser-output", "#mw-content-text", "#dokuwiki__content .page", "#dokuwiki__content", "#wikitext", "#content #page", "div.content");
+    candidates.push("#mw-content-text .mw-parser-output", "#mw-content-text", "#dokuwiki__content .page", "#dokuwiki__content", "#wikitext", "#content #page", "div.content", "td.content");
   }
 
   for (const sel of candidates) {
@@ -624,14 +638,15 @@ return ((wikiEngine) => {
         const hrsInCell = Array.from(clone.querySelectorAll("hr"));
         const hrInCell = hrsInCell.length > 0 ? hrsInCell[hrsInCell.length - 1] : null;
         if (hrInCell && clone.children.length > 1) {
-          // Strip trailing footer tables after a bottom <hr> inside the content cell
+          // Strip trailing footer chrome after a bottom <hr> inside the content cell (never strip short article bodies after a single diff/header <hr>)
           let cur = hrInCell.nextSibling;
           const afterText = [];
           while (cur) {
             afterText.push(cur.textContent || "");
             cur = cur.nextSibling;
           }
-          if (afterText.join("").trim().length < 240) {
+          const joinedAfter = afterText.join("").trim();
+          if (joinedAfter.length < 240 && (hrsInCell.length >= 2 || PROWIKI_FOOTER_RE.test(joinedAfter))) {
             let rm = hrInCell;
             while (rm) {
               const nxt = rm.nextSibling;
@@ -752,7 +767,13 @@ _STRIP_NODES_CSS = (
 )
 
 _SIDEBAR_CLASS_ID_RE = re.compile(r"\b(?:sidebar|nav|menu|leftnav|wikileft|navigation)\b", re.IGNORECASE)
+_TD_LEFT_CLASS_ID_RE = re.compile(r"\bleft\b", re.IGNORECASE)
 _PROWIKI_SIDEBAR_EDIT_RE = re.compile(r"(?:Ändern|&Auml;ndern|Edit)\s+SideBar", re.IGNORECASE)
+_PROWIKI_FOOTER_TAIL_RE = re.compile(
+    r"(?:Seite\s*(?:ä|&auml;)ndern|Edit\s+text|Letzte\s*(?:Ä|&Auml;)nderung|Last\s+edited|"
+    r"Page\s+created|Seite\s+erzeugt|AlleSeiten|Einstellungen|EditPreferences|Search\s*:|Suchen\s*:)",
+    re.IGNORECASE,
+)
 _WIDTH_PX_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(?:px)?\s*$", re.IGNORECASE)
 _WIDTH_PCT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*%\s*$")
 _STYLE_WIDTH_RE = re.compile(r"\bwidth\s*:\s*([^;]+)", re.IGNORECASE)
@@ -762,11 +783,16 @@ def _is_prowiki_sidebar_node(node: Any) -> bool:
     """Return True if a Lexbor `<td>`, `<div>`, or `<table>` node is a ProWiki/UseMod navigation SideBar."""
     if node is None:
         return False
+    tag = (getattr(node, "tag", "") or "").lower()
+    # Never classify an outer layout container wrapping main wiki content as a sidebar
+    if tag in ("td", "div") and node.css_first("div.content, td.content, #content, #wikitext, #mw-content-text") is not None:
+        return False
     attrs = node.attributes or {}
     cls_id = f"{attrs.get('class') or ''} {attrs.get('id') or ''}".strip()
     if cls_id and _SIDEBAR_CLASS_ID_RE.search(cls_id):
         return True
-    tag = (getattr(node, "tag", "") or "").lower()
+    if tag == "td" and cls_id and _TD_LEFT_CLASS_ID_RE.search(cls_id):
+        return True
     if tag == "td":
         align = (attrs.get("align") or "").strip().lower()
         if align == "right":
@@ -783,12 +809,16 @@ def _is_prowiki_sidebar_node(node: Any) -> bool:
             m_pct = _WIDTH_PCT_RE.match(w_val)
             if m_pct and float(m_pct.group(1)) <= 25.0:
                 return True
+        if len(node.css("td")) >= 2:
+            return False
         nav_links = len(node.css("a.nav"))
         all_links = len(node.css("a"))
         if nav_links > 0 and nav_links >= all_links * 0.5:
             return True
     txt = node.text(separator=" ", strip=True) or ""
     if len(txt) <= 2400:
+        if tag == "div" and len(node.css("td")) >= 2:
+            return False
         if _PROWIKI_SIDEBAR_EDIT_RE.search(txt):
             return True
         low_txt = txt.lower()
@@ -851,7 +881,7 @@ def isolate_wiki_prose_offline(raw_html: str, wiki_engine: str = "unknown") -> t
     elif engine == "moinmoin":
         selector_order = ["#content #page", "#page"]
     elif engine in ("usemod_prowiki", "oddmuse"):
-        selector_order = ["div.content", "#content"]
+        selector_order = ["div.content", "td.content", "#content"]
     else:
         selector_order = [
             "#mw-content-text .mw-parser-output",
@@ -861,6 +891,7 @@ def isolate_wiki_prose_offline(raw_html: str, wiki_engine: str = "unknown") -> t
             "#wikitext",
             "#content #page",
             "div.content",
+            "td.content",
         ]
 
     for sel in selector_order:
@@ -884,11 +915,13 @@ def isolate_wiki_prose_offline(raw_html: str, wiki_engine: str = "unknown") -> t
                 if _is_prowiki_sidebar_node(td):
                     continue
                 td_html = td.html or ""
-                # If the content cell has a trailing footer <hr>, trim short footer chrome after the last <hr>
+                # Only strip a trailing <hr> tail when it is genuine footer chrome (never delete short article bodies after a single diff/header <hr>)
                 td_hr_parts = re.split(r"<hr\b[^>]*>", td_html, flags=re.IGNORECASE)
                 if len(td_hr_parts) >= 2:
                     tail_text = _clean_lexbor_fragment(td_hr_parts[-1])
-                    if len(tail_text) < 240:
+                    if len(tail_text) < 240 and (
+                        len(td_hr_parts) >= 3 or _PROWIKI_FOOTER_TAIL_RE.search(tail_text)
+                    ):
                         td_html = "\n".join(td_hr_parts[:-1])
                 td_tree = LexborHTMLParser(td_html)
                 _decompose_prowiki_sidebars(td_tree.body or td_tree.root)

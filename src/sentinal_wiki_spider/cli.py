@@ -92,7 +92,11 @@ def _print_pass2_verdict_table(wikis: list[dict], title: str = "Pass 2: AI Activ
         v_style = {
             "confirmed_ai_swarm": "[bold red]CONFIRMED AI SWARM[/bold red]",
             "suspected_ai_activity": "[bold yellow]SUSPECTED AI[/bold yellow]",
+            "post_disclosure_probe": "[bold cyan]POST-DISCLOSURE PROBE[/bold cyan]",
             "clean_wiki": "[bold green]CLEAN WIKI[/bold green]",
+            "requires_login": "[cyan]REQUIRES LOGIN[/cyan]",
+            "bot_challenged": "[magenta]BOT CHALLENGED[/magenta]",
+            "rejected_non_wiki": "[dim]REJECTED NON-WIKI[/dim]",
         }.get(verdict, f"[dim]{verdict}[/dim]")
         rules = ", ".join((w.get("pass2_matched_rules") or [])[:4]) or "—"
         counts_str = f"{w.get('pages_crawled_count', 0)} / {w.get('revisions_analyzed_count', 0)} / {w.get('findings_count', 0)}"
@@ -544,7 +548,7 @@ def cmd_pass2(
     ] = None,
     urls: Annotated[list[str] | None, typer.Argument(help="Optional explicit wiki URLs to crawl directly.")] = None,
 ) -> None:
-    """Execute Pass 2 deep wiki crawl and 38-signature Selenium + CDP verification against confirmed wikis."""
+    """Execute Pass 2 deep wiki crawl and 39-signature Selenium + CDP verification against confirmed wikis."""
     init_db()
     eff_workers = (
         pass2_workers
@@ -564,6 +568,8 @@ def cmd_pass2(
                     wiki_engine=engine,
                     limit=5000,
                 )
+                if w.pass1_status not in ("wiki_requires_login", "bot_challenged")
+                and w.ai_verdict not in ("requires_login", "bot_challenged")
             ]
 
         if not target_ids and not urls:
@@ -606,7 +612,10 @@ def cmd_pass2(
 def cmd_wikis(
     verdict: Annotated[
         str,
-        typer.Option("--verdict", help="Filter: all|confirmed_ai_swarm|suspected_ai_activity|clean_wiki|unverified"),
+        typer.Option(
+            "--verdict",
+            help="Filter: all|confirmed_ai_swarm|suspected_ai_activity|post_disclosure_probe|clean_wiki|requires_login|bot_challenged|unverified|rejected_non_wiki",
+        ),
     ] = "all",
     include_non_wikis: Annotated[bool, typer.Option("--include-non-wikis", help="Also show non-wiki HTTP hosts.")] = False,
 ) -> None:
@@ -627,7 +636,7 @@ def cmd_wikis(
 
 @app.command("rules")
 def cmd_rules() -> None:
-    """Print all 38 forensic signatures grouped by Wiki Detection Tier and 39 embedded sequences."""
+    """Print all 39 forensic signatures grouped by Wiki Detection Tier and 39 embedded sequences."""
     table = Table(
         title=f"SentinalWikiSpider Forensic Catalog ({len(SIGNATURE_RULES)} Rules)",
         show_header=True,

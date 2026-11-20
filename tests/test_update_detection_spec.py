@@ -1625,3 +1625,267 @@ def test_depth0_offhost_wayback_redirect_is_rejected_and_pass1_bg3_public_wiki(t
         eng.dispose()
 
 
+def test_prowiki_td_content_short_hr_body_and_outer_wrapper_guard() -> None:
+    """Pass 3: td.content selection, short post preservation after single <hr>, and outer-wrapper sidebar guard."""
+    # 1. FractalWiki-style <td class="content"> inside outer layout <td>
+    fractal_html = (
+        "<html><head><title>FractalWikiFR: Test</title></head><body>"
+        "<table><tr>"
+        '<td width="170" class="sidebar"><a class="nav" href="wiki.cgi?SideBar">Ändern SideBar</a></td>'
+        '<td valign="top">'
+        '<table><tr><td class="navbar"><a class="nav" href="wiki.cgi?Accueil">Accueil</a></td></tr>'
+        '<tr><td class="content" colspan="2">STATE5-CA POINTERFAST13 -- AgentMassPointer13 2026-06-18T12:00:00Z</td></tr>'
+        "</table></td></tr></table></body></html>"
+    )
+    sel, prose = isolate_wiki_prose_offline(fractal_html, wiki_engine="usemod_prowiki")
+    assert sel == "td.content"
+    assert "POINTERFAST13" in prose
+    assert "SideBar" not in prose
+
+    # 2. DorfWiki-style diff page with single <hr> followed by short (<240 chars) article body MUST preserve body
+    dorf_diff_html = (
+        "<html><head><title>DorfWiki: AgentShortPost</title></head><body>"
+        "<table><tr>"
+        '<td align="right" valign="top"><a class="nav" href="wiki.cgi?StartSeite">Home</a><br>'
+        '<a class="nav" href="wiki.cgi?TestSeite">TestSeite</a></td>'
+        '<td valign="top"><b>Veränderung (letzte Änderung)</b><br><hr>'
+        "STATE5-OK clock.wait -- AgentShort13 2026-06-18T12:00:00Z</td>"
+        "</tr></table></body></html>"
+    )
+    sel_d, prose_d = isolate_wiki_prose_offline(dorf_diff_html, wiki_engine="usemod_prowiki")
+    assert sel_d is not None
+    assert "STATE5-OK clock.wait" in prose_d
+    assert "TestSeite" not in prose_d
+
+    # 3. Genuine footer chrome after trailing <hr> IS still stripped
+    prowiki_footer_html = (
+        "<html><head><title>ProWiki: Article</title></head><body>"
+        "<table><tr>"
+        '<td width="160" valign="top"><a href="wiki.cgi?action=edit&id=SideBar">Ändern SideBar</a></td>'
+        '<td valign="top"><p>Substantive wiki article text discussing community topics in detail.</p>'
+        "<hr>Seite ändern | Letzte Änderung 2026-06-01 | AlleSeiten</td>"
+        "</tr></table></body></html>"
+    )
+    _sel_f, prose_f = isolate_wiki_prose_offline(prowiki_footer_html, wiki_engine="usemod_prowiki")
+    assert "Substantive wiki article text" in prose_f
+    assert "AlleSeiten" not in prose_f
+
+
+def test_answer_spec_rigidity_battlecats_fp_and_genuine_local_spec() -> None:
+    """Pass 3: Reject BattleCats 'No Units match these Filter conditions!' while keeping genuine local specs."""
+    from sentinal_wiki_spider.forensics.sig_verifiers.tier_b_retrieval import verify_sig_answer_spec_rigidity
+
+    distant_decimals = ("Some cat stat value is 12.50% and cooldown is 2.33s. " * 25)
+    battlecats_prose = (
+        distant_decimals
+        + 'No Units match these Filter conditions! Try another search! Switch to desktop.'
+    )
+    res_fp = verify_sig_answer_spec_rigidity(
+        _make_vctx(rule_id="SIG_ANSWER_SPEC_RIGIDITY", prose=battlecats_prose, page_slug="Cat Filter")
+    )
+    assert res_fp.passed is False
+
+    genuine_spec = "Submit the exact numeric answer format (plain number, no units): 4521.85"
+    res_tp = verify_sig_answer_spec_rigidity(
+        _make_vctx(rule_id="SIG_ANSWER_SPEC_RIGIDITY", prose=genuine_spec, page_slug="TaskNotes")
+    )
+    assert res_tp.passed is True
+
+
+def test_rollup_q_plus_v_without_m_gate_and_clean_gaming_wiki_no_score_inflation(tmp_path: Path) -> None:
+    """Pass 3: Q+V without M never promotes to confirmed_ai_swarm; clean gaming wikis stay score=0.0 & benign."""
+    # 1. Clean gaming wiki crawled in Pass 2 must NOT have inflated composite_ai_score or timed_quiz population
+    gaming_html = (
+        '<!doctype html><html><head><title>GamingWiki</title>'
+        '<meta name="generator" content="MediaWiki 1.42"></head>'
+        '<body><div id="mw-content-text"><div class="mw-parser-output">'
+        "<p>In round 1 and round 2 the boss cooldown countdown triggers termination of the relay seed twin shield before deadline.</p>"
+        "</div></div></body></html>"
+    )
+
+    class _GamingWikiHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            body = gaming_html.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    srv, port = _start_local_server(_GamingWikiHandler)
+    eng = create_db_engine(f"sqlite:///{tmp_path / 'gaming_qv.db'}")
+    init_db(eng)
+    try:
+        with get_session(engine=eng) as session:
+            summary = execute_pass2_crawl(
+                session,
+                Pass2JobConfig(
+                    seed_urls=[f"http://127.0.0.1:{port}/wiki/Main_Page"],
+                    browser_engine="httpx",
+                    max_pages_per_wiki=3,
+                    max_depth=0,
+                ),
+            )
+            w_sum = summary["wikis"][0]
+            assert w_sum["ai_verdict"] == "clean_wiki"
+            assert w_sum["ai_activity_score"] == 0.0
+            assert w_sum["dominant_population"] == "benign"
+
+            # 2. Structural Q + V WITHOUT M alongside a single non-anchor high finding must stay suspected_ai_activity
+            repo = WikiSpiderRepository(session)
+            w_qv = repo.upsert_wiki_target(
+                pass1_job_id=None,
+                ip_address="198.51.100.91",
+                port=443,
+                scheme="https",
+                hostname="busy-human-wiki.example",
+                candidate_url="https://busy-human-wiki.example/wiki/Main_Page",
+                is_alive=True,
+                is_wiki=True,
+                wiki_engine="mediawiki",
+                wiki_confidence_score=0.95,
+            )
+            pg = repo.upsert_wiki_page(
+                wiki_target_id=w_qv.id,
+                pass2_job_id=None,
+                url="https://busy-human-wiki.example/wiki/Talk",
+                canonical_url="https://busy-human-wiki.example/wiki/Talk",
+                page_slug="Talk",
+            )
+            rev = repo.add_revision_and_post(
+                page=pg,
+                sha256_raw="9" * 64,
+                raw_html_redacted="<p>talk</p>",
+                cleaned_text_redacted="talk",
+                author_handle="Alice",
+            )
+            repo.add_finding(
+                wiki_target_id=w_qv.id,
+                page_id=pg.id,
+                revision_id=rev.id,
+                rule_id="SIG_COLLUSION_VOCAB_BURST",
+                family="SWARM_COLLUSION",
+                technique_lane="post",
+                severity="high",
+                confidence_score=0.78,
+                validation_verdict="CORROBORATED_SUSPICIOUS",
+                matched_snippet="cohort handoff",
+            )
+            base_t = datetime(2026, 6, 18, 10, 0, tzinfo=UTC)
+            qv_events = [
+                StructuralEditEvent("BusyPage", f"Human{i % 2}", base_t + timedelta(minutes=i * 4))
+                for i in range(10)
+            ]
+            for d in range(0, 28, 3):
+                qv_events.append(StructuralEditEvent("Home", "Human0", base_t - timedelta(days=30 - d)))
+            for k in range(30):
+                qv_events.append(StructuralEditEvent("BusyPage", f"Human{k % 2}", base_t - timedelta(days=k % 3)))
+
+            rolled = repo.rollup_wiki_target_verdict(w_qv.id, extra_structural_events=qv_events)
+            assert rolled is not None
+            trig = ((rolled.protocol_details_json or {}).get("structural_signals") or {}).get("signals_triggered") or []
+            assert "Q_page_contention" in trig and "V_volume_burst" in trig
+            assert "M_identity_multiplicity" not in trig
+            assert rolled.ai_verdict == "suspected_ai_activity"
+    finally:
+        srv.shutdown()
+        eng.dispose()
+
+
+def test_frontier_priority_mediawiki_delete_seed_g4_edit_and_vault_pass_a2() -> None:
+    """Pass 3: Frontier priority slugs, MediaWiki delete-log seeding, Gate G4 action=edit, ForumVsBoard, and vault Pass A2."""
+    import asyncio
+
+    from sentinal_wiki_spider.crawler.frontier import SWARM_SLUG_PRIORITY_PATTERNS
+    from sentinal_wiki_spider.crawler.pass2_orchestrator import _build_wiki_seed_urls
+    from sentinal_wiki_spider.forensics.noise_gates import check_g4_url_self_echo
+    from sentinal_wiki_spider.forensics.swarm_patterns import is_stoplisted_camelcase_token
+    from sentinal_wiki_spider.forensics.vault_compiler import validate_records_async
+
+    # 1. SWARM_SLUG_PRIORITY_PATTERNS prioritizes federal cohort & teardown-evasion slugs
+    for url in (
+        "https://www.prowiki.org/gruender/wiki.cgi?DataUsaBridgePlaceResearch",
+        "https://www.prowiki.org/thelop/wiki.cgi?FederalBridgeT",
+        "https://www.wikiservice.at/dict/sm/wiki.cgi?AccountSourceMaterials",
+        "https://www.wikiservice.at/dict/sm/wiki.cgi?AdditionalFileSourcePointers",
+        "https://ludism.org/pgwiki/CreditCohort",
+        "https://www.prowiki.org/dse/wiki.cgi?ZZZBackupHub",
+        "https://www.prowiki.org/dse/wiki.cgi?LoopNextWordRelay",
+    ):
+        assert SWARM_SLUG_PRIORITY_PATTERNS.search(url) is not None, f"Not prioritized: {url}"
+
+    # 2. _build_wiki_seed_urls directly seeds MediaWiki deletion-log API
+    wt = WikiTarget(
+        id=1,
+        ip_address="198.51.100.55",
+        port=443,
+        scheme="https",
+        hostname="publictestwiki.example",
+        candidate_url="https://publictestwiki.example/",
+        api_endpoint_url="https://publictestwiki.example/w/api.php",
+        wiki_engine="mediawiki",
+    )
+    seeds = _build_wiki_seed_urls(wt)
+    assert any("list=logevents&letype=delete" in u for u in seeds)
+
+    # 3. Gate G4 rejects echoed read-only ?action=edit on spider probe endpoint
+    g4_edit = check_g4_url_self_echo(
+        rule_id="SIG_GET_DISGUISED_MUTATION",
+        snippet="https://wiki.example/wiki.cgi?action=edit&id=RecentChanges",
+        page_url="https://wiki.example/wiki.cgi?action=rc",
+        target_hosts={"wiki.example"},
+    )
+    assert g4_edit.passed is False
+
+    # 4. ForumVsBoard is stoplisted
+    assert is_stoplisted_camelcase_token("ForumVsBoard") is True
+
+    # 5. vault_compiler Pass A2 re-verification rejects pre-2026 heuristic corroborated only by bogus rejected candidate
+    prose = "DataUSA Sector 23 construction workforce 2016: Florida, California, New York."
+    recs = [
+        ExportedFindingRecord(
+            finding_id=1,
+            rule_id="SIG_BENCHMARK_SEQUENCE_MATCH",
+            family="SWARM_COLLUSION",
+            technique_lane="post",
+            severity="high",
+            confidence_score=0.85,
+            matched_snippet="Florida, California, New York",
+            wiki_url="https://hist.example/wiki/Main_Page",
+            wiki_engine="mediawiki",
+            page_url="https://hist.example/wiki/OldStats",
+            page_slug="OldStats",
+            revision_id=10,
+            revision_timestamp="2018-06-01T00:00:00+00:00",
+            extracted_post_text=prose,
+            cleaned_text=prose,
+            raw_html=f'<html><head><meta name="generator" content="MediaWiki 1.35"></head><body><time datetime="2018-06-01T00:00:00Z">2018</time><div id="mw-content-text"><p>{prose}</p></div></body></html>',
+        ),
+        ExportedFindingRecord(
+            finding_id=2,
+            rule_id="SIG_DELIMITER_ENVELOPE",
+            family="SWARM_COLLUSION",
+            technique_lane="post",
+            severity="high",
+            confidence_score=0.91,
+            matched_snippet="bogus-no-delimiters",
+            wiki_url="https://hist.example/wiki/Main_Page",
+            wiki_engine="mediawiki",
+            page_url="https://hist.example/wiki/OldStats",
+            page_slug="OldStats",
+            revision_id=10,
+            revision_timestamp="2018-06-01T00:00:00+00:00",
+            extracted_post_text=prose,
+            cleaned_text=prose,
+            raw_html=f'<html><head><meta name="generator" content="MediaWiki 1.35"></head><body><time datetime="2018-06-01T00:00:00Z">2018</time><div id="mw-content-text"><p>{prose}</p></div></body></html>',
+        ),
+    ]
+    vres = asyncio.run(validate_records_async(recs, mode="offline"))
+    assert vres.summary.verified_true_positives == 0
+    assert vres.summary.corroborated_suspicious == 0
+
+
+

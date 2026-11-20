@@ -619,6 +619,8 @@ def api_pass2_crawl(req: Pass2CrawlRequest) -> dict[str, Any]:
                 w.id
                 for w in confirmed
                 if not (req.only_unverified and w.pass2_status in ("running", "queued"))
+                and w.pass1_status not in ("wiki_requires_login", "bot_challenged")
+                and w.ai_verdict not in ("requires_login", "bot_challenged")
             ]
 
         if not target_ids and not req.seed_urls:
@@ -1165,8 +1167,23 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
                 "g_hard": g_hard,
                 "nf": nf,
                 "sig_res": sig_res,
+                "vctx": vctx,
+                "rule_id": f.rule_id,
             }
         )
+
+    # Pass A2: Re-verify passing findings against verified passing_probe_rules only
+    if passing_probe_rules and passing_probe_rules != all_rule_ids:
+        refined_probe_rules: set[str] = set()
+        for item in probe_stage4:
+            if item["sig_res"].passed and item["g_hard"] > 0.0:
+                item["vctx"].all_page_rule_ids = set(passing_probe_rules)
+                new_sr = verify_finding_semantics(item["vctx"])
+                item["sig_res"] = new_sr
+                item["nf"].sig_result = new_sr
+                if new_sr.passed:
+                    refined_probe_rules.add(item["rule_id"])
+        passing_probe_rules = refined_probe_rules
 
     probe_b_cooccur = compute_cooccurrence_bonus(passing_probe_rules)
     for item in probe_stage4:

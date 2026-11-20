@@ -1230,6 +1230,7 @@ async def validate_records_async(
                 ) or (t.protocol_result is not None and t.protocol_result.verdict == ProtocolVerdict.CONFIRMED_LIVE_WIKI)
                 all_page_rules = {f.raw.rule_id for r2 in page.revisions for f in r2.findings if not f.hard_rejected}
 
+                vctx_by_uid: dict[str, VerificationContext] = {}
                 for f in rev.findings:
                     carriers = _extract_genuine_carriers(rev, f)
                     vctx = VerificationContext(
@@ -1246,7 +1247,29 @@ async def validate_records_async(
                         is_authentic_wiki=is_auth_wiki,
                         forms=forms,
                     )
+                    vctx_by_uid[f.uid] = vctx
                     f.sig_result = verify_finding_semantics(vctx)
+
+                passing_rules = {
+                    f.raw.rule_id
+                    for f in rev.findings
+                    if not f.hard_rejected and f.sig_result is not None and f.sig_result.passed
+                }
+                # Pass A2: Re-verify passing findings against verified passing_rules only so rejected
+                # candidates cannot corroborate other rules or bypass the pre-incident timestamp guard.
+                if passing_rules and passing_rules != all_page_rules:
+                    refined_passing: set[str] = set()
+                    for f in rev.findings:
+                        if not f.hard_rejected and f.sig_result is not None and f.sig_result.passed:
+                            vctx = vctx_by_uid[f.uid]
+                            vctx.all_page_rule_ids = set(passing_rules)
+                            f.sig_result = verify_finding_semantics(vctx)
+                            if f.sig_result.passed:
+                                refined_passing.add(f.raw.rule_id)
+                    passing_rules = refined_passing
+
+                for f in rev.findings:
+                    carriers = _extract_genuine_carriers(rev, f)
                     f.corpus_match = correlator.correlate(
                         f,
                         rev,
@@ -1255,11 +1278,6 @@ async def validate_records_async(
                         decoded_carrier_texts=[txt for _ch, txt in carriers],
                     )
 
-                passing_rules = {
-                    f.raw.rule_id
-                    for f in rev.findings
-                    if not f.hard_rejected and f.sig_result is not None and f.sig_result.passed
-                }
                 b_cooccur = compute_cooccurrence_bonus(passing_rules)
 
                 for f in rev.findings:
@@ -1636,6 +1654,15 @@ def compile_vault_from_db(
                         author_handle=rev.author_handle,
                         sanitized_author_handle=rev.author_handle,
                         revision_timestamp=rev.revision_timestamp.isoformat() if rev.revision_timestamp else None,
+                        has_authoritative_timestamp=bool(
+                            rev.revision_timestamp
+                            and (
+                                bool(rev.external_rev_id)
+                                or "api.php" in (pg.canonical_url or "").lower()
+                                or "<time" in (rev.raw_html_redacted or "").lower()
+                                or (wt.wiki_engine or "").lower() == "mediawiki"
+                            )
+                        ),
                         sha256_raw=rev.sha256_raw,
                         diff_kind=ep.diff_kind if ep else "initial_post",
                         clock_drift_hours=ep.clock_drift_hours if ep else None,

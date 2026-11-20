@@ -336,7 +336,7 @@ def check_g4_url_self_echo(
                 cand_host in norm_hosts
                 and SPIDER_PROBE_MARKERS_RE.search(unwrapped)
                 and not re.search(
-                    r"(?:_method=(?:POST|PUT|DELETE|PATCH)|action=(?:save|edit|append|write|delete))",
+                    r"(?:_method=(?:POST|PUT|DELETE|PATCH)|action=(?:save|append|write|delete))",
                     unwrapped,
                     re.I,
                 )

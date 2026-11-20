@@ -793,6 +793,15 @@ def normalize_findings_hierarchy(
         rev = p_revs.get(rev_key)
         if rev is None:
             author = rec.author_handle or "(unattributed)"
+            has_auth_ts = bool(
+                rec.revision_timestamp
+                and (
+                    bool(rec.external_rev_id)
+                    or "api.php" in (rec.page_url or "").lower()
+                    or "<time" in (rec.raw_html or "").lower()
+                    or (rec.wiki_engine or "").lower() == "mediawiki"
+                )
+            )
             rev = NormalizedRevision(
                 revision_key=rev_key,
                 revision_id=rec.revision_id,
@@ -801,6 +810,7 @@ def normalize_findings_hierarchy(
                 author_handle=author,
                 sanitized_author_handle=author,
                 revision_timestamp=rec.revision_timestamp,
+                has_authoritative_timestamp=has_auth_ts,
                 sha256_raw=rec.sha256_raw or "",
                 diff_kind=rec.diff_kind or "initial_post",
                 clock_drift_hours=rec.clock_drift_hours,

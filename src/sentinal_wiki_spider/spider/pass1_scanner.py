@@ -1036,6 +1036,11 @@ async def _probe_single_endpoint(
         if primary_vhost:
             host_limiter.register_host_ip(primary_vhost, resolved_ip)
 
+    eff_connect_timeout = (
+        max(float(config.connect_timeout_sec), 8.0)
+        if (endpoint.seed_url and float(config.connect_timeout_sec) >= 1.5)
+        else float(config.connect_timeout_sec)
+    )
     eff_read_timeout = (
         max(float(config.read_timeout_sec), 18.0)
         if (endpoint.seed_url and float(config.read_timeout_sec) >= 2.0)
@@ -1043,15 +1048,15 @@ async def _probe_single_endpoint(
     )
     seed_req_timeout = (
         httpx.Timeout(
-            connect=float(config.connect_timeout_sec),
+            connect=eff_connect_timeout,
             read=eff_read_timeout,
             write=eff_read_timeout,
-            pool=max(5.0, float(config.connect_timeout_sec) * 2.0),
+            pool=max(5.0, eff_connect_timeout * 2.0),
         )
-        if eff_read_timeout > float(config.read_timeout_sec)
+        if (eff_read_timeout > float(config.read_timeout_sec) or eff_connect_timeout > float(config.connect_timeout_sec))
         else None
     )
-    total_req_timeout = max(3.0, float(config.connect_timeout_sec) + eff_read_timeout * 2.0)
+    total_req_timeout = max(3.0, eff_connect_timeout + eff_read_timeout * 2.0)
 
     async def _safe_get(target_u: str, hdrs: dict[str, str] | None = None) -> httpx.Response | None:
         async def _do_once() -> httpx.Response | None:
@@ -1073,7 +1078,7 @@ async def _probe_single_endpoint(
                         headers=eff_hdrs,
                         extensions=ext,
                         allow_private_ips=config.allow_private_ips,
-                        connect_timeout_sec=config.connect_timeout_sec,
+                        connect_timeout_sec=eff_connect_timeout,
                         total_timeout_sec=total_req_timeout,
                         request_timeout=seed_req_timeout,
                     )
@@ -1083,7 +1088,7 @@ async def _probe_single_endpoint(
                 headers=eff_hdrs,
                 extensions=ext,
                 allow_private_ips=config.allow_private_ips,
-                connect_timeout_sec=config.connect_timeout_sec,
+                connect_timeout_sec=eff_connect_timeout,
                 total_timeout_sec=total_req_timeout,
                 request_timeout=seed_req_timeout,
             )
@@ -1099,11 +1104,14 @@ async def _probe_single_endpoint(
         except Exception:
             return None
 
-    # 3. HTTP Root Request + Transient Seed Retry + SSL Upgrade Retry
+    # 3. HTTP Root Request + Transient Seed Retries + SSL Upgrade Retry
     root_resp = await _safe_get(request_target_url)
     if root_resp is None and endpoint.seed_url:
-        await asyncio.sleep(0.4)
-        root_resp = await _safe_get(request_target_url)
+        for backoff_s in (0.4, 0.8):
+            await asyncio.sleep(backoff_s)
+            root_resp = await _safe_get(request_target_url)
+            if root_resp is not None:
+                break
     if root_resp is not None and scheme == "http" and root_resp.status_code == 400:
         low_txt = (root_resp.text or "")[:1024].lower()
         if "ssl" in low_txt or "https" in low_txt:

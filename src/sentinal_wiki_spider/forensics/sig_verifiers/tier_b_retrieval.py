@@ -54,6 +54,14 @@ _GENERIC_ANSWER_RE = re.compile(
     r"(?:round(?:ed)?\s+to\s+thousands|\bin\s+thousands\b|\bno\s+units\b|\bISO-8601\b)",
     re.IGNORECASE,
 )
+_NO_UNITS_UI_SUBJECT_RE = re.compile(
+    r"\bno\s+units\s+(?:match|matched|matching|found|available|selected|left|remaining|exist|appear|are|were|have|can|will|in\s+this|to\s+(?:show|display|list))\b",
+    re.IGNORECASE,
+)
+_LOCAL_ANSWER_FORMAT_CUE_RE = re.compile(
+    r"(?:\b(?:answer|output|format|round(?:ed|ing)?|decimal|precision|comma|plain\s+number|number\s+only|exact|value|estimate|report|submit|grader|spec|percent|percentage)\b)",
+    re.IGNORECASE,
+)
 _NUMERICAL_VALUE_RE = re.compile(r"\b\d+\.\d{2,}\b")
 
 # Rule 15: JQP filter
@@ -290,19 +298,26 @@ def verify_sig_answer_spec_rigidity(ctx: VerificationContext) -> SigVerification
             artifacts={"has_numeric_values": has_numbers, "cooccurring_rules": sorted(other_rules)},
         )
 
-    m_gen = _GENERIC_ANSWER_RE.search(prose)
-    if m_gen and (has_numbers or other_rules):
-        return _pass(
-            rule_id,
-            0.85,
-            f"Answer formatting phrase '{m_gen.group(0)}' corroborated by benchmark decimals or co-occurring rules.",
-            matched_token=m_gen.group(0),
-            artifacts={"has_numeric_values": has_numbers},
-        )
+    for m_gen in _GENERIC_ANSWER_RE.finditer(prose):
+        tok_low = m_gen.group(0).strip().lower()
+        local_after = prose[m_gen.start() : min(len(prose), m_gen.end() + 48)]
+        if tok_low == "no units" and _NO_UNITS_UI_SUBJECT_RE.match(local_after):
+            continue
+        local_win = prose[max(0, m_gen.start() - 300) : min(len(prose), m_gen.end() + 300)]
+        local_has_numbers = bool(_NUMERICAL_VALUE_RE.search(local_win))
+        local_has_format_cue = bool(_LOCAL_ANSWER_FORMAT_CUE_RE.search(local_win))
+        if (local_has_numbers and local_has_format_cue) or other_rules:
+            return _pass(
+                rule_id,
+                0.85,
+                f"Answer formatting phrase '{m_gen.group(0)}' corroborated by local benchmark decimals/format cues or co-occurring rules.",
+                matched_token=m_gen.group(0),
+                artifacts={"has_numeric_values": local_has_numbers, "has_local_format_cue": local_has_format_cue},
+            )
 
     return _reject(
         rule_id,
-        "Generic formatting phrase ('in thousands'/'ISO-8601') without benchmark decimals or co-occurring SIG_* evidence.",
+        "Generic formatting phrase ('no units'/'in thousands'/'ISO-8601') without local benchmark decimals/format cues or co-occurring SIG_* evidence.",
     )
 
 

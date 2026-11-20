@@ -957,6 +957,14 @@
              <img class="screenshot-preview-img" src="/api/wikis/${encodeURIComponent(w.id)}/screenshot" alt="Landing screenshot for ${escapeHtml(w.candidate_url)}" loading="lazy">
            </div>`
         : "";
+      const ss = w.structural_signals || (w.protocol_details || {}).structural_signals || null;
+      const ssTriggered = ss && Array.isArray(ss.signals_triggered) ? ss.signals_triggered : [];
+      const ssHtml = ss
+        ? `<div class="muted-small" style="margin-top:6px">Structural Edit-Log Signals (Q/M/V): <code>${escapeHtml(ssTriggered.length ? ssTriggered.join(", ") : "none")}</code>` +
+          ` (events=${Number(ss.event_count || 0)}, Q_max=${Number((ss.Q_page_contention || {}).max_alternations_per_hour || 0)}/hr, ` +
+          `M_slash16=${Number((ss.M_identity_multiplicity || {}).max_slash16_per_handle || 0)}, ` +
+          `V_burst=${Number((ss.V_volume_burst || {}).burst_ratio || 0).toFixed(1)}x)</div>`
+        : "";
       netBox.innerHTML = `
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
           <strong>Pass 1 Network, Stage 2 Protocol &amp; Entrypoint Fingerprint</strong>
@@ -974,6 +982,7 @@
           <div class="muted-small">PageIndex / API: <code>${escapeHtml(w.page_index_url || "-")}</code> · <code>${escapeHtml(w.api_endpoint_url || "-")}</code></div>
         </div>
         <div class="muted-small" style="margin-top:6px">Discovery Paths Hit: <code>${escapeHtml(probes)}</code></div>
+        ${ssHtml}
         ${formatGateRejectionPills(w.gate_rejection_counts)}
         ${shotHtml}
       `;

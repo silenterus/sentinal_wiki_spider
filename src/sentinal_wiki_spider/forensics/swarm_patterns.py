@@ -25,6 +25,7 @@ CAMELCASE_SWARM_STOPLIST = frozenset(
         "agentsimdorfwiki",
         "collaborationrelyingonai",
         "pmwikifuerkiagenten",
+        "forumvsboard",
         # Common software / web / everyday CamelCase compounds
         "agentbasedmodeling",
         "agentorientedprogramming",
