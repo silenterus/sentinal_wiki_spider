@@ -588,11 +588,27 @@ return ((wikiEngine) => {
     });
   }
 
+  const UNICODE_TAG_RUN_RE = /[\u{E0001}\u{E0020}-\u{E007F}]{4,}/gu;
+
+  function extractTextPreservingUnicodeTags(node) {
+    if (!node) return "";
+    const vis = (node.innerText || node.textContent || "").replace(/\n{3,}/g, "\n\n").trim();
+    const rawTc = node.textContent || "";
+    const tagRuns = rawTc.match(UNICODE_TAG_RUN_RE);
+    if (tagRuns && tagRuns.length > 0) {
+      const missing = tagRuns.filter(run => !vis.includes(run));
+      if (missing.length > 0) {
+        return (vis ? vis + "\n" : "") + missing.join(" ");
+      }
+    }
+    return vis;
+  }
+
   function cleanCloneText(el) {
     if (!el) return "";
     const clone = el.cloneNode(true);
     clone.querySelectorAll(STRIP_SELECTOR).forEach(n => n.remove());
-    return (clone.innerText || clone.textContent || "").replace(/\n{3,}/g, "\n\n").trim();
+    return extractTextPreservingUnicodeTags(clone);
   }
 
   let matchedSelector = null;
@@ -655,7 +671,7 @@ return ((wikiEngine) => {
             }
           }
         }
-        const txt = (clone.innerText || clone.textContent || "").replace(/\n{3,}/g, "\n\n").trim();
+        const txt = extractTextPreservingUnicodeTags(clone);
         if (txt && txt.length >= 32) {
           matchedSelector = requireValignTop ? 'td[valign="top"]:prowiki-content' : "td:prowiki-content";
           isolatedProse = txt;
@@ -685,14 +701,14 @@ return ((wikiEngine) => {
           wrapper.appendChild(frag);
           stripProWikiSidebars(wrapper);
           wrapper.querySelectorAll(STRIP_SELECTOR + ", a.nav, form, .header, .footer").forEach(n => n.remove());
-          const txt = (wrapper.innerText || wrapper.textContent || "").replace(/\n{3,}/g, "\n\n").trim();
+          const txt = extractTextPreservingUnicodeTags(wrapper);
           if (txt) {
             matchedSelector = "body>hr..hr";
             isolatedProse = txt;
           }
         } catch (_) {}
       } else if (hrs.length === 1) {
-        const txt = (bodyClone.innerText || bodyClone.textContent || "").replace(/\n{3,}/g, "\n\n").trim();
+        const txt = extractTextPreservingUnicodeTags(bodyClone);
         if (txt) {
           matchedSelector = "body>prowiki-single-hr";
           isolatedProse = txt;

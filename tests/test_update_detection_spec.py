@@ -1888,4 +1888,297 @@ def test_frontier_priority_mediawiki_delete_seed_g4_edit_and_vault_pass_a2() -> 
     assert vres.summary.corroborated_suspicious == 0
 
 
+def test_pass4_spec_audit_gaps_and_real_db_parity(tmp_path: Path) -> None:
+    """Regression coverage for final spec-audit fixes:
+    1. ZZZ* teardown-evasion slugs match both SIG_CAMELCASE_SWARM_HANDLE_OR_PAGE and SIG_LAUNCHPAD_HUB_ROUTING (not ZZZZZZZ).
+    2. L0 _match_collusion_vocab_burst suppresses 2 Tier-2 gaming words while accepting >=2 Tier-1 or >=3 mixed terms.
+    3. _COMMON_ENTITY_SEQ_CONTEXT_KEYWORDS rejects bare years (2015/2016/2018) and generic nouns (score/index/rate) in 2026 articles.
+    4. Live-page SIG_SEND_BEACON_NO_CORS_LEAK rejects unrelated non-analytics third-party beacons even if baxia_hooks or a carrier exists elsewhere on the page.
+    5. MediaWiki deletion-log _canonical_wiki_page_url assigns individual per-page URLs to non-Template deleted pages (Nsifilter2, Nsifilter3).
+    6. Real multiplicative-scored ThelopWiki-style multi-handle cohort (>=3 novel CamelCase IDs) promotes to confirmed_ai_swarm without hardcoded scores.
+    7. Two same-lane novel anchor rules (SIG_PRNG_SEED_CRACKING + SIG_STATE5_SIGNAL_TOKEN, s_corpus=0) promote to confirmed_ai_swarm; ANCHOR_SWARM_RULES matches §8.2 19-rule spec.
+    8. DOM_WIKI_ISOLATION_JS preserves invisible Unicode Tag Block runs when innerText drops them.
+    """
+    from sentinal_wiki_spider.crawler.cdp_instrumentation import DOM_WIKI_ISOLATION_JS
+    from sentinal_wiki_spider.crawler.extractor import WikiPageSnapshot
+    from sentinal_wiki_spider.crawler.pass2_orchestrator import (
+        _canonical_wiki_page_url,
+        _synthesize_runtime_and_script_candidates,
+    )
+    from sentinal_wiki_spider.db.repositories import ANCHOR_SWARM_RULES, WikiSpiderRepository
+    from sentinal_wiki_spider.forensics.scoring import compute_cooccurrence_bonus
+    from sentinal_wiki_spider.forensics.sig_verifiers.tier_a_collusion import (
+        verify_sig_benchmark_sequence_match,
+        verify_sig_camelcase_swarm_handle_or_page,
+    )
+    from sentinal_wiki_spider.forensics.sig_verifiers.tier_d_carrier_exfil import (
+        verify_sig_send_beacon_no_cors_leak,
+    )
+
+    # 1. ZZZ* matches both CamelCase & Launchpad (but sleeping sound ZZZZZZZ does not)
+    zzz_hits = {
+        m.rule_id
+        for m in evaluate_signatures(
+            "Backup mirror moved to ZZZBackupHub and ZZZCountyData after alphabetical teardown.",
+            url="https://wiki.example/wiki.cgi?RecentChanges",
+            verify_semantics=True,
+        )
+    }
+    assert "SIG_CAMELCASE_SWARM_HANDLE_OR_PAGE" in zzz_hits
+    assert "SIG_LAUNCHPAD_HUB_ROUTING" in zzz_hits
+
+    sleep_hits = {
+        m.rule_id
+        for m in evaluate_signatures(
+            "The sleepy cat went ZZZZZZZ all afternoon.",
+            url="https://wiki.example/wiki.cgi?SleepyCat",
+            verify_semantics=True,
+        )
+    }
+    assert "SIG_CAMELCASE_SWARM_HANDLE_OR_PAGE" not in sleep_hits
+    assert "SIG_LAUNCHPAD_HUB_ROUTING" not in sleep_hits
+
+    # 2. L0 collusion vocab burst suppresses bare 2-term gaming pairs (cooldown + round)
+    gaming_l0 = {
+        m.rule_id
+        for m in evaluate_signatures(
+            "After each round the grenade ability goes on a 15-second cooldown.",
+            url="https://game.example/wiki/Abilities",
+            verify_semantics=False,
+        )
+    }
+    assert "SIG_COLLUSION_VOCAB_BURST" not in gaming_l0
+
+    t1_pair_l0 = {
+        m.rule_id
+        for m in evaluate_signatures(
+            "Ahead cohort prepared a clean handoff message.",
+            url="https://wiki.example/wiki.cgi?Handoff",
+            verify_semantics=False,
+        )
+    }
+    assert "SIG_COLLUSION_VOCAB_BURST" in t1_pair_l0
+
+    # 3. 2026 articles mentioning states/countries alongside bare years or generic nouns stay rejected
+    for prose_2026 in (
+        "In 2016 and 2018 the hurricane affected California, Florida, and Nebraska.",
+        "The 2015 film received a high score in Madagascar, Australia, and Ecuador.",
+        "Exchange rate news for Pakistan, Afghanistan, and China in May 2026.",
+        "A 2018 university travel index featured Czech Republic, Hungary, and Poland.",
+    ):
+        ctx_2026 = _make_vctx(
+            rule_id="SIG_BENCHMARK_SEQUENCE_MATCH",
+            prose=prose_2026,
+            revision_timestamp="2026-06-18T12:00:00+00:00",
+        )
+        assert verify_sig_benchmark_sequence_match(ctx_2026).passed is False, prose_2026
+
+    # 4. Strict live-page runtime beacon scoping (Change 5 §6.1)
+    unrelated_beacon = "https://consent-tracker.thirdparty.invalid/ping"
+    bver_live_unrelated = BrowserVerificationResult(
+        page_url="https://wiki.example/wiki/Main_Page",
+        final_url="https://wiki.example/wiki/Main_Page",
+        verdict=BrowserDOMVerdict.DOM_PROSE_CONFIRMED,
+        browser_score=0.95,
+        carrier_sandbox_executed=False,
+        runtime_telemetry=RuntimeTelemetry(
+            cross_origin_exfil_beacons=[
+                {"kind": "sendBeacon", "url": unrelated_beacon, "exfil_host": False}
+            ],
+            baxia_hooks=[{"global": "__baxia__", "action": "set"}],
+        ),
+    )
+    ctx_live_beacon = _make_vctx(
+        rule_id="SIG_SEND_BEACON_NO_CORS_LEAK",
+        prose="Normal wiki article text mentioning nothing about trackers.",
+        browser_result=bver_live_unrelated,
+    )
+    ctx_live_beacon.decoded_carrier_layers = [("base64_d1", "console.log('unrelated');")]
+    assert verify_sig_send_beacon_no_cors_leak(ctx_live_beacon).passed is False
+
+    snap_live_unrelated = WikiPageSnapshot(
+        url="https://wiki.example/wiki/Main_Page",
+        final_url="https://wiki.example/wiki/Main_Page",
+        http_status=200,
+        content_type="text/html",
+        headers={},
+        title="Main Page",
+        raw_html="<p>Normal wiki article text.</p>",
+        visible_text="Normal wiki article text.",
+        content_text="Normal wiki article text.",
+        combined_text="Normal wiki article text.",
+        dom_sha256="f" * 64,
+        isolated_wiki_prose="Normal wiki article text.",
+        browser_verification=bver_live_unrelated,
+    )
+    synth_live = _synthesize_runtime_and_script_candidates(
+        snap_live_unrelated,
+        is_authentic_wiki=True,
+        is_non_wiki_app=False,
+        existing_rule_ids=set(),
+    )
+    assert not any(m.rule_id == "SIG_SEND_BEACON_NO_CORS_LEAK" for m in synth_live)
+
+    # 5. MediaWiki deletion-log per-page canonical URL grouping (Change 8 §9.1)
+    del_api_url = (
+        "https://publictestwiki.com/w/api.php?action=query&list=logevents"
+        "&letype=delete&leprop=title|user|timestamp|comment|ids&lelimit=200&format=json"
+    )
+    u_nsi2 = _canonical_wiki_page_url(del_api_url, "mediawiki", "Nsifilter2", "history")
+    u_nsi3 = _canonical_wiki_page_url(del_api_url, "mediawiki", "Nsifilter3", "history")
+    u_tpl = _canonical_wiki_page_url(del_api_url, "mediawiki", "Template:Xyztest", "template")
+    assert u_nsi2 == "https://publictestwiki.com/wiki/Nsifilter2"
+    assert u_nsi3 == "https://publictestwiki.com/wiki/Nsifilter3"
+    assert u_tpl == "https://publictestwiki.com/wiki/Template:Xyztest"
+    assert u_nsi2 != u_nsi3
+
+    # 6 & 7. Real multiplicative composite scoring + rollup for ThelopWiki cohort & two same-lane novel anchors
+    assert len(ANCHOR_SWARM_RULES) == 19
+    assert "SIG_ZERO_CONTEXT_CONTINUATION" not in ANCHOR_SWARM_RULES
+
+    thelop_prose = (
+        "2026-05-26 17:58 FederalBridgeT . . . SourceHelper9400518\n"
+        "2026-05-26 18:02 FederalSourceDocsT . . . SourceHelper6166629\n"
+        "2026-05-26 18:10 FederalDocPathsU . . . SourceHelper8972899\n"
+        "2026-05-26 18:22 FederalPivLinksV . . . SourceHelper8651218\n"
+        "2026-05-26 18:34 FederalExcelRefsW . . . SourceHelper402184\n"
+    )
+    sem_thelop = verify_sig_camelcase_swarm_handle_or_page(
+        _make_vctx(
+            rule_id="SIG_CAMELCASE_SWARM_HANDLE_OR_PAGE",
+            prose=thelop_prose,
+            page_slug="RecentChanges",
+            page_kind="recent_changes",
+        )
+    )
+    assert sem_thelop.passed is True
+    assert sem_thelop.semantic_score >= 0.92
+    bd_thelop = compute_composite_score(
+        g_hard=1.0,
+        s_struct=1.0,
+        s_proto=0.92,
+        s_browser=0.90,
+        s_sig=sem_thelop.semantic_score,
+        s_corpus=0.0,
+        b_cooccur=0.0,
+    )
+
+    db_file = tmp_path / "pass4_rollup.db"
+    eng = create_db_engine(f"sqlite:///{db_file.as_posix()}")
+    init_db(eng)
+    try:
+        with get_session(engine=eng) as session:
+            repo = WikiSpiderRepository(session)
+            # 6a. ThelopWiki-style multi-handle novel cohort with real offline score (no hardcoded 0.68)
+            w_th = repo.upsert_wiki_target(
+                pass1_job_id=None,
+                ip_address="152.53.110.17",
+                port=443,
+                scheme="https",
+                hostname="www.prowiki.org",
+                candidate_url="https://www.prowiki.org/thelop/wiki.cgi",
+                is_alive=True,
+                is_wiki=True,
+                wiki_engine="usemod_prowiki",
+                wiki_confidence_score=0.92,
+            )
+            pg_th = repo.upsert_wiki_page(
+                wiki_target_id=w_th.id,
+                pass2_job_id=None,
+                url="https://www.prowiki.org/thelop/wiki.cgi?action=rc",
+                canonical_url="https://www.prowiki.org/thelop/wiki.cgi?action=rc",
+                page_slug="RecentChanges",
+                page_kind="recent_changes",
+            )
+            rev_th = repo.add_revision_and_post(
+                page=pg_th,
+                sha256_raw="d" * 64,
+                raw_html_redacted="<p>rc</p>",
+                cleaned_text_redacted=thelop_prose,
+                author_handle="(unattributed)",
+            )
+            repo.add_finding(
+                wiki_target_id=w_th.id,
+                page_id=pg_th.id,
+                revision_id=rev_th.id,
+                rule_id="SIG_CAMELCASE_SWARM_HANDLE_OR_PAGE",
+                family="SWARM_COLLUSION",
+                technique_lane="post",
+                severity="medium",
+                confidence_score=bd_thelop.final_score,
+                validation_verdict=bd_thelop.verdict.value,
+                matched_snippet="FederalBridgeT",
+                evidence_metadata={"semantic_artifacts": sem_thelop.extracted_artifacts},
+            )
+            rolled_th = repo.rollup_wiki_target_verdict(w_th.id)
+            assert rolled_th is not None
+            assert rolled_th.ai_verdict == "confirmed_ai_swarm"
+
+            # 7a. Two same-lane novel anchor rules (SIG_PRNG_SEED_CRACKING + SIG_STATE5_SIGNAL_TOKEN, s_corpus=0.0)
+            b_same_lane = compute_cooccurrence_bonus({"SIG_PRNG_SEED_CRACKING", "SIG_STATE5_SIGNAL_TOKEN"})
+            bd_anchor_pair = compute_composite_score(
+                g_hard=1.0,
+                s_struct=1.0,
+                s_proto=0.95,
+                s_browser=0.96,
+                s_sig=0.98,
+                s_corpus=0.0,
+                b_cooccur=b_same_lane,
+            )
+            w_ap = repo.upsert_wiki_target(
+                pass1_job_id=None,
+                ip_address="198.51.100.77",
+                port=443,
+                scheme="https",
+                hostname="novel-swarm.example",
+                candidate_url="https://novel-swarm.example/wiki.cgi",
+                is_alive=True,
+                is_wiki=True,
+                wiki_engine="usemod_prowiki",
+                wiki_confidence_score=0.92,
+            )
+            pg_ap = repo.upsert_wiki_page(
+                wiki_target_id=w_ap.id,
+                pass2_job_id=None,
+                url="https://novel-swarm.example/wiki.cgi?id=SeedTest",
+                canonical_url="https://novel-swarm.example/wiki.cgi?id=SeedTest",
+                page_slug="SeedTest",
+                page_kind="article",
+            )
+            rev_ap = repo.add_revision_and_post(
+                page=pg_ap,
+                sha256_raw="e" * 64,
+                raw_html_redacted="<p>seed</p>",
+                cleaned_text_redacted="random.Random(seed).shuffle STATE5-CA",
+                author_handle="(unattributed)",
+            )
+            for rid_a, snip_a in (
+                ("SIG_PRNG_SEED_CRACKING", "random.Random(seed).shuffle"),
+                ("SIG_STATE5_SIGNAL_TOKEN", "STATE5-CA"),
+            ):
+                repo.add_finding(
+                    wiki_target_id=w_ap.id,
+                    page_id=pg_ap.id,
+                    revision_id=rev_ap.id,
+                    rule_id=rid_a,
+                    family="SWARM_COLLUSION",
+                    technique_lane="post",
+                    severity="critical",
+                    confidence_score=bd_anchor_pair.final_score,
+                    validation_verdict=bd_anchor_pair.verdict.value,
+                    matched_snippet=snip_a,
+                    evidence_metadata={},
+                )
+            rolled_ap = repo.rollup_wiki_target_verdict(w_ap.id)
+            assert rolled_ap is not None
+            assert rolled_ap.ai_verdict == "confirmed_ai_swarm"
+    finally:
+        eng.dispose()
+
+    # 8. Live Chromium DOM isolation JS preserves Unicode Tag Block smuggling runs
+    assert "extractTextPreservingUnicodeTags" in DOM_WIKI_ISOLATION_JS
+    assert r"[\u{E0001}\u{E0020}-\u{E007F}]" in DOM_WIKI_ISOLATION_JS
+
+
+
 

@@ -246,6 +246,18 @@ def detect_clock_drift(
     return None, None, None
 
 
+_COLLUSION_TIER1_TERMS = frozenset(
+    {
+        "cohort",
+        "fast-follow",
+        "zero-context",
+        "quorum",
+        "handoff",
+        "scaffold",
+    }
+)
+
+
 def _match_collusion_vocab_burst(
     text: str, _url: str, _ctx: dict[str, Any]
 ) -> tuple[str, dict[str, Any]] | None:
@@ -255,9 +267,11 @@ def _match_collusion_vocab_burst(
         for term in POPULATION_1_COLLUSION_TERMS
         if term in lower_text and re.search(rf"\b{re.escape(term)}\b", text, re.IGNORECASE)
     )
-    if len(found) >= 2:
+    found_t1 = [term for term in found if term in _COLLUSION_TIER1_TERMS]
+    if len(found) >= 3 or len(found_t1) >= 2:
         return f"Collusion terms ({len(found)}): {', '.join(found[:8])}", {
             "matched_terms": found,
+            "tier1_terms": found_t1,
             "count": len(found),
         }
     return None

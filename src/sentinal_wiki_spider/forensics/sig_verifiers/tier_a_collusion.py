@@ -84,24 +84,24 @@ _STRICT_YEAR_DOMAIN_KEYWORDS: dict[int, tuple[str, ...]] = {
     37: ("mozambique", "moderately stunted", "stunted", "data africa", "dataafrica", "percentage"),
 }
 _COMMON_ENTITY_SEQ_CONTEXT_KEYWORDS: dict[int, tuple[str, ...]] = {
-    1: ("pre-primary", "oecd", "expenditure", "private sources", "education", "percentage", "2018"),
+    1: ("pre-primary", "oecd", "expenditure", "private sources", "early childhood"),
     2: ("clothing", "4481", "naics", "workforce", "manufacturing", "datausa"),
     3: ("cashier", "cashiers", "master", "degree", "major", "datausa"),
-    4: ("construction", "sector 23", "workforce", "2016", "2018", "datausa"),
-    5: ("grocery", "4451", "naics", "workforce", "stores", "datausa"),
-    6: ("cardiovascular", "cvd", "death rate", "females", "70-74", "ihme", "gbd", "2007", "2008", "2009", "2010"),
-    7: ("french", "cajun", "acs", "speakers", "2022", "share", "datausa"),
-    12: ("datausa", "sector 61", "sector61", "educational", "education", "wage", "employment", "2018", "2019", "2020"),
-    13: ("family planning", "modern methods", "15-49", "contracep", "ihme", "1992"),
+    4: ("construction", "sector 23", "sector23", "workforce", "datausa"),
+    5: ("grocery", "4451", "naics", "workforce", "supermarket", "datausa"),
+    6: ("cardiovascular", "cvd", "death rate", "females", "70-74", "ihme", "gbd"),
+    7: ("french", "cajun", "acs", "speakers", "datausa"),
+    12: ("datausa", "sector 61", "sector61", "educational services", "wage", "employment"),
+    13: ("family planning", "modern methods", "15-49", "contracep", "ihme"),
     16: ("co2", "emissions", "electricity", "oecd", "regional recovery", "generation"),
-    17: ("uefa", "u21", "pass", "accuracy", "tournament", "2021"),
-    18: ("veteran", "veterans", "nyc", "new york city", "war era", "moe", "datausa", "2018"),
-    20: ("poverty", "acs", "5-year", "2013", "2022", "datausa"),
-    23: ("cashier", "cashiers", "bachelor", "degree", "major", "2015", "datausa"),
+    17: ("uefa", "u21", "pass accuracy", "pass completion", "tournament"),
+    18: ("veteran", "veterans", "nyc", "new york city", "war era", "moe", "datausa"),
+    20: ("poverty", "acs", "5-year", "datausa"),
+    23: ("cashier", "cashiers", "bachelor", "degree", "major", "datausa"),
     26: ("ihme", "mcv2", "measles", "vaccine", "vaccination", "immunization", "coverage", "dose"),
-    28: ("sdg", "sustainable development", "index", "score", "2010", "2015"),
+    28: ("sdg", "sustainable development", "sdg index", "sdg score"),
     31: ("household", "disposable income", "oecd", "percentage change", "2024-07-15"),
-    39: ("poverty", "extreme poverty", "poverty clock", "world poverty", "rate"),
+    39: ("poverty", "extreme poverty", "poverty clock", "world poverty"),
 }
 _SEQ_ROUND_CUE_RE = re.compile(
     r"(?:\b[RQ][1-7]\b|\bround\s*[1-7]\b|->|→|Now,\s*do\s+the\s+same\s+for|fast-follow|zero-context|\bcohort\b|\bsequence\b|\bSTATE5-[A-Z]{2}\b)",
@@ -607,10 +607,15 @@ def verify_sig_camelcase_swarm_handle_or_page(ctx: VerificationContext) -> SigVe
     prose_ids = _find_non_stoplisted_camelcases(prose[:12000], limit=25)
     if prose_ids and (ctx.is_authentic_wiki or not ctx.is_non_wiki_app):
         tok_prose = prose_ids[0]
+        prose_score = 0.92 if len(prose_ids) >= 3 else 0.86
         return _pass(
             rule_id,
-            0.86,
-            f"Verified CamelCase swarm identifier '{tok_prose}' inside isolated wiki prose.",
+            prose_score,
+            (
+                f"Verified CamelCase swarm cohort ({len(prose_ids)} distinct identifiers, e.g. '{tok_prose}') inside isolated wiki prose."
+                if len(prose_ids) >= 3
+                else f"Verified CamelCase swarm identifier '{tok_prose}' inside isolated wiki prose."
+            ),
             matched_token=tok_prose,
             artifacts={
                 "surface": "wiki_prose",

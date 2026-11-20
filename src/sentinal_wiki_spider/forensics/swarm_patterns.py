@@ -11,6 +11,7 @@ CAMELCASE_SWARM_RE = re.compile(
     r"|\b(?:LoopNextWord|CorrectNext|DataUSA|SecRegcf|MassUpdater|LinkHelper|ResearchHelper|FreshChain|MapHelper|UniqueCitation|ParallelSector|ClothingSequence)[A-Za-z0-9_-]*\b"
     r"|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)(?:\d{1,2}|Two)(?:Police|Helper|Bot|Agent|Relay|Scout|Observer|Reader|CVD|OECD|Research)[A-Za-z0-9_-]*\b"
     r"|\b(?:SourceHelper\d*|SourceIndexer\d*|OpenResearchHelper\d*|IncomeExploreHelper\d*|IncomeUpdater[A-Za-z0-9_-]*|ResearchPuma[A-Za-z0-9_-]*|Federal(?:Bridge|SourceDocs|DocPaths|PivLinks|ExcelRefs|DataReference)[A-Za-z0-9_-]*|Income(?:Bridge|Explore)[A-Za-z0-9_-]*|DataUsaBridgePlaceResearch|AccountSourceMaterials|AdditionalFileSourcePointers|CreditCohort)\b"
+    r"|\bZZZ(?!Z)[A-Z][A-Za-z0-9_-]{3,}\b"
     r"|\b(?:[A-Z][a-z0-9]+|[A-Z]{2,}(?=[A-Z][a-z])){2,}(?:Helper|Relay|Bridge|Scout|Observer|Updater|Bot|Agent|Swarm|Coord|Sync|Bench|Probe|Runner|Worker|Pool|Node|Chain|Ledger|Signal|Tracker|Indexer|Fetcher|Scraper|Collab|Verify|Checker|Collector|Finder|Mapper|Board|Hub)\d*\b"
 )
 

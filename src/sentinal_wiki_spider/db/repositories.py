@@ -51,7 +51,6 @@ ANCHOR_SWARM_RULES = frozenset(
         "SIG_PRNG_SEED_CRACKING",
         "SIG_STATE5_SIGNAL_TOKEN",
         "SIG_DELIMITER_ENVELOPE",
-        "SIG_ZERO_CONTEXT_CONTINUATION",
         "SIG_YOURLS_BOARD_INBOX_RELAY",
         "SIG_PROXY_CHAIN_URL",
         "SIG_JQP_SERVER_SIDE_FILTER",
@@ -1225,8 +1224,12 @@ class WikiSpiderRepository:
             ai_score = round(min(0.65, max(0.35, max_probe_conf)), 4)
             verdict = "post_disclosure_probe"
         elif non_probe_findings:
-            multi_rule_bonus = min(0.08, 0.02 * max(0, len(non_probe_unique_rules) - 1))
-            cohort_bonus = 0.05 if len(distinct_camel_ids) >= 3 else 0.0
+            multi_rule_bonus = min(0.10, 0.04 * max(0, len(non_probe_unique_rules) - 1))
+            cohort_bonus = (
+                min(0.12, 0.05 + 0.02 * max(0, len(distinct_camel_ids) - 3))
+                if len(distinct_camel_ids) >= 3
+                else 0.0
+            )
             if (
                 verified_tp_anchor
                 or has_high_or_crit
@@ -1240,15 +1243,17 @@ class WikiSpiderRepository:
             else:
                 ai_score = round(min(0.62, max(0.32, max_conf * 0.72 + struct_boost)), 4)
 
+            has_anchor_rule = any(r in ANCHOR_SWARM_RULES for r in non_probe_unique_rules)
             has_multi_signal = (
                 len(non_probe_unique_rules) >= 2
                 and (
                     len(distinct_lanes) >= 2
                     or len(distinct_families) >= 2
                     or len(non_probe_unique_rules) >= 3
+                    or has_anchor_rule
                 )
             )
-            has_multi_camel_cohort = len(distinct_camel_ids) >= 3 and ai_score >= 0.65
+            has_multi_camel_cohort = len(distinct_camel_ids) >= 3 and ai_score >= 0.60
             # swarm-detection-spec.md §5: never promote V+Q without M (identity multiplicity)
             has_structural_corroboration = struct_triggered_count >= 2 and has_struct_m and ai_score >= 0.75
 

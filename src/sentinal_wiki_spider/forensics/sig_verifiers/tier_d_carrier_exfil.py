@@ -602,9 +602,6 @@ def verify_sig_send_beacon_no_cors_leak(ctx: VerificationContext) -> SigVerifica
     if ctx.browser_result and ctx.browser_result.runtime_telemetry.cross_origin_exfil_beacons:
         tel = ctx.browser_result.runtime_telemetry
         in_sandbox = bool(ctx.browser_result.carrier_sandbox_executed)
-        has_carrier_corroboration = bool(
-            in_sandbox or ctx.has_genuine_b64_carrier or tel.baxia_hooks or tel.antibot_script_loads
-        )
         genuine_beacons: list[dict[str, Any]] = []
         for b in tel.cross_origin_exfil_beacons:
             b_url = str(b.get("url") or "").strip()
@@ -613,10 +610,10 @@ def verify_sig_send_beacon_no_cors_leak(ctx: VerificationContext) -> SigVerifica
             if is_benign_analytics_url(b_url) or is_same_origin_or_subdomain(b_url, page_ref_url):
                 continue
             if (
-                bool(b.get("exfil_host"))
+                in_sandbox
+                or bool(b.get("exfil_host"))
                 or is_exfil_host_url(b_url)
                 or _url_or_host_in_prose(b_url, ctx.prose_and_carriers)
-                or has_carrier_corroboration
             ):
                 genuine_beacons.append(b)
         if genuine_beacons:

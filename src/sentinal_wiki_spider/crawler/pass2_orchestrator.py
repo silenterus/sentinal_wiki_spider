@@ -281,6 +281,17 @@ def _canonical_wiki_page_url(
     split = safe_urlsplit(final_url)
     origin = f"{split.scheme}://{split.netloc}"
 
+    if wiki_engine == "mediawiki" and "api.php" in split.path.lower():
+        is_del_log = "list=logevents" in split.query.lower()
+        if is_del_log and page_slug and page_slug.lower() not in ("special:log", "special:log/delete"):
+            enc = quote(page_slug, safe=":_")
+            low_path = split.path.lower()
+            idx = low_path.rfind("/api.php")
+            api_prefix = split.path[:idx].rstrip("/") if idx >= 0 else ""
+            if api_prefix == "/w":
+                return f"{origin}/wiki/{enc}"
+            return f"{origin}{api_prefix}/index.php?title={enc}"
+
     if page_kind in ("recent_changes", "page_index", "history"):
         return canonicalize_url(final_url) or final_url
 
@@ -613,8 +624,6 @@ def _synthesize_runtime_and_script_candidates(
             or bool(b.get("exfil_host"))
             or is_exfil_host_url(b_url)
             or _url_or_host_in_isolated_prose(b_url)
-            or tel.baxia_hooks
-            or tel.antibot_script_loads
         ):
             genuine_beacons.append(b)
 

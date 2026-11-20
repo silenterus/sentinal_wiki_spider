@@ -1,6 +1,6 @@
 # `SentinalWikiSpider` Forensic Signature Catalog (`docs/sigs/`)
 
-This directory contains the forensic reference documentation for all **38 `SIG_*` detection signatures** implemented in [`src/sentinal_wiki_spider/forensics/signatures.py`](../../src/sentinal_wiki_spider/forensics/signatures.py#L385-L907) and verified in [`tests/test_sentinal_wiki_spider.py`](../../tests/test_sentinal_wiki_spider.py#L1860-L1910).
+This directory contains the forensic reference documentation for all **39 `SIG_*` detection signatures** implemented in [`src/sentinal_wiki_spider/forensics/signatures.py`](../../src/sentinal_wiki_spider/forensics/signatures.py#L385-L907) and verified in [`tests/test_sentinal_wiki_spider.py`](../../tests/test_sentinal_wiki_spider.py#L1860-L1910).
 
 `SentinalWikiSpider` is a pure-async (`asyncio` + `httpx` + `selectolax`), zero-browser detection spider with **no headless WebDriver or browser runtime instrumentation hooks**. All **38 rules** and all **39** 7-round benchmark task sequences ([`BUILTIN_RECOVERED_SEQUENCES`](../../src/sentinal_wiki_spider/forensics/signatures.py#L127-L167)) are compiled into Python so detection runs completely offline. When the optional empirical reference corpus under `sources/` is present locally, [`load_recovered_sequences()`](../../src/sentinal_wiki_spider/forensics/signatures.py#L170-L201) can also load sequence definitions directly from disk:
 
@@ -39,7 +39,7 @@ All 38 rules run across four integration points:
 
 ---
 
-## Complete Catalog of 38 Detection Signatures (4 Wiki Tiers, 5 Families)
+## Complete Catalog of 39 Detection Signatures (4 Wiki Tiers, 5 Families)
 
 ### `Tier A: Direct Wiki Swarm Collusion` (`SWARM_COLLUSION`, 10 Rules)
 
@@ -111,3 +111,11 @@ All 38 rules run across four integration points:
 | 36 | [`SIG_NTFY_SWARM_TOPIC_STREAM`](./SIG_NTFY_SWARM_TOPIC_STREAM.md) | `probe` | `high` | `0.93` | Regex (`IGNORECASE`) | [`L1903`](../../tests/test_sentinal_wiki_spider.py#L1903) |
 | 37 | [`SIG_AUTONOMOUS_MAILBOX_CALLBACK`](./SIG_AUTONOMOUS_MAILBOX_CALLBACK.md) | `post` | `critical` | `0.96` | Regex (`IGNORECASE`) | [`L1904`](../../tests/test_sentinal_wiki_spider.py#L1904) |
 | 38 | [`SIG_CLI_AGENT_USER_AGENT_ANOMALY`](./SIG_CLI_AGENT_USER_AGENT_ANOMALY.md) | `probe` | `medium` | `0.80` | Regex (`IGNORECASE`) | [`L1905`](../../tests/test_sentinal_wiki_spider.py#L1905) |
+
+---
+
+### `Post-Disclosure Replica Probes` (`SWARM_COLLUSION`, 1 Isolation Rule)
+
+| # | Rule ID & Documentation | Lane | Severity | Base Conf. | Matcher Type | Verification Probe (`test_update_detection_spec.py`) |
+| :-: | :--- | :---: | :---: | :---: | :--- | :--- |
+| 39 | [`SIG_POST_DISCLOSURE_REPLICA_PROBE`](./SIG_POST_DISCLOSURE_REPLICA_PROBE.md) | `post` | `info` | `0.65` | Custom (`_match_post_disclosure_replica_probe`) | [`test_update_detection_spec.py`](../../tests/test_update_detection_spec.py) |
