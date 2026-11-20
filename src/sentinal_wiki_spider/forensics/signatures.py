@@ -1,4 +1,4 @@
-"""Multi-Layer Wiki-Tiered Forensic Signature Engine (38 SIG_* Rules across 5 Families + 39 Embedded Sequences)."""
+"""Multi-Layer Wiki-Tiered Forensic Signature Engine (39 SIG_* Rules across 5 Families + 39 Embedded Sequences)."""
 
 from __future__ import annotations
 
@@ -211,14 +211,9 @@ def analyze_handle_morphology(handle: str) -> tuple[bool, str | None]:
         return False, None
     from sentinal_wiki_spider.forensics.handle_sanitizer import is_synthetic_handle
 
-    if is_synthetic_handle(handle)[0]:
+    if is_synthetic_handle(handle)[0] or is_stoplisted_camelcase_token(handle):
         return False, None
-    is_camel = bool(CAMELCASE_HANDLE_OR_SLUG_RE.search(handle)) or (
-        len(handle) >= 10
-        and any(c.isupper() for c in handle[1:])
-        and any(c.islower() for c in handle)
-        and not handle.startswith(" ")
-    )
+    is_camel = bool(CAMELCASE_HANDLE_OR_SLUG_RE.search(handle))
     cohort_m = COHORT_TAG_RE.search(handle)
     cohort_tag = cohort_m.group(1) if cohort_m else None
     return is_camel, cohort_tag

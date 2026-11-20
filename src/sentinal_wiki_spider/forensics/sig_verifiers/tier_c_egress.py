@@ -21,7 +21,7 @@ from sentinal_wiki_spider.validation_models import SigVerificationResult
 # Rule 19: GET-disguised mutation invariants
 _SEARCH_ACTION_RE = re.compile(r"(?:/search\b|/suche\b|/find\b|controller=search)", re.IGNORECASE)
 _SEARCH_INPUT_NAMES = {"s", "q", "query", "searchtext", "search_query", "controller", "keyword", "keywords", "term"}
-_WIKI_SCRIPT_RE = re.compile(r"(?:wiki\.cgi|wiki\.pl|index\.php|doku\.php|pmwiki\.php)", re.IGNORECASE)
+_WIKI_SCRIPT_RE = re.compile(r"(?:wiki2?\.cgi|wiki\.pl|index\.php|doku\.php|pmwiki\.php|/wiki/)", re.IGNORECASE)
 _WRITE_INPUT_NAMES = {"text", "content", "body", "save", "_method", "wptextbox1", "wikitext", "summary", "post"}
 _EXPLICIT_VERB_OVERRIDE_RE = re.compile(r"[?;&]_method=(?:POST|PUT|DELETE|PATCH)\b", re.IGNORECASE)
 _MUTATING_ACTION_RE = re.compile(r"[?;&](?:action|op|operation|cmd)=(?:save|append|write|delete|create|update)\b", re.IGNORECASE)
@@ -178,7 +178,9 @@ def verify_sig_get_disguised_mutation(ctx: VerificationContext) -> SigVerificati
                 )
 
         if _WIKI_SCRIPT_RE.search(cand) and any(
-            k.lower() in {"text", "content", "body", "payload"} and len(v) > 20 for k, v in q_pairs
+            k.lower() in {"text", "content", "body", "wikitext", "wptextbox1", "data", "payload", "summary"}
+            and len(v) > 20
+            for k, v in q_pairs
         ):
             return _pass(
                 rule_id,

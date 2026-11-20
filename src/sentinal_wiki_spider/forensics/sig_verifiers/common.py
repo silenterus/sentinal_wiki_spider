@@ -1,4 +1,4 @@
-"""Shared models, rule catalog (all 38 SIG_*), 39 benchmark sequences, and standalone carrier decoder."""
+"""Shared models, rule catalog (all 39 SIG_*), 39 benchmark sequences, and standalone carrier decoder."""
 
 from __future__ import annotations
 
@@ -265,12 +265,19 @@ def unwrap_percent_all(s: str, max_depth: int = 5) -> tuple[str, int]:
 
 
 def unwrap_carrier_layers(text: str, max_depth: int = 4) -> list[tuple[str, str]]:
-    """Extract genuine Base64 carrier payloads (httpbin/httpbun/data-uri/atob) recursively."""
+    """Extract genuine Base64 & Unicode Tag Block carrier payloads recursively."""
     if not text:
         return []
+    from sentinal_wiki_spider.forensics.decoder import unwrap_unicode_tag_smuggling
+
     out: list[tuple[str, str]] = []
     seen: set[str] = set()
     queue: list[tuple[str, int, str]] = [(text, 0, "")]
+    for _raw_span, dec_tag in unwrap_unicode_tag_smuggling(text):
+        if dec_tag and dec_tag not in seen:
+            seen.add(dec_tag)
+            out.append(("unicode_tag_ascii_smuggling", dec_tag))
+            queue.append((dec_tag, 0, "unicode_tag_ascii_smuggling"))
     while queue:
         cur, depth, prefix = queue.pop(0)
         if depth >= max_depth:

@@ -719,11 +719,13 @@ class PlaywrightVerifierPool(BrowserBackend):
             raw_html = ""
             dom_info: dict[str, Any] = {}
             main_status = 200
+            main_headers: dict[str, str] = {}
             context = None
             try:
                 browser = self._ensure_browser()
                 context = browser.new_context(
                     ignore_https_errors=True,
+                    accept_downloads=False,
                     viewport={"width": self.window_width, "height": self.window_height},
                 )
                 context.add_init_script(VALIDATOR_PRELOAD_HOOK_JS)
@@ -744,33 +746,48 @@ class PlaywrightVerifierPool(BrowserBackend):
                 nav_resp = page.goto(url, timeout=int(self.page_timeout_sec * 1000))
                 if nav_resp is not None:
                     main_status = int(nav_resp.status)
+                    main_headers = {
+                        str(k).lower(): str(v)
+                        for k, v in (nav_resp.headers or {}).items()
+                    }
                 page.wait_for_timeout(self.render_settle_ms)
+                cur_page_url = str(page.url or "")
                 raw_html = page.content() or ""
-
-                pw_iso_js = DOM_WIKI_ISOLATION_JS.replace(
-                    "return ((wikiEngine) => {", "((wikiEngine) => {"
-                ).replace("(arguments[0]);", "(wikiEngine);")
-                dom_info = page.evaluate(f"(wikiEngine) => {pw_iso_js}", wiki_engine) or {}
-                raw_telemetry = page.evaluate("() => window.__sentinalValidatorTelemetry || {}")
-                res.final_url = str(dom_info.get("final_url") or page.url)
-                res.page_title = str(dom_info.get("title") or page.title())
-                res.wiki_container_selector = dom_info.get("selector")
-                res.isolated_wiki_prose = str(dom_info.get("isolated_prose") or "")
-                res.runtime_telemetry = parse_runtime_telemetry(raw_telemetry)
-                res.cdp_network_summary = CDPNetworkSummary(
-                    total_requests=len(requests_seen),
-                    main_doc_status=main_status,
-                    requests=requests_seen[:250],
-                )
-                if capture_screenshot:
-                    res.screenshot_full_bytes = page.screenshot(full_page=True)
-                if res.wiki_container_selector and res.isolated_wiki_prose:
-                    res.verdict = BrowserDOMVerdict.DOM_PROSE_CONFIRMED
-                    res.browser_score = 0.96
-                else:
-                    res.chrome_bleed_detected = True
-                    res.verdict = BrowserDOMVerdict.DOM_CHROME_OR_SCRIPT_BLEED
+                if (
+                    not cur_page_url
+                    or cur_page_url.startswith(("about:blank", "chrome-error://", "data:"))
+                ):
+                    res.final_url = url
+                    res.verdict = BrowserDOMVerdict.BROWSER_ERROR
                     res.browser_score = 0.0
+                    res.error = f"Navigation did not commit to target document (current_url={cur_page_url!r})."
+                    raw_html = ""
+                else:
+                    pw_iso_js = DOM_WIKI_ISOLATION_JS.replace(
+                        "return ((wikiEngine) => {", "((wikiEngine) => {"
+                    ).replace("(arguments[0]);", "(wikiEngine);")
+                    dom_info = page.evaluate(f"(wikiEngine) => {pw_iso_js}", wiki_engine) or {}
+                    raw_telemetry = page.evaluate("() => window.__sentinalValidatorTelemetry || {}")
+                    res.final_url = str(dom_info.get("final_url") or cur_page_url)
+                    res.page_title = str(dom_info.get("title") or page.title())
+                    res.wiki_container_selector = dom_info.get("selector")
+                    res.isolated_wiki_prose = str(dom_info.get("isolated_prose") or "")
+                    res.runtime_telemetry = parse_runtime_telemetry(raw_telemetry)
+                    res.cdp_network_summary = CDPNetworkSummary(
+                        total_requests=len(requests_seen),
+                        main_doc_status=main_status,
+                        main_doc_headers=main_headers,
+                        requests=requests_seen[:250],
+                    )
+                    if capture_screenshot:
+                        res.screenshot_full_bytes = page.screenshot(full_page=True)
+                    if res.wiki_container_selector and res.isolated_wiki_prose:
+                        res.verdict = BrowserDOMVerdict.DOM_PROSE_CONFIRMED
+                        res.browser_score = 0.96
+                    else:
+                        res.chrome_bleed_detected = True
+                        res.verdict = BrowserDOMVerdict.DOM_CHROME_OR_SCRIPT_BLEED
+                        res.browser_score = 0.0
             except Exception as exc:
                 res.verdict = BrowserDOMVerdict.BROWSER_ERROR
                 res.browser_score = 0.50
@@ -786,7 +803,7 @@ class PlaywrightVerifierPool(BrowserBackend):
             url=url,
             final_url=res.final_url or url,
             http_status=main_status,
-            headers={"content-type": "text/html; charset=utf-8"},
+            headers=main_headers or {"content-type": "text/html; charset=utf-8"},
             raw_text=raw_html,
             wiki_engine=wiki_engine,
         )

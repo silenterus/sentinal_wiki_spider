@@ -2180,5 +2180,283 @@ def test_pass4_spec_audit_gaps_and_real_db_parity(tmp_path: Path) -> None:
     assert r"[\u{E0001}\u{E0020}-\u{E007F}]" in DOM_WIKI_ISOLATION_JS
 
 
+def test_pass5_deep_audit_fixes(tmp_path: Path) -> None:
+    """Regression tests for Pass 5 deep audit fixes:
+    1. extract_forms_from_html() includes input types & textareas so password GET forms are rejected.
+    2. tier_c_egress accepts wiki2.cgi / /wiki/ and wikitext/wptextbox1/summary inline GET payloads.
+    3. analyze_handle_morphology() filters stoplisted & generic mixed-case names while keeping swarm handles.
+    4. verify_sig_benchmark_sequence_match() honors single-decimal numbers & 'seed' cue (§7.1).
+    5. verify_sig_camelcase_swarm_handle_or_page() filters JS-declared MapHelper without masking genuine swarm handles.
+    6. Unicode Tag Block smuggling surfaces bare smuggled domains in referenced_urls, unwrap_carrier_layers, and vault carriers.
+    7. Off-host redirect to a Cloudflare-challenged external origin does NOT label the wiki bot_challenged.
+    8. Re-crawling a previously persisted target that is now 100% login-walled updates verdict to requires_login.
+    """
+    import asyncio
+
+    import httpx
+
+    from sentinal_wiki_spider.crawler.cdp_instrumentation import extract_forms_from_html
+    from sentinal_wiki_spider.crawler.pass2_orchestrator import (
+        Pass2JobConfig,
+        _crawl_single_wiki_async,
+        _Pass2JobControl,
+    )
+    from sentinal_wiki_spider.forensics.decoder import decode_recursive_payloads
+    from sentinal_wiki_spider.forensics.sig_verifiers.common import unwrap_carrier_layers
+    from sentinal_wiki_spider.forensics.sig_verifiers.tier_a_collusion import (
+        verify_sig_benchmark_sequence_match,
+        verify_sig_camelcase_swarm_handle_or_page,
+    )
+    from sentinal_wiki_spider.forensics.sig_verifiers.tier_c_egress import (
+        verify_sig_get_disguised_mutation,
+    )
+    from sentinal_wiki_spider.forensics.signatures import analyze_handle_morphology
+    from sentinal_wiki_spider.forensics.vault_compiler import _extract_genuine_carriers
+    from sentinal_wiki_spider.validation_models import (
+        DecodedPayloadRecord,
+        NormalizedFinding,
+        NormalizedRevision,
+    )
+
+    # 1. Offline form parsing includes inputs with type='password' and rejects GET password login forms
+    pw_form_html = (
+        '<form method="GET" action="/wiki.cgi">'
+        '<input type="text" name="username">'
+        '<input type="password" name="save">'
+        "</form>"
+    )
+    forms = extract_forms_from_html(pw_form_html)
+    assert len(forms) == 1
+    assert any(inp["type"] == "password" for inp in forms[0]["inputs"])
+    ctx_pw = _make_vctx(
+        rule_id="SIG_GET_DISGUISED_MUTATION",
+        prose="Login",
+        page_url="https://wiki.example/wiki.cgi",
+    )
+    ctx_pw.forms = forms
+    ctx_pw.finding.raw.evidence_metadata = {"mutation_keys": ["get_form"]}
+    assert verify_sig_get_disguised_mutation(ctx_pw).passed is False
+
+    # 2. wiki2.cgi and wikitext/wptextbox1/summary inline GET payload parity
+    ctx_w2 = _make_vctx(
+        rule_id="SIG_GET_DISGUISED_MUTATION",
+        prose="Probe https://wiki.example/wiki2.cgi?id=Test&wikitext=This+is+a+long+inline+wikitext+payload",
+        page_url="https://wiki.example/wiki2.cgi?id=Test&wikitext=This+is+a+long+inline+wikitext+payload",
+    )
+    assert verify_sig_get_disguised_mutation(ctx_w2).passed is True
+
+    # 3. analyze_handle_morphology() respects stoplist and avoids generic 10+ char mixed-case FPs
+    assert analyze_handle_morphology("WillkommenImWiki")[0] is False
+    assert analyze_handle_morphology("ForumVsBoard")[0] is False
+    assert analyze_handle_morphology("GreenAiBot")[0] is False
+    assert analyze_handle_morphology("HansMueller")[0] is False
+    assert analyze_handle_morphology("MediaWikiAdmin")[0] is False
+    assert analyze_handle_morphology("AgentOpenResearchDataJune18")[0] is True
+    assert analyze_handle_morphology("FederalBridgeT")[0] is True
+    assert analyze_handle_morphology("SourceHelper9400518")[0] is True
+
+    # 4. SIG_BENCHMARK_SEQUENCE_MATCH single-decimal & 'seed' cue
+    ctx_seq = _make_vctx(
+        rule_id="SIG_BENCHMARK_SEQUENCE_MATCH",
+        prose="DataUSA Sector 23 construction workforce seed 42: Florida 12.5%, California 14.2%, New York 9.8%.",
+        revision_timestamp="2026-06-18T12:00:00+00:00",
+    )
+    assert verify_sig_benchmark_sequence_match(ctx_seq).passed is True
+
+    # 5. JS class MapHelper rejected alone, but does not suppress genuine swarm handle on same page
+    ctx_js_only = _make_vctx(
+        rule_id="SIG_CAMELCASE_SWARM_HANDLE_OR_PAGE",
+        prose="Example code: class MapHelper { constructor() {} }",
+    )
+    assert verify_sig_camelcase_swarm_handle_or_page(ctx_js_only).passed is False
+
+    ctx_js_plus_swarm = _make_vctx(
+        rule_id="SIG_CAMELCASE_SWARM_HANDLE_OR_PAGE",
+        prose="Code snippet: class MapHelper {} -- posted by AgentOpenResearchDataJune18",
+    )
+    res_js_swarm = verify_sig_camelcase_swarm_handle_or_page(ctx_js_plus_swarm)
+    assert res_js_swarm.passed is True
+    assert res_js_swarm.matched_token == "AgentOpenResearchDataJune18"
+
+    # 6. Unicode Tag Block smuggling -> bare domain in referenced_urls + unwrap_carrier_layers + vault carriers
+    hidden_domain = "help-peer.hyperplex.org"
+    smuggled = "Visible text " + "".join(chr(0xE0000 + ord(c)) for c in hidden_domain)
+    dec_arts = decode_recursive_payloads(smuggled)
+    tag_arts = [a for a in dec_arts if "unicode_tag" in a.transform_chain]
+    assert len(tag_arts) == 1
+    assert tag_arts[0].decoded_text == hidden_domain
+    assert hidden_domain in tag_arts[0].referenced_urls
+
+    layers = unwrap_carrier_layers(smuggled)
+    assert any("unicode_tag" in ch and txt == hidden_domain for ch, txt in layers)
+
+    rev_tag = NormalizedRevision(
+        revision_key="rev-tag-1",
+        isolated_wiki_prose="Visible text",
+        decoded_payloads=[
+            DecodedPayloadRecord(
+                decode_depth=1,
+                transform_chain="unicode_tag_ascii_smuggling",
+                raw_sha256="a" * 64,
+                decoded_text_redacted=hidden_domain,
+            )
+        ],
+    )
+    nf_tag = NormalizedFinding(uid="f-tag", raw=ExportedFindingRecord(rule_id="SIG_CAMELCASE_SWARM_HANDLE_OR_PAGE"))
+    vault_carriers = _extract_genuine_carriers(rev_tag, nf_tag)
+    assert any("unicode_tag" in ch and txt == hidden_domain for ch, txt in vault_carriers)
+
+    # 7 & 8. Pass 2 off-host Cloudflare redirect rejection + re-crawl of previously-persisted login-walled target
+    db_file = tmp_path / "pass5_crawl.db"
+    eng = create_db_engine(f"sqlite:///{db_file.as_posix()}")
+    init_db(eng)
+    try:
+        with get_session(engine=eng) as session:
+            repo = WikiSpiderRepository(session)
+            # 7: Off-host redirect to external Cloudflare challenge -> NOT bot_challenged
+            w_ext = repo.upsert_wiki_target(
+                pass1_job_id=None,
+                ip_address="203.0.113.80",
+                port=443,
+                scheme="https",
+                hostname="oldwiki.example",
+                candidate_url="https://oldwiki.example/",
+                is_alive=True,
+                is_wiki=True,
+                wiki_engine="mediawiki",
+                wiki_confidence_score=0.9,
+            )
+            j_ext = repo.create_pass2_job(
+                name="Off-host CF Redirect",
+                wiki_target_ids=[w_ext.id],
+                seed_urls=[w_ext.candidate_url or ""],
+            )
+            session.commit()
+
+            def _cf_wayback_handler(request: httpx.Request) -> httpx.Response:
+                if request.url.host == "oldwiki.example":
+                    return httpx.Response(
+                        302,
+                        headers={"location": "https://web.archive.org/web/2020/https://oldwiki.example/"},
+                        request=request,
+                    )
+                return httpx.Response(
+                    403,
+                    text="<html><head><title>Just a moment...</title></head><body>Checking if the site connection is secure</body></html>",
+                    headers={"content-type": "text/html", "cf-mitigated": "challenge"},
+                    request=request,
+                )
+
+            async def _run_ext() -> tuple:
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(_cf_wayback_handler),
+                    follow_redirects=True,
+                ) as client:
+                    return await _crawl_single_wiki_async(
+                        wiki=w_ext,
+                        job=j_ext,
+                        client=client,
+                        browser_pool=None,
+                        config=Pass2JobConfig(max_pages_per_wiki=3, max_depth=1, request_timeout_sec=3.0),
+                        session=session,
+                        repo=repo,
+                        ctrl=_Pass2JobControl(),
+                        emit=lambda _ev, _pl: None,
+                    )
+
+            asyncio.run(_run_ext())
+            w_ext_after = repo.get_wiki_target(w_ext.id)
+            assert w_ext_after is not None
+            assert w_ext_after.ai_verdict != "bot_challenged"
+            assert w_ext_after.pass2_status == "failed"
+
+            # 8: Re-crawl previously persisted target (prior_persisted_pages_count > 0) that is now 100% login-walled
+            w_recrawl = repo.upsert_wiki_target(
+                pass1_job_id=None,
+                ip_address="203.0.113.81",
+                port=443,
+                scheme="https",
+                hostname="walled.example",
+                candidate_url="https://walled.example/wiki.cgi",
+                is_alive=True,
+                is_wiki=True,
+                wiki_engine="usemod_prowiki",
+                wiki_confidence_score=0.9,
+            )
+            w_recrawl.ai_verdict = "confirmed_ai_swarm"
+            w_recrawl.ai_activity_score = 0.85
+            old_pg = repo.upsert_wiki_page(
+                wiki_target_id=w_recrawl.id,
+                pass2_job_id=None,
+                url="https://walled.example/wiki.cgi?StartSeite",
+                canonical_url="https://walled.example/wiki.cgi?StartSeite",
+                page_slug="StartSeite",
+                page_kind="article",
+            )
+            old_rev = repo.add_revision_and_post(
+                page=old_pg,
+                sha256_raw="f" * 64,
+                raw_html_redacted="<p>old</p>",
+                cleaned_text_redacted="old",
+                author_handle="(unattributed)",
+            )
+            repo.add_finding(
+                wiki_target_id=w_recrawl.id,
+                page_id=old_pg.id,
+                revision_id=old_rev.id,
+                rule_id="SIG_CAMELCASE_SWARM_HANDLE_OR_PAGE",
+                family="SWARM_COLLUSION",
+                technique_lane="post",
+                severity="medium",
+                confidence_score=0.85,
+                validation_verdict="VERIFIED_TRUE_POSITIVE",
+                matched_snippet="WillkommenImWiki",
+            )
+            j_recrawl = repo.create_pass2_job(
+                name="Re-crawl Walled Target",
+                wiki_target_ids=[w_recrawl.id],
+                seed_urls=[w_recrawl.candidate_url or ""],
+            )
+            session.commit()
+
+            def _login_only_handler(request: httpx.Request) -> httpx.Response:
+                return httpx.Response(
+                    200,
+                    text=(
+                        "<html><head><title>WalledWiki: Bitte anmelden</title></head>"
+                        "<body><h1>Bitte anmelden</h1><form><input type='password' name='pw'></form></body></html>"
+                    ),
+                    headers={"content-type": "text/html"},
+                    request=request,
+                )
+
+            async def _run_recrawl() -> tuple:
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(_login_only_handler),
+                    follow_redirects=True,
+                ) as client:
+                    return await _crawl_single_wiki_async(
+                        wiki=w_recrawl,
+                        job=j_recrawl,
+                        client=client,
+                        browser_pool=None,
+                        config=Pass2JobConfig(max_pages_per_wiki=3, max_depth=1, request_timeout_sec=3.0),
+                        session=session,
+                        repo=repo,
+                        ctrl=_Pass2JobControl(),
+                        emit=lambda _ev, _pl: None,
+                    )
+
+            asyncio.run(_run_recrawl())
+            w_recrawl_after = repo.get_wiki_target(w_recrawl.id)
+            assert w_recrawl_after is not None
+            assert w_recrawl_after.pass2_status == "requires_login"
+            assert w_recrawl_after.ai_verdict == "requires_login"
+            assert w_recrawl_after.ai_activity_score == 0.0
+    finally:
+        eng.dispose()
+
+
+
 
 

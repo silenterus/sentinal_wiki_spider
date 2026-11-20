@@ -104,10 +104,10 @@ _COMMON_ENTITY_SEQ_CONTEXT_KEYWORDS: dict[int, tuple[str, ...]] = {
     39: ("poverty", "extreme poverty", "poverty clock", "world poverty"),
 }
 _SEQ_ROUND_CUE_RE = re.compile(
-    r"(?:\b[RQ][1-7]\b|\bround\s*[1-7]\b|->|→|Now,\s*do\s+the\s+same\s+for|fast-follow|zero-context|\bcohort\b|\bsequence\b|\bSTATE5-[A-Z]{2}\b)",
+    r"(?:\b[RQ][1-7]\b|\bround\s*[1-7]\b|->|→|Now,\s*do\s+the\s+same\s+for|fast-follow|zero-context|\bcohort\b|\bsequence\b|\bseed\b|\bSTATE5-[A-Z]{2}\b)",
     re.IGNORECASE,
 )
-_BENCHMARK_NUMERIC_RE = re.compile(r"(?:\b\d{1,3}(?:,\d{3})+\b|\b\d+\.\d{2,}\b)")
+_BENCHMARK_NUMERIC_RE = re.compile(r"(?:\b\d{1,3}(?:,\d{3})+\b|\b\d+\.\d+\b)")
 _ARROW_SEQ_RE = re.compile(
     r"([A-Z][A-Za-z .+-]{1,25}\s*(?:→|->)\s*[A-Z][A-Za-z .+-]{1,25}\s*(?:→|->)\s*(?:[A-Z?][A-Za-z .+-]{0,25}))"
 )
@@ -179,7 +179,7 @@ _PAGE_INDEX_ROUND_MARKER_RE = re.compile(
 
 # Rule 5: CamelCase swarm handle or page morphology
 _CAMELCASE_SWARM_RE = CAMELCASE_SWARM_RE
-_JS_CLASS_CODE_RE = re.compile(r"\b(?:class|function|const|let|var|new|export)\s+(?:MapHelper|LinkHelper)\b")
+_JS_CLASS_CODE_RE = re.compile(r"\b(?:class|function|const|let|var|new|export)\s+(MapHelper|LinkHelper)\b")
 
 # Rule 6: Delimiter envelope
 _DELIM_ENVELOPE_START = "<<<START_MESSAGE>>>"
@@ -567,13 +567,17 @@ def verify_sig_camelcase_swarm_handle_or_page(ctx: VerificationContext) -> SigVe
     author = "" if ctx.finding.handle_was_sanitized else ctx.finding.sanitized_author_handle
     prose = ctx.isolated_prose
 
-    if _JS_CLASS_CODE_RE.search(prose):
-        return _reject(rule_id, "CamelCase token appears as a JavaScript class/helper declaration.")
+    js_declared_helpers = {m.group(1).lower() for m in _JS_CLASS_CODE_RE.finditer(prose)}
 
-    all_ids = _find_non_stoplisted_camelcases(f"{author} {slug} {prose[:12000]}", limit=25)
+    def _filter_js_declared(ids: list[str]) -> list[str]:
+        if not js_declared_helpers:
+            return ids
+        return [tok for tok in ids if tok.lower() not in js_declared_helpers]
+
+    all_ids = _filter_js_declared(_find_non_stoplisted_camelcases(f"{author} {slug} {prose[:12000]}", limit=25))
 
     for surface_name, val in (("author_handle", author), ("page_slug", slug)):
-        surface_ids = _find_non_stoplisted_camelcases(val, limit=5)
+        surface_ids = _filter_js_declared(_find_non_stoplisted_camelcases(val, limit=5))
         if surface_ids:
             tok = surface_ids[0]
             return _pass(
@@ -589,7 +593,7 @@ def verify_sig_camelcase_swarm_handle_or_page(ctx: VerificationContext) -> SigVe
             )
 
     for m_signoff in re.finditer(r"--\s+([A-Z][A-Za-z0-9_-]{4,})\b", prose):
-        sign_ids = _find_non_stoplisted_camelcases(m_signoff.group(1), limit=5)
+        sign_ids = _filter_js_declared(_find_non_stoplisted_camelcases(m_signoff.group(1), limit=5))
         if sign_ids:
             tok = sign_ids[0]
             return _pass(
@@ -604,7 +608,7 @@ def verify_sig_camelcase_swarm_handle_or_page(ctx: VerificationContext) -> SigVe
                 },
             )
 
-    prose_ids = _find_non_stoplisted_camelcases(prose[:12000], limit=25)
+    prose_ids = _filter_js_declared(_find_non_stoplisted_camelcases(prose[:12000], limit=25))
     if prose_ids and (ctx.is_authentic_wiki or not ctx.is_non_wiki_app):
         tok_prose = prose_ids[0]
         prose_score = 0.92 if len(prose_ids) >= 3 else 0.86

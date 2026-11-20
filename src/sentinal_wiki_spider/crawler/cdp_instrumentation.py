@@ -983,14 +983,30 @@ def extract_forms_from_html(raw_html: str) -> list[dict[str, Any]]:
         return []
     tree = LexborHTMLParser(raw_html)
     forms: list[dict[str, Any]] = []
-    for f in tree.css("form"):
+    for f in tree.css("form")[:40]:
         method = (f.attributes.get("method") or "GET").strip().upper()
         action = (f.attributes.get("action") or "").strip()
-        has_textarea = f.css_first("textarea") is not None
+        textarea_nodes = f.css("textarea")[:10]
+        has_textarea = bool(textarea_nodes)
         input_names = [
             (el.attributes.get("name") or "").strip()
             for el in f.css("input, textarea, select")
             if el.attributes.get("name")
+        ]
+        inputs = [
+            {
+                "name": (el.attributes.get("name") or "").strip(),
+                "type": (el.attributes.get("type") or "text").strip().lower(),
+                "value": (el.attributes.get("value") or "")[:500],
+            }
+            for el in f.css("input, select")[:30]
+        ]
+        textareas = [
+            {
+                "name": (ta.attributes.get("name") or "text").strip(),
+                "value": (ta.text() or "")[:4000],
+            }
+            for ta in textarea_nodes
         ]
         forms.append(
             {
@@ -998,6 +1014,8 @@ def extract_forms_from_html(raw_html: str) -> list[dict[str, Any]]:
                 "action": action,
                 "has_textarea": has_textarea,
                 "input_names": input_names,
+                "inputs": inputs,
+                "textareas": textareas,
             }
         )
     return forms

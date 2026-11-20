@@ -1002,7 +1002,10 @@ def _extract_genuine_carriers(rev: NormalizedRevision, finding: NormalizedFindin
     seen: set[str] = set()
     for dp in rev.decoded_payloads:
         chain_low = (dp.transform_chain or "").lower()
-        if any(tok in chain_low for tok in ("b64", "base64", "httpbin_carrier", "data_uri", "js_atob")):
+        if any(
+            tok in chain_low
+            for tok in ("b64", "base64", "httpbin_carrier", "data_uri", "js_atob", "unicode_tag")
+        ):
             if dp.decoded_text_redacted and dp.decoded_text_redacted not in seen:
                 seen.add(dp.decoded_text_redacted)
                 carriers.append((dp.transform_chain, dp.decoded_text_redacted))
@@ -1211,7 +1214,7 @@ async def validate_records_async(
         if backend is not None:
             backend.close()
 
-    # Stage 4 (all 38 semantic verifiers) + Stage 5 (corpus) + Section 11 composite scoring
+    # Stage 4 (all 39 semantic verifiers) + Stage 5 (corpus) + Section 11 composite scoring
     correlator = get_cached_correlator()
     for t in targets:
         is_non_wiki = bool(t.app_fingerprints and t.app_fingerprints[0].confidence >= 0.70)

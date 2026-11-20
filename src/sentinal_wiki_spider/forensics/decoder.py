@@ -284,6 +284,12 @@ def _is_meaningful_unquote(original: str, unquoted: str, depth: int) -> bool:
     return new_hits > orig_hits
 
 
+_BARE_SMUGGLED_DOMAIN_RE = re.compile(
+    r"\b((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}(?:/[^\s\"'<>`)\]\[]*)?)\b",
+    re.IGNORECASE,
+)
+
+
 def decode_recursive_payloads(
     text: str,
     max_b64_depth: int = 6,
@@ -368,6 +374,15 @@ def decode_recursive_payloads(
             parent_index=root_parent_idx,
             url_scan_text=decoded_tag_ascii,
         )
+        if not artifacts[tag_idx].referenced_urls:
+            bare_domains = list(
+                dict.fromkeys(
+                    m.group(1).rstrip(".,;:")
+                    for m in _BARE_SMUGGLED_DOMAIN_RE.finditer(decoded_tag_ascii)
+                )
+            )
+            if bare_domains:
+                artifacts[tag_idx].referenced_urls = bare_domains
         queue.append((decoded_tag_ascii, 0, tag_chain, tag_idx))
 
     if len(work_text) <= 1024:

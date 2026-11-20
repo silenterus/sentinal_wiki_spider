@@ -808,7 +808,7 @@ def _verify_and_score_revision_candidates(
     sandbox_cache: dict[str, BrowserVerificationResult],
     gate_rejections: Counter[str],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
-    """Run Gates G1..G6 + Stage 4 (all 38 verifiers) + Stage 5 (corpus) + Section 11 scoring + Stage 6 slicing.
+    """Run Gates G1..G6 + Stage 4 (all 39 verifiers) + Stage 5 (corpus) + Section 11 scoring + Stage 6 slicing.
 
     Returns `(verified_l0_records, verified_decoded_records, rejected_count)`.
     Each record dict has keys: `match`, `artifact_idx`, `sig_result`, `corpus_match`,
@@ -2249,6 +2249,64 @@ async def _crawl_single_wiki_async(
                     )
                     continue
 
+                if snapshot.final_url and not frontier.is_in_scope(snapshot.final_url):
+                    final_host = (safe_urlsplit(snapshot.final_url).hostname or "").lower()
+                    wiki_hosts = {
+                        h.lower()
+                        for h in (wiki.hostname or "", wiki.ip_address or "")
+                        if h
+                    }
+                    is_same_reg_domain = bool(
+                        final_host
+                        and (
+                            registrable_domain(final_host) in frontier.seed_reg_domains
+                            or final_host in wiki_hosts
+                        )
+                    )
+                    # Allow only clean same-registrable-domain/same-host root redirects at depth 0
+                    # (never off-host redirects such as web.archive.org or cross-subwiki redirects).
+                    allow_depth0_same_host = bool(
+                        item.depth == 0
+                        and is_same_reg_domain
+                        and not _DIFF_OR_EDIT_ONLY_WALL_URL_RE.search(snapshot.final_url)
+                        and not frontier.allowed_path_prefixes.get(final_host)
+                    )
+                    if allow_depth0_same_host:
+                        frontier.register_redirect_host(snapshot.final_url)
+                    else:
+                        # Permit same-registrable-domain SSO login redirects (not cross-subwiki escapes)
+                        # to reach classify_access_restriction() so they are counted as requires_login.
+                        allow_sso_login_check = bool(
+                            is_same_reg_domain
+                            and (
+                                not frontier.allowed_path_prefixes.get(final_host)
+                                or bool(_DIFF_OR_EDIT_ONLY_WALL_URL_RE.search(snapshot.final_url))
+                            )
+                        )
+                        early_restr = (
+                            classify_access_restriction(
+                                snapshot.http_status,
+                                snapshot.raw_html or snapshot.visible_text,
+                                title=snapshot.title,
+                                final_url=snapshot.final_url or item.url,
+                                headers=snapshot.headers,
+                            )
+                            if allow_sso_login_check
+                            else None
+                        )
+                        if early_restr != "requires_login":
+                            error_pages += 1
+                            emit(
+                                "pass2_page_error",
+                                {
+                                    "pass2_job_id": job.id,
+                                    "wiki_id": wiki.id,
+                                    "url": snapshot.final_url,
+                                    "error": f"Off-scope post-redirect URL rejected: {snapshot.final_url[:180]}",
+                                },
+                            )
+                            continue
+
                 restr_kind = classify_access_restriction(
                     snapshot.http_status,
                     snapshot.raw_html or snapshot.visible_text,
@@ -2309,40 +2367,6 @@ async def _crawl_single_wiki_async(
                         },
                     )
                     continue
-
-                if item.depth == 0 and snapshot.final_url:
-                    frontier.register_redirect_host(snapshot.final_url)
-                if snapshot.final_url and not frontier.is_in_scope(snapshot.final_url):
-                    final_host = (safe_urlsplit(snapshot.final_url).hostname or "").lower()
-                    wiki_hosts = {
-                        h.lower()
-                        for h in (wiki.hostname or "", wiki.ip_address or "")
-                        if h
-                    }
-                    # Allow only clean same-registrable-domain/same-host root redirects at depth 0
-                    # (never off-host redirects such as web.archive.org or cross-subwiki redirects).
-                    allow_depth0_same_host = bool(
-                        item.depth == 0
-                        and final_host
-                        and (
-                            registrable_domain(final_host) in frontier.seed_reg_domains
-                            or final_host in wiki_hosts
-                        )
-                        and not _DIFF_OR_EDIT_ONLY_WALL_URL_RE.search(snapshot.final_url)
-                        and not frontier.allowed_path_prefixes.get(final_host)
-                    )
-                    if not allow_depth0_same_host:
-                        error_pages += 1
-                        emit(
-                            "pass2_page_error",
-                            {
-                                "pass2_job_id": job.id,
-                                "wiki_id": wiki.id,
-                                "url": snapshot.final_url,
-                                "error": f"Off-scope post-redirect URL rejected: {snapshot.final_url[:180]}",
-                            },
-                        )
-                        continue
 
                 # Execute Stage 3 carrier sandbox asynchronously BEFORE entering sync SQLite transaction
                 await _run_carrier_sandboxes_for_snapshot(
@@ -2505,8 +2529,13 @@ async def _crawl_single_wiki_async(
                 updated_wiki.is_wiki = False
                 updated_wiki.ai_verdict = "rejected_non_wiki"
                 updated_wiki.gate_rejection_counts_json = dict(gate_rejections)
-        elif (usable_pages_crawled == 0 and prior_persisted_pages_count == 0) or (
-            pages_crawled == 0 and persisted_pages_count == 0
+        elif (
+            (usable_pages_crawled == 0 and prior_persisted_pages_count == 0)
+            or (
+                usable_pages_crawled == 0
+                and (bot_challenged_pages > 0 or (login_walled_pages + diff_only_login_walled_pages) > 0)
+            )
+            or (pages_crawled == 0 and persisted_pages_count == 0)
         ):
             wiki = repo.get_wiki_target(wiki.id) or wiki
             if gate_rejections:
