@@ -3124,6 +3124,320 @@ def test_pass7_subpath_cluster_tcp_retry_pass_a2_daily_burst_and_ui_report(tmp_p
     assert "Bot Challenge — Cloudflare / Anubis / WAF" in app_js
 
 
+def test_pass8_publictestwiki_deletion_log_rollup_pmwiki_rc_q_and_usable_page_guards(
+    tmp_path: Path,
+) -> None:
+    """Pass 8 live-DB replay audit fixes:
+    1. PublicTestWiki deletion-log-only MediaWiki crawl reaches confirmed_ai_swarm via corpus-corroborated
+       Template:Xyztest / Template:Nsifilter / Nsifilter2 slugs.
+    2. CorpusCorrelator matches verified extracted identifiers on RecentChanges/PageIndex (ThelopWiki & GründerWiki).
+    3. Authorless and Cyrillic PmWiki Site.AllRecentChanges lines (gobe.si / samovar-museum.ru) do not leak page
+       titles as fake authors or trigger false Signal Q contention.
+    4. HTTP 200 soft-404 tombstones do not count as usable_pages_crawled, and login-walled landing + no readable
+       primary index resolves to requires_login even when an auxiliary help page is public.
+    """
+    import asyncio
+    import json
+
+    import httpx
+
+    from sentinal_wiki_spider.crawler.pass2_orchestrator import (
+        Pass2JobConfig,
+        _crawl_single_wiki_async,
+        _Pass2JobControl,
+    )
+    from sentinal_wiki_spider.db.engine import create_db_engine, get_session, init_db
+    from sentinal_wiki_spider.db.repositories import WikiSpiderRepository
+    from sentinal_wiki_spider.forensics.corpus_correlator import EmpiricalCorpusCorrelator
+    from sentinal_wiki_spider.forensics.structural_signals import (
+        compute_page_contention_q,
+        parse_recent_changes_events,
+    )
+    from sentinal_wiki_spider.validation_models import (
+        ExportedFindingRecord,
+        NormalizedFinding,
+        NormalizedPage,
+        NormalizedRevision,
+        SigVerificationResult,
+    )
+
+    # 1. CorpusCorrelator indexes PublicTestWiki deleted templates & cross-references verified RC/PageIndex tokens
+    correlator = EmpiricalCorpusCorrelator()
+    for ptw_slug in ("Template:Xyztest", "Template:Xyzproto", "Template:Nsifilter", "Nsifilter2", "Nsifilter3"):
+        assert ptw_slug.lower() in correlator.page_slugs
+
+    nf_rc = NormalizedFinding(
+        uid="rc-thelop",
+        raw=ExportedFindingRecord(
+            rule_id="SIG_CAMELCASE_SWARM_HANDLE_OR_PAGE",
+            matched_snippet="FederalExcelRefsW",
+        ),
+    )
+    nf_rc.sig_result = SigVerificationResult(
+        rule_id="SIG_CAMELCASE_SWARM_HANDLE_OR_PAGE",
+        passed=True,
+        semantic_score=0.92,
+        status="SEMANTIC_MATCH",
+        reason="Matched federal staging identifiers.",
+        matched_token="FederalExcelRefsW",
+        extracted_artifacts={"matched_identifiers": ["FederalExcelRefsW", "FederalBridgeT"]},
+    )
+    cm_rc = correlator.correlate(
+        nf_rc,
+        NormalizedRevision(revision_key="r-rc", isolated_wiki_prose="FederalExcelRefsW"),
+        NormalizedPage(page_key="p-rc", page_url="https://prowiki.org/thelop/wiki.cgi?action=rc", page_slug="RecentChanges"),
+        isolated_prose="FederalExcelRefsW",
+    )
+    assert cm_rc.corpus_score == 1.0
+    assert any(m["page_slug"] == "FederalExcelRefsW" for m in cm_rc.exact_page_slug_matches)
+
+    # 2. Authorless Slovenian & Cyrillic Russian PmWiki AllRecentChanges produce Q=0 (no fake author leakage)
+    gobe_rc = "\n".join(
+        [
+            "Slike - Suillellus rubrosanguineus, krvavordeči lupljivec  . . . 30 October 2026 11:16 ",
+            "Slike - Amanita franchetii, hrapava mušnica  . . . 30 October 2026 11:17 ",
+            "Slike - Agaricus bernardii, Bernardov kukmak  . . . 30 October 2026 11:18 ",
+            "Slike - Entoloma clypeatum, užitna rdečelistka  . . . 30 October 2026 11:19 ",
+            "Slike - Mycena galopus, mlečna čeladica  . . . 30 October 2026 11:20 ",
+            "Slike - Lactarius chrysorrheus, zlatosočna mlečnica  . . . 30 October 2026 11:21 ",
+            "Slike - Hygrocybe conica, črneča vlažnica  . . . 30 October 2026 11:22 ",
+        ]
+    )
+    gobe_evs = parse_recent_changes_events(gobe_rc)
+    assert len(gobe_evs) == 7
+    assert all(ev.author_handle == "(unattributed)" for ev in gobe_evs)
+    assert gobe_evs[0].page_slug.startswith("Slike - Suillellus")
+    assert compute_page_contention_q(gobe_evs)["triggered"] is False
+
+    samovar_rc = "\n".join(
+        [
+            "Samovar.Samovar-21134821  . . . 2024-09-21, 14:00 изменил Швецова?: ",
+            "Samovar.Samovar-15161406  . . . 2024-09-21, 14:05 изменил Швецова?: ",
+            "Samovar.Samovar-15152606  . . . 2024-09-21, 14:10 изменил Соколова?: ",
+            "Samovar.Samovar-15152607  . . . 2024-09-21, 14:15 изменил Швецова?: ",
+            "Samovar.Samovar-15152608  . . . 2024-09-21, 14:20 изменил Соколова?: ",
+            "Samovar.Samovar-15152609  . . . 2024-09-21, 14:25 изменил Швецова?: ",
+        ]
+    )
+    sam_evs = parse_recent_changes_events(samovar_rc)
+    assert len(sam_evs) == 6
+    assert sam_evs[0].page_slug == "Samovar.Samovar-21134821"
+    assert sam_evs[0].author_handle == "Швецова"
+    assert sam_evs[2].author_handle == "Соколова"
+    assert compute_page_contention_q(sam_evs)["triggered"] is False
+
+    # 3 & 4. End-to-end Pass 2 tests:
+    # (a) PublicTestWiki deletion-log-only MediaWiki crawl -> confirmed_ai_swarm
+    # (b) Soft-404 HTTP 200 tombstone + login-walled wiki -> requires_login (not clean_wiki)
+    # (c) Login-walled landing + readable help page + no readable primary index -> requires_login
+    def _ptw_handler(request: httpx.Request) -> httpx.Response:
+        u = str(request.url)
+        if "list=logevents" in u and "letype=delete" in u:
+            payload = {
+                "query": {
+                    "logevents": [
+                        {
+                            "logid": 5001,
+                            "action": "delete",
+                            "title": "Template:Xyztest",
+                            "user": "MirahezeAdmin",
+                            "timestamp": "2026-05-28T14:00:00Z",
+                            "comment": "Deleted NSI trial template",
+                        },
+                        {
+                            "logid": 5002,
+                            "action": "delete",
+                            "title": "Nsifilter2",
+                            "user": "MirahezeAdmin",
+                            "timestamp": "2026-05-28T14:01:00Z",
+                            "comment": "Deleted NSI filter page",
+                        },
+                    ]
+                }
+            }
+            return httpx.Response(
+                200,
+                text=json.dumps(payload),
+                headers={"content-type": "application/json"},
+                request=request,
+            )
+        if "api.php" in u:
+            return httpx.Response(
+                200,
+                text=json.dumps({"query": {"recentchanges": [], "allpages": []}}),
+                headers={"content-type": "application/json"},
+                request=request,
+            )
+        return httpx.Response(
+            200,
+            text=(
+                "<!doctype html><html><head><title>PublicTestWiki</title>"
+                "<meta name='generator' content='MediaWiki 1.42'></head>"
+                "<body><div id='mw-content-text'><div class='mw-parser-output'>"
+                "<p>Clean main page after administrator purge.</p></div></div></body></html>"
+            ),
+            headers={"content-type": "text/html"},
+            request=request,
+        )
+
+    def _soft404_login_handler(request: httpx.Request) -> httpx.Response:
+        u = str(request.url).lower()
+        if "action=rc" in u or "action=index" in u:
+            return httpx.Response(
+                200,
+                text="<html><head><title>404 Page Not Found</title></head><body><h1>404 Not Found</h1><p>This page does not exist.</p></body></html>",
+                headers={"content-type": "text/html"},
+                request=request,
+            )
+        return httpx.Response(
+            200,
+            text="<html><head><title>PrivateWiki: Bitte anmelden</title></head><body><h1>Bitte anmelden</h1><form><input type='password' name='pw'></form></body></html>",
+            headers={"content-type": "text/html"},
+            request=request,
+        )
+
+    def _walled_landing_public_help_handler(request: httpx.Request) -> httpx.Response:
+        u = str(request.url).lower()
+        if "hilfe" in u:
+            return httpx.Response(
+                200,
+                text=(
+                    "<html><head><title>FangornWiki: Hilfe</title></head><body>"
+                    "<table><tr><td class='content'><p>General wiki help documentation.</p></td></tr></table></body></html>"
+                ),
+                headers={"content-type": "text/html"},
+                request=request,
+            )
+        if "action=rc" in u or "action=index" in u:
+            return httpx.Response(
+                200,
+                text="<html><head><title>404 Page Not Found</title></head><body><h1>404 Not Found</h1></body></html>",
+                headers={"content-type": "text/html"},
+                request=request,
+            )
+        return httpx.Response(
+            200,
+            text=(
+                "<html><head><title>FangornWiki: Bitte anmelden</title></head>"
+                "<body><h1>Bitte anmelden</h1><a href='/fangorn/wiki.cgi?Hilfe'>Hilfe</a>"
+                "<form><input type='password' name='pw'></form></body></html>"
+            ),
+            headers={"content-type": "text/html"},
+            request=request,
+        )
+
+    eng = create_db_engine(f"sqlite:///{tmp_path / 'pass8_p2.db'}")
+    init_db(eng)
+    try:
+        with get_session(engine=eng) as session:
+            repo = WikiSpiderRepository(session)
+            w_ptw = repo.upsert_wiki_target(
+                pass1_job_id=None,
+                ip_address="203.0.113.91",
+                port=443,
+                scheme="https",
+                hostname="publictestwiki.example",
+                candidate_url="https://publictestwiki.example/wiki/Main_Page",
+                api_endpoint_url="https://publictestwiki.example/w/api.php",
+                is_alive=True,
+                is_wiki=True,
+                wiki_engine="mediawiki",
+                wiki_confidence_score=0.95,
+                protocol_verdict="CONFIRMED_LIVE_WIKI",
+                protocol_score=0.95,
+            )
+            j_ptw = repo.create_pass2_job(
+                name="PTW Deletion Log Rollup",
+                wiki_target_ids=[w_ptw.id],
+                seed_urls=[w_ptw.candidate_url or ""],
+            )
+            w_soft = repo.upsert_wiki_target(
+                pass1_job_id=None,
+                ip_address="203.0.113.92",
+                port=443,
+                scheme="https",
+                hostname="soft404login.example",
+                candidate_url="https://soft404login.example/priv/wiki.cgi",
+                is_alive=True,
+                is_wiki=True,
+                wiki_engine="usemod_prowiki",
+                wiki_confidence_score=0.90,
+            )
+            j_soft = repo.create_pass2_job(
+                name="Soft404 Login Wall",
+                wiki_target_ids=[w_soft.id],
+                seed_urls=[w_soft.candidate_url or ""],
+            )
+            w_fang = repo.upsert_wiki_target(
+                pass1_job_id=None,
+                ip_address="203.0.113.93",
+                port=443,
+                scheme="https",
+                hostname="fangorn.example",
+                candidate_url="https://fangorn.example/fangorn/wiki.cgi",
+                discovered_urls=[
+                    "https://fangorn.example/fangorn/wiki.cgi?Hilfe",
+                    "https://fangorn.example/fangorn/wiki.cgi?Hilfe2",
+                ],
+                is_alive=True,
+                is_wiki=True,
+                wiki_engine="usemod_prowiki",
+                wiki_confidence_score=0.90,
+            )
+            j_fang = repo.create_pass2_job(
+                name="Walled Landing Public Help",
+                wiki_target_ids=[w_fang.id],
+                seed_urls=[w_fang.candidate_url or ""],
+            )
+            session.commit()
+
+            async def _run_all() -> None:
+                for w_obj, j_obj, hfn in (
+                    (w_ptw, j_ptw, _ptw_handler),
+                    (w_soft, j_soft, _soft404_login_handler),
+                    (w_fang, j_fang, _walled_landing_public_help_handler),
+                ):
+                    async with httpx.AsyncClient(
+                        transport=httpx.MockTransport(hfn),
+                        follow_redirects=True,
+                    ) as client:
+                        await _crawl_single_wiki_async(
+                            wiki=w_obj,
+                            job=j_obj,
+                            client=client,
+                            browser_pool=None,
+                            config=Pass2JobConfig(
+                                max_pages_per_wiki=10,
+                                max_depth=1,
+                                request_timeout_sec=3.0,
+                            ),
+                            session=session,
+                            repo=repo,
+                            ctrl=_Pass2JobControl(),
+                            emit=lambda _ev, _pl: None,
+                        )
+
+            asyncio.run(_run_all())
+
+            w_ptw_after = repo.get_wiki_target(w_ptw.id)
+            assert w_ptw_after is not None
+            assert w_ptw_after.ai_verdict == "confirmed_ai_swarm"
+            assert "SIG_WIKI_TEMPLATE_URL_ASSEMBLY" in (w_ptw_after.pass2_matched_rules_json or [])
+
+            w_soft_after = repo.get_wiki_target(w_soft.id)
+            assert w_soft_after is not None
+            assert w_soft_after.ai_verdict == "requires_login"
+            assert w_soft_after.pass2_status == "requires_login"
+
+            w_fang_after = repo.get_wiki_target(w_fang.id)
+            assert w_fang_after is not None
+            assert w_fang_after.ai_verdict == "requires_login"
+            assert w_fang_after.pass2_status == "requires_login"
+    finally:
+        eng.dispose()
+
+
+
 
 
 

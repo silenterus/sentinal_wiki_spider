@@ -117,6 +117,12 @@ _RC_PMWIKI_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _RC_HANDLE_RE = re.compile(r"\b([A-Za-zÀ-ÖØ-öø-ÿ][A-Za-z0-9À-ÖØ-öø-ÿ_-]{1,48})\b")
+_RC_UNICODE_HANDLE_RE = re.compile(r"([^\W\d_][\w.-]{1,48})", re.UNICODE)
+_RC_DOT_LEADER_SPLIT_RE = re.compile(r"\s+(?:\.\s*){2,}\s*")
+_RC_PMWIKI_TRAILING_AUTHOR_RE = re.compile(
+    r"(?:\b(?:by|par|von|di|por|door)\b|изменил[аи]?|автор)\s+([^\n:\[\]?]{1,64})",
+    re.IGNORECASE | re.UNICODE,
+)
 _MONTH_MAP = {
     "january": 1,
     "januar": 1,
@@ -449,6 +455,62 @@ def parse_recent_changes_events(rc_text: str) -> list[StructuralEditEvent]:
                         cloud_host=cloud_host,
                     )
                 )
+                continue
+
+            # 3c. Generic multilingual / authorless PmWiki dot-leader format:
+            #     `<PageTitle>  . . . <Date>[,] <HH:MM> [AM/PM] [by|von|изменил <Author>]`
+            #     Prevents multi-word page titles before `. . .` from leaking as fake authors.
+            dot_parts = _RC_DOT_LEADER_SPLIT_RE.split(line, maxsplit=1)
+            if len(dot_parts) == 2:
+                pm_page = dot_parts[0].strip("()[],;: ")
+                pm_right = dot_parts[1].strip()
+                pm_day = _parse_line_date(pm_right) or eff_day
+                pm_tm = _TIME_HHMM_RE.search(pm_right)
+                if pm_page and pm_day is not None and pm_tm is not None:
+                    hh, mm = int(pm_tm.group(1)), int(pm_tm.group(2))
+                    ss = int(pm_tm.group(3)) if pm_tm.group(3) else 0
+                    after_tm = pm_right[pm_tm.end() :].lstrip()
+                    m_ampm = re.match(r"^(AM|PM)\b", after_tm, re.IGNORECASE)
+                    if m_ampm:
+                        ampm = m_ampm.group(1).upper()
+                        if ampm == "PM" and hh < 12:
+                            hh += 12
+                        elif ampm == "AM" and hh == 12:
+                            hh = 0
+                        after_tm = after_tm[m_ampm.end() :].lstrip()
+                    ts = (
+                        datetime(pm_day.year, pm_day.month, pm_day.day, hh, mm, ss, tzinfo=UTC)
+                        if 0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59
+                        else None
+                    )
+                    handle = "(unattributed)"
+                    ip_str, cloud_host = _extract_cloud_host_and_ip(after_tm)
+                    m_auth = _RC_PMWIKI_TRAILING_AUTHOR_RE.search(after_tm)
+                    if m_auth:
+                        auth_raw = m_auth.group(1).strip(" ?:.,;()[]")
+                        if auth_raw:
+                            a_ip, a_cloud = _extract_cloud_host_and_ip(auth_raw)
+                            ip_str = ip_str or a_ip
+                            cloud_host = cloud_host or a_cloud
+                            u_cands = [
+                                c
+                                for c in _RC_UNICODE_HANDLE_RE.findall(auth_raw)
+                                if c.lower() not in _RC_STOP_TOKENS
+                            ]
+                            handle = u_cands[-1] if u_cands else (ip_str or cloud_host or "(unattributed)")
+                    elif ip_str:
+                        handle = ip_str
+                    elif cloud_host:
+                        handle = cloud_host
+                    events.append(
+                        StructuralEditEvent(
+                            page_slug=pm_page,
+                            author_handle=handle,
+                            timestamp=ts,
+                            ip_address=ip_str,
+                            cloud_host=cloud_host,
+                        )
+                    )
                 continue
 
         # 4. Fallback: single-line ISO timestamp + page + handle/IP (DokuWiki / MediaWiki plain RC)

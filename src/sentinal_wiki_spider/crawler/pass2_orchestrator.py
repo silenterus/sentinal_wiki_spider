@@ -1212,7 +1212,6 @@ async def _crawl_single_wiki_async(
     diff_only_login_walled_pages = 0
     bot_challenged_pages = 0
     landing_login_walled = False
-    primary_index_login_walled = False
     primary_index_usable = False
     unredacted_rc_events_by_url: dict[str, list[StructuralEditEvent]] = {}
     touched_profile_ids: set[int] = set()
@@ -1311,6 +1310,7 @@ async def _crawl_single_wiki_async(
         list[tuple[list[str], int, str, int]],
         bool,
         list[tuple[int, str]],
+        bool,
     ]:
         nonlocal wiki, job, target_has_seen_auth_markers
         page_revs_delta = 0
@@ -1399,7 +1399,7 @@ async def _crawl_single_wiki_async(
             )
             wiki.gate_rejection_counts_json = dict(gate_rejections)
             session.commit()
-            return 0, 0, 0, set(), [], [], True, []
+            return 0, 0, 0, set(), [], [], True, [], False
 
         is_catchall_clone = False
         canonical_clone_of: str | None = None
@@ -1422,7 +1422,7 @@ async def _crawl_single_wiki_async(
                 )
                 wiki.gate_rejection_counts_json = dict(gate_rejections)
                 session.commit()
-                return 0, 0, 0, set(), [], [], True, []
+                return 0, 0, 0, set(), [], [], True, [], False
             if len(urls_for_sha) >= 2 and not has_verified_wiki_evidence:
                 is_catchall_clone = True
                 canonical_clone_of = urls_for_sha[0]
@@ -1433,7 +1433,7 @@ async def _crawl_single_wiki_async(
                     (adapter_res.priority_followup_urls, depth + 1, snapshot.final_url, -10),
                     (adapter_res.followup_urls, depth + 1, snapshot.final_url, 0),
                 ]
-                return 0, 0, 0, set(), [], queued_clone_followups, False, []
+                return 0, 0, 0, set(), [], queued_clone_followups, False, [], False
 
         # Gate G3: HTTP 404 / error / soft-404 tombstone check (applies to api.php / raw=1 HTTP errors too)
         if is_json_api or is_raw_wikitext:
@@ -2150,6 +2150,9 @@ async def _crawl_single_wiki_async(
                 },
             )
         )
+        page_was_usable = bool(
+            snapshot.http_status < 400 and not is_error_or_tombstone and not is_catchall_clone
+        )
         return (
             page_revs_delta,
             page_findings_delta,
@@ -2159,6 +2162,7 @@ async def _crawl_single_wiki_async(
             queued_followups,
             abort_wiki_catchall,
             api_render_verify_targets,
+            page_was_usable,
         )
 
     try:
@@ -2360,8 +2364,6 @@ async def _crawl_single_wiki_async(
                         )
                         if item.depth == 0 and not is_primary_index_url:
                             landing_login_walled = True
-                        if is_primary_index_url:
-                            primary_index_login_walled = True
                     gate_rejections["G3_LOGIN_OR_PERMISSION_WALL"] += 1
                     emit(
                         "pass2_page_error",
@@ -2410,6 +2412,7 @@ async def _crawl_single_wiki_async(
                         followups,
                         should_abort,
                         api_render_targets,
+                        page_was_usable,
                     ) = _process_snapshot_in_tx(
                         snapshot=snapshot,
                         depth=item.depth,
@@ -2480,7 +2483,7 @@ async def _crawl_single_wiki_async(
                     break
 
                 pages_crawled += 1
-                if snapshot.http_status < 400:
+                if page_was_usable:
                     usable_pages_crawled += 1
                     if _PRIMARY_INDEX_URL_RE.search(snapshot.final_url or item.url):
                         primary_index_usable = True
@@ -2631,7 +2634,7 @@ async def _crawl_single_wiki_async(
                         )[:512]
                     elif (
                         (login_walled_pages > 0 and (login_walled_pages / total_attempted) >= 0.50)
-                        or (landing_login_walled and primary_index_login_walled and not primary_index_usable)
+                        or (landing_login_walled and not primary_index_usable)
                     ):
                         updated_wiki.pass2_status = "requires_login"
                         updated_wiki.ai_verdict = "requires_login"

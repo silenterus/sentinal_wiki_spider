@@ -172,6 +172,14 @@ _BUILTIN_FEDERAL_COHORT_HANDLES: tuple[str, ...] = (
     "IncomeUpdater",
     "ResearchPuma",
 )
+# Built-in PublicTestWiki deleted NSI template slugs (Change 8 §9.1 / surfaces.md)
+_BUILTIN_PUBLICTESTWIKI_DELETED_SLUGS: tuple[str, ...] = (
+    "Template:Xyztest",
+    "Template:Xyzproto",
+    "Template:Nsifilter",
+    "Nsifilter2",
+    "Nsifilter3",
+)
 
 
 def _is_generic_wiki_slug(slug: str) -> bool:
@@ -247,6 +255,14 @@ class EmpiricalCorpusCorrelator:
                 {
                     "handle": fed_handle,
                     "source": "incident-corpus/thelop-dict-sm-federal-cohort",
+                },
+            )
+        for ptw_slug in _BUILTIN_PUBLICTESTWIKI_DELETED_SLUGS:
+            self.page_slugs.setdefault(
+                ptw_slug.lower(),
+                {
+                    "page_slug": ptw_slug,
+                    "source": "wiki-agent-swarm-incident/analysis/surfaces.md",
                 },
             )
 
@@ -652,6 +668,43 @@ class EmpiricalCorpusCorrelator:
         if slug and not _is_generic_wiki_slug(slug) and slug.lower() in self.page_slugs:
             match.exact_page_slug_matches.append(self.page_slugs[slug.lower()])
             exact_hit = True
+
+        # Cross-reference verified extracted slug/handle/template identifiers (e.g. on RecentChanges / deletion logs)
+        if (
+            finding.sig_result is not None
+            and finding.sig_result.passed
+            and rule_id
+            in (
+                "SIG_CAMELCASE_SWARM_HANDLE_OR_PAGE",
+                "SIG_LAUNCHPAD_HUB_ROUTING",
+                "SIG_WIKI_TEMPLATE_URL_ASSEMBLY",
+            )
+        ):
+            ea = finding.sig_result.extracted_artifacts or {}
+            extracted_cands: list[str] = []
+            for key in ("matched_identifiers", "templates"):
+                vals = ea.get(key)
+                if isinstance(vals, list):
+                    extracted_cands.extend(str(v).strip() for v in vals if str(v).strip())
+            if finding.sig_result.matched_token:
+                for tok_part in str(finding.sig_result.matched_token).split(","):
+                    tp = tok_part.strip()
+                    if tp:
+                        extracted_cands.append(tp)
+            seen_slug_l = {str(m.get("page_slug") or "").lower() for m in match.exact_page_slug_matches}
+            seen_handle_l = {str(m.get("handle") or "").lower() for m in match.exact_handle_matches}
+            for cand in extracted_cands:
+                clow = cand.lower()
+                if _is_generic_wiki_slug(cand):
+                    continue
+                if clow in self.page_slugs and clow not in seen_slug_l:
+                    match.exact_page_slug_matches.append(self.page_slugs[clow])
+                    seen_slug_l.add(clow)
+                    exact_hit = True
+                elif clow in self.handles and clow not in seen_handle_l:
+                    match.exact_handle_matches.append(self.handles[clow])
+                    seen_handle_l.add(clow)
+                    exact_hit = True
 
         seq_id_from_sig = (
             finding.sig_result.extracted_artifacts.get("sequence_id")
