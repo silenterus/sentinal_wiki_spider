@@ -82,6 +82,9 @@ CAMELCASE_SWARM_STOPLIST = frozenset(
         "sequencematcher",
         "bridgepattern",
         "relayrace",
+        "bittorrentsync",
+        "resiliosync",
+        "freefilesync",
         # Post-disclosure human/researcher replica probes (routed to SIG_POST_DISCLOSURE_REPLICA_PROBE)
         "greenaibot",
         "greenaibotping",

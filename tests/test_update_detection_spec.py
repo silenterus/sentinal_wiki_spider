@@ -5006,13 +5006,28 @@ def test_pass13_deep_audit_hr_rc_preservation_primary_index_wall_datausa_clock_a
     assert '"pro"' in VALIDATOR_PRELOAD_HOOK_JS
 
 
+def test_clean_wiki_file_sync_software_compounds_stoplisted() -> None:
+    """Common file-sync software products (e.g. BitTorrentSync on linuxwiki.org) must not trigger CamelCase swarm hits."""
+    for benign_sync in ("BitTorrentSync", "ResilioSync", "FreeFileSync"):
+        hits = evaluate_signatures(
+            f"Documentation for installing {benign_sync} on Linux.",
+            url=f"https://linuxwiki.org/{benign_sync}",
+            context={"page_slug": "TitleIndex", "page_kind": "page_index", "author": "(unattributed)"},
+            verify_semantics=True,
+            isolated_prose=f"Documentation for installing {benign_sync} on Linux.",
+            is_authentic_wiki=True,
+        )
+        assert not any(h.rule_id == "SIG_CAMELCASE_SWARM_HANDLE_OR_PAGE" for h in hits), benign_sync
 
-
-
-
-
-
-
-
+    for real_sync in ("AgentClockSync13", "CohortStateSync"):
+        hits = evaluate_signatures(
+            f"Swarm board reference {real_sync}",
+            url="https://wiki.example/wiki.cgi?id=Board",
+            context={"page_slug": "Board", "author": real_sync},
+            verify_semantics=True,
+            isolated_prose=f"Swarm board reference {real_sync}",
+            is_authentic_wiki=True,
+        )
+        assert any(h.rule_id == "SIG_CAMELCASE_SWARM_HANDLE_OR_PAGE" for h in hits), real_sync
 
 
