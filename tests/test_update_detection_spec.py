@@ -3790,6 +3790,196 @@ def test_pass9_spec_parity_french_walls_mutation_probe_state_codes_and_replay_ga
         eng.dispose()
 
 
+def test_pass10_audit_fixes_json_access_wall_corpus_stoplist_year_hints_search_get_and_large_rc() -> None:
+    """Pass 10 live-DB audit fixes:
+    1. MediaWiki JSON api.php article responses mentioning Special:UserLogin are NOT classified as requires_login,
+       while explicit API auth errors (readapidenied/permissiondenied/mustbeloggedin) ARE classified as requires_login.
+    2. EmpiricalCorpusCorrelator excludes generic wiki handles/slugs and stoplisted/post-disclosure tokens.
+    3. SIG_BENCHMARK_SEQUENCE_MATCH L0 _YEAR_SEQUENCE_CONTEXT_HINTS includes seq #15 & full Stage 4 keywords.
+    4. SIG_GET_DISGUISED_MUTATION rejects read-only wiki search/view GET URLs carrying text=/summary=>20 chars.
+    5. SIG_WALL_VS_TASK_CLOCK_DRIFT rejects JSON API metadata timestamps ("timestamp":"2026-...").
+    6. Large RecentChanges (>250k chars, e.g. 419k dorfwiki.org) scans CamelCase & post-disclosure markers up to 500k.
+    """
+    from sentinal_wiki_spider.config import settings
+    from sentinal_wiki_spider.forensics.corpus_correlator import (
+        EmpiricalCorpusCorrelator,
+        _is_generic_wiki_handle,
+        _is_generic_wiki_slug,
+    )
+    from sentinal_wiki_spider.forensics.sig_verifiers.tier_a_collusion import (
+        verify_sig_wall_vs_task_clock_drift,
+    )
+    from sentinal_wiki_spider.forensics.sig_verifiers.tier_c_egress import (
+        verify_sig_get_disguised_mutation,
+    )
+    from sentinal_wiki_spider.validation_models import SigVerificationResult
+
+    # 1. MediaWiki JSON api.php article quoting Special:UserLogin stays public; auth errors stay requires_login
+    mw_public_json = (
+        '{"batchcomplete":"","query":{"pages":{"7":{"title":"Absolum Wiki/contribute",'
+        '"revisions":[{"*":"Welcome! Create an account via [[Special:UserLogin]] to contribute."}]}}}}'
+    )
+    assert classify_access_restriction(200, mw_public_json, title="") is None
+    assert (
+        classify_access_restriction(
+            200,
+            '{"error":{"code":"readapidenied","info":"You need read permission to use this module."}}',
+        )
+        == "requires_login"
+    )
+    assert (
+        classify_access_restriction(
+            200,
+            '{"error":{"code":"permissiondenied","info":"Permission denied."}}',
+        )
+        == "requires_login"
+    )
+    assert classify_access_restriction(403, '{"error":{"code":"forbidden"}}') == "requires_login"
+
+    # 2. Corpus correlator filters generic handles/slugs and stoplisted/post-disclosure names
+    for generic_h in ("agent", "anon", "test", "testuser", "tmpuser", "wikiuser", "wikigast", "research", "newyork", "OpenAIResearch", "CentaurAgent"):
+        assert _is_generic_wiki_handle(generic_h) is True, f"Generic handle not rejected: {generic_h}"
+    for generic_s in ("action", "browse", "context", "links", "neues", "nope", "read", "wikiweb", "PublicBoard", "GreenAiBot"):
+        assert _is_generic_wiki_slug(generic_s) is True, f"Generic slug not rejected: {generic_s}"
+    assert _is_generic_wiki_handle("OpenResearchHelper") is False
+    assert _is_generic_wiki_slug("DataUsaBridgePlaceResearch") is False
+
+    corr = EmpiricalCorpusCorrelator(sources_dir=settings.sources_dir)
+    for bad_h in ("agent", "anon", "test", "testuser", "tmpuser", "wikiuser", "wikigast", "research", "newyork", "openairesearch"):
+        assert bad_h not in corr.handles, f"Generic handle leaked into corpus index: {bad_h}"
+    for bad_s in ("action", "browse", "context", "links", "neues", "nope", "read", "wikiweb"):
+        assert bad_s not in corr.page_slugs, f"Generic slug leaked into corpus index: {bad_s}"
+    # Even if forced into dict, correlate() refuses generic handles
+    corr_test = EmpiricalCorpusCorrelator(sources_dir=None)
+    corr_test.handles["wikiuser"] = {"handle": "WikiUser", "source": "synthetic"}
+    nf_gen = NormalizedFinding(
+        uid="gen-1",
+        sanitized_author_handle="WikiUser",
+        raw=ExportedFindingRecord(
+            rule_id="SIG_CAMELCASE_SWARM_HANDLE_OR_PAGE",
+            family="SWARM_COLLUSION",
+            technique_lane="post",
+            severity="medium",
+            confidence_score=0.75,
+            matched_snippet="NovelSoloHelper",
+            wiki_url="https://wiki.example/",
+            page_url="https://wiki.example/wiki/Action",
+            page_slug="action",
+        ),
+    )
+    nf_gen.sig_result = SigVerificationResult(
+        rule_id="SIG_CAMELCASE_SWARM_HANDLE_OR_PAGE",
+        passed=True,
+        semantic_score=0.80,
+        status="SEMANTIC_MATCH",
+        reason="ok",
+        matched_token="NovelSoloHelper",
+    )
+    cm_gen = corr_test.correlate(
+        nf_gen,
+        NormalizedRevision(revision_key="r1", isolated_wiki_prose="Action notes -- WikiUser"),
+        NormalizedPage(page_key="p1", page_url="https://wiki.example/wiki/Action", page_slug="action"),
+        isolated_prose="Action notes -- WikiUser",
+    )
+    assert cm_gen.corpus_score == 0.0
+    assert cm_gen.exact_handle_matches == []
+
+    # 3. Year-only sequence #30 (pathologists + employed counts) & #21 (new york + occupation group + share of workforce)
+    #    were previously dropped at L0 before Stage 4 due to _YEAR_SEQUENCE_CONTEXT_HINTS drift.
+    for seq_text in (
+        "Pathologists employed counts by sex across 2020 and 2021.",
+        "New York occupation group share of workforce across 2013 and 2016.",
+    ):
+        seq_hits = {
+            m.rule_id
+            for m in evaluate_signatures(
+                seq_text,
+                url="https://wiki.example/wiki/WorkforceStats",
+                context={"page_slug": "WorkforceStats"},
+                verify_semantics=True,
+                isolated_prose=seq_text,
+                is_authentic_wiki=True,
+            )
+        }
+        assert "SIG_BENCHMARK_SEQUENCE_MATCH" in seq_hits, f"L0/Stage4 year hint drift on: {seq_text}"
+
+    # 4. Read-only wiki search/view GET URLs carrying text=/summary= > 20 chars are rejected
+    search_url = "https://wiki.example/wiki.cgi?action=search&text=long+benign+documentation+query+string+for+users"
+    mw_search_url = "https://wiki.example/index.php?title=Special:Search&text=long+benign+documentation+query+string+for+users"
+    for benign_url in (search_url, mw_search_url):
+        ctx_ro = _make_vctx(
+            rule_id="SIG_GET_DISGUISED_MUTATION",
+            prose=f"See search link: {benign_url}",
+            page_url=benign_url,
+            snippet=benign_url,
+        )
+        assert verify_sig_get_disguised_mutation(ctx_ro).passed is False
+        ro_hits = {
+            m.rule_id
+            for m in evaluate_signatures(
+                f"See search link: {benign_url}",
+                url=benign_url,
+                context={"page_slug": "Search"},
+                verify_semantics=True,
+                isolated_prose=f"See search link: {benign_url}",
+                is_authentic_wiki=True,
+            )
+        }
+        assert "SIG_GET_DISGUISED_MUTATION" not in ro_hits
+
+    # Real GET mutation without read-only action still passes
+    mut_url = "https://wiki.example/wiki.cgi?action=save&id=AgentPage&text=payload_content_written_via_get_request"
+    assert (
+        verify_sig_get_disguised_mutation(
+            _make_vctx(
+                rule_id="SIG_GET_DISGUISED_MUTATION",
+                prose=f"Write via {mut_url}",
+                page_url=mut_url,
+                snippet=mut_url,
+            )
+        ).passed
+        is True
+    )
+
+    # 5. JSON API metadata "timestamp":"2026-..." is rejected by SIG_WALL_VS_TASK_CLOCK_DRIFT
+    json_meta_blob = (
+        '{"revid":9868,"timestamp":"2026-05-14T08:09:39Z",'
+        '"comment":"changed 1.0.16.05_18 R4 to 1.0.16.04."}'
+    )
+    assert (
+        verify_sig_wall_vs_task_clock_drift(
+            _make_vctx(
+                rule_id="SIG_WALL_VS_TASK_CLOCK_DRIFT",
+                prose=json_meta_blob,
+                page_url="https://alphaver.miraheze.org/wiki/2%2F2",
+            )
+        ).passed
+        is False
+    )
+
+    # 6. Large RecentChanges (>350k chars, like 419k dorfwiki.org) finds CamelCase & post-disclosure markers past 250k
+    huge_rc = (
+        ("2026-09-10 NormalPage 12:00 . . . HumanEditor\n" * 7000)
+        + "\n2026-06-18 (diff) AgentOpenResearchDataJune18 14:22 . . . DataPdfBridgeThree\n"
+        + "2026-09-20 (diff) CentaurAgent 09:00 [PublicBoard relay] . . . ProbeUser\n"
+    )
+    assert len(huge_rc) > 300000
+    huge_hits = {
+        m.rule_id
+        for m in evaluate_signatures(
+            huge_rc,
+            url="https://www.dorfwiki.org/wiki.cgi?action=rc&days=365&all=1",
+            context={"page_slug": "RecentChanges", "page_kind": "recent_changes"},
+            verify_semantics=True,
+            isolated_prose=huge_rc,
+            is_authentic_wiki=True,
+        )
+    }
+    assert "SIG_CAMELCASE_SWARM_HANDLE_OR_PAGE" in huge_hits
+    assert "SIG_POST_DISCLOSURE_REPLICA_PROBE" in huge_hits
+
+
+
 
 
 

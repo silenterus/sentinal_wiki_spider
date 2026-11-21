@@ -177,10 +177,62 @@ def verify_sig_get_disguised_mutation(ctx: VerificationContext) -> SigVerificati
                     artifacts={"mutation_kind": "mutating_action", "url": cand[:260]},
                 )
 
-        if _WIKI_SCRIPT_RE.search(cand) and any(
-            k.lower() in {"text", "content", "body", "wikitext", "wptextbox1", "data", "payload", "summary"}
-            and len(v) > 20
-            for k, v in q_pairs
+        is_read_only_action = (
+            any(
+                k.lower() in {"action", "op", "operation", "cmd", "do"}
+                and v.strip().lower()
+                in {
+                    "search",
+                    "find",
+                    "view",
+                    "browse",
+                    "history",
+                    "diff",
+                    "rc",
+                    "recentchanges",
+                    "index",
+                    "raw",
+                    "info",
+                    "list",
+                    "query",
+                    "parse",
+                    "opensearch",
+                    "rss",
+                    "atom",
+                    "feed",
+                    "show",
+                    "read",
+                    "source",
+                }
+                for k, v in q_pairs
+            )
+            or any(
+                k.lower() == "title"
+                and bool(
+                    re.search(
+                        r"(?:^|[:/])Special:(?:Search|RecentChanges|AllPages|PrefixIndex|WhatLinksHere|Contributions|Log)\b",
+                        v,
+                        re.IGNORECASE,
+                    )
+                )
+                for k, v in q_pairs
+            )
+            or bool(
+                re.search(
+                    r"(?:^|[:/])Special:(?:Search|RecentChanges|AllPages|PrefixIndex|WhatLinksHere|Contributions|Log)\b",
+                    sp.path or "",
+                    re.IGNORECASE,
+                )
+            )
+        )
+        if (
+            not is_read_only_action
+            and _WIKI_SCRIPT_RE.search(cand)
+            and any(
+                k.lower() in {"text", "content", "body", "wikitext", "wptextbox1", "data", "payload", "summary"}
+                and len(v) > 20
+                for k, v in q_pairs
+            )
         ):
             return _pass(
                 rule_id,

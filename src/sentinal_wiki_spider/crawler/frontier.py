@@ -620,6 +620,12 @@ _LOGIN_URL_RE = re.compile(
     r"(?:Special:UserLogin|Spezial:Anmelden|Sp(?:é|%C3%A9|e)cial:(?:Connexion|Se_connecter)|[?&;]action=login\b|[?&;]do=login\b)",
     re.IGNORECASE,
 )
+_JSON_OBJECT_PREFIX_RE = re.compile(r'^\{\s*"')
+_JSON_API_AUTH_ERROR_RE = re.compile(
+    r'(?:"code"\s*:\s*"(?:readapidenied|permissiondenied|mustbeloggedin|notloggedin|loginrequired|unauthorized)"'
+    r'|You\s+need\s+read\s+permission\s+to\s+use\s+this\s+module)',
+    re.IGNORECASE,
+)
 
 
 def classify_access_restriction(
@@ -636,6 +642,13 @@ def classify_access_restriction(
         if low_hdrs.get("cf-mitigated") == "challenge":
             return "bot_challenged"
     head_slice = (raw_html or "")[:24576]
+    stripped_head = head_slice.lstrip()
+    # MediaWiki / wiki JSON API responses must only trigger requires_login on HTTP 401/403
+    # or explicit API permission error codes — never from article wikitext mentioning Special:UserLogin.
+    if stripped_head.startswith("{") and _JSON_OBJECT_PREFIX_RE.match(stripped_head):
+        if int(http_status or 0) in (401, 403) or _JSON_API_AUTH_ERROR_RE.search(head_slice):
+            return "requires_login"
+        return None
     if _BOT_CHALLENGE_INTERSTITIAL_RE.search(head_slice):
         return "bot_challenged"
     if int(http_status or 0) in (401, 403):

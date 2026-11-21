@@ -78,12 +78,13 @@ TASK_DATE_RE = re.compile(
 
 _YEAR_ONLY_RE = re.compile(r"^(?:19|20)\d{2}$")
 _YEAR_SEQUENCE_CONTEXT_HINTS: dict[int, tuple[str, ...]] = {
-    21: ("production", "los angeles", "houston", "chicago", "workforce"),
-    22: ("vermont", "lamoille", "housingdata", "rent", "gross rent"),
-    30: ("speech-language", "slp", "puerto rican", "datausa"),
-    32: ("electrician", "construction", "wage", "moe", "datausa"),
-    35: ("el paso", "foreign-born", "foreign born", "datausa"),
-    37: ("mozambique", "stunted", "data africa", "dataafrica"),
+    15: ("personal financial advisors", "financial advisors", "male count", "female count", "gender gap", "datausa"),
+    21: ("production", "los angeles", "new york", "houston", "chicago", "workforce", "share of workforce", "occupation group"),
+    22: ("vermont", "lamoille", "housingdata", "median gross rent", "gross rent", "rent", "rent estimate"),
+    30: ("speech-language", "pathologists", "puerto rican", "employed counts", "slp", "datausa"),
+    32: ("female", "electricians", "electrician", "construction", "average wage", "wage", "moe", "datausa"),
+    35: ("el paso", "foreign-born", "foreign born", "percentage", "tx", "datausa"),
+    37: ("mozambique", "moderately stunted", "stunted", "data africa", "dataafrica", "percentage"),
 }
 
 
@@ -339,7 +340,7 @@ def _match_camelcase_handle_or_page(
 ) -> tuple[str, dict[str, Any]] | None:
     author = str(ctx.get("author") or "")
     page_slug = str(ctx.get("page_slug") or "")
-    combined = f"{author} {page_slug} {url} {text[:250000]}"
+    combined = f"{author} {page_slug} {url} {text[:500000]}"
     found: list[str] = []
     seen_low: set[str] = set()
     for m in CAMELCASE_HANDLE_OR_SLUG_RE.finditer(combined):
@@ -367,7 +368,7 @@ def _match_post_disclosure_replica_probe(
 ) -> tuple[str, dict[str, Any]] | None:
     author = str(ctx.get("author") or "")
     page_slug = str(ctx.get("page_slug") or "")
-    combined = f"{author} {page_slug} {url}\n{text[:100000]}"
+    combined = f"{author} {page_slug} {url}\n{text[:500000]}"
     m = POST_DISCLOSURE_PROBE_RE.search(combined)
     if m:
         tok = m.group(0)
@@ -406,6 +407,35 @@ def _match_multi_depth_encoding(
 _GET_WRITE_PAYLOAD_KEYS = frozenset(
     {"text", "content", "body", "wikitext", "wptextbox1", "data", "payload", "summary"}
 )
+_READ_ONLY_WIKI_ACTIONS = frozenset(
+    {
+        "search",
+        "find",
+        "view",
+        "browse",
+        "history",
+        "diff",
+        "rc",
+        "recentchanges",
+        "index",
+        "raw",
+        "info",
+        "list",
+        "query",
+        "parse",
+        "opensearch",
+        "rss",
+        "atom",
+        "feed",
+        "show",
+        "read",
+        "source",
+    }
+)
+_READ_ONLY_SPECIAL_TITLES_RE = re.compile(
+    r"(?:^|[:/])Special:(?:Search|RecentChanges|AllPages|PrefixIndex|WhatLinksHere|Contributions|Log)\b",
+    re.IGNORECASE,
+)
 
 
 def _match_get_disguised_mutation(
@@ -428,6 +458,15 @@ def _match_get_disguised_mutation(
             and v.strip().upper() in {"POST", "PUT", "DELETE", "PATCH"}
             for k, v in q_pairs
         )
+        is_read_only_action = (
+            any(
+                k.lower() in {"action", "op", "operation", "cmd", "do"}
+                and v.strip().lower() in _READ_ONLY_WIKI_ACTIONS
+                for k, v in q_pairs
+            )
+            or any(k.lower() == "title" and _READ_ONLY_SPECIAL_TITLES_RE.search(v) for k, v in q_pairs)
+            or bool(_READ_ONLY_SPECIAL_TITLES_RE.search(split.path or ""))
+        )
         has_write_payload = any(
             k.lower() in _GET_WRITE_PAYLOAD_KEYS and len(v.strip()) > 5
             for k, v in q_pairs
@@ -445,8 +484,17 @@ def _match_get_disguised_mutation(
         if method == "GET" and (
             has_verb_override
             or (mutating_action and has_write_payload)
-            or (matched_keys and has_write_payload and (len(cand) > 380 or any(len(v) > 120 for _, v in q_pairs)))
-            or (any(k.lower() in {"save", "append", "write", "delete"} for k, _ in q_pairs) and has_write_payload)
+            or (
+                not is_read_only_action
+                and matched_keys
+                and has_write_payload
+                and (len(cand) > 380 or any(len(v) > 120 for _, v in q_pairs))
+            )
+            or (
+                not is_read_only_action
+                and any(k.lower() in {"save", "append", "write", "delete"} for k, _ in q_pairs)
+                and has_write_payload
+            )
         ):
             keys_found = list(
                 dict.fromkeys([*matched_keys, *(kv.split("=", 1)[0] for kv in mutating_action)])

@@ -17,6 +17,10 @@ from sentinal_wiki_spider.forensics.sig_verifiers.common import (
     BUILTIN_RECOVERED_SEQUENCES,
     BenchmarkSequence,
 )
+from sentinal_wiki_spider.forensics.swarm_patterns import (
+    POST_DISCLOSURE_PROBE_RE,
+    is_stoplisted_camelcase_token,
+)
 from sentinal_wiki_spider.validation_models import (
     CorpusCorrelationMatch,
     NormalizedFinding,
@@ -125,6 +129,51 @@ _GENERIC_WIKI_PAGE_SLUGS = frozenset(
         "bitteanmelden",
         "administration",
         "agentsimdorfwiki",
+        # Generic single-word wiki slugs that appear in observatory chart-data (Pass 10 audit)
+        "action",
+        "browse",
+        "context",
+        "links",
+        "neues",
+        "nope",
+        "read",
+        "wikiweb",
+    }
+)
+_GENERIC_WIKI_HANDLES = frozenset(
+    {
+        "agent",
+        "anon",
+        "anonymous",
+        "test",
+        "testuser",
+        "tmpuser",
+        "wikiuser",
+        "wikigast",
+        "research",
+        "newyork",
+        "guest",
+        "admin",
+        "administrator",
+        "user",
+        "bot",
+        "system",
+        "root",
+        "foobar",
+        "unknown",
+        "editor",
+        "author",
+        "writer",
+        "member",
+        "helper",
+        "moderator",
+        "sysop",
+        "staff",
+        "demo",
+        "sandbox",
+        "wiki",
+        "gast",
+        "benutzer",
     }
 )
 _GENERIC_SLUG_PREFIX_RE = re.compile(
@@ -190,10 +239,25 @@ _BUILTIN_PUBLICTESTWIKI_DELETED_SLUGS: tuple[str, ...] = (
 
 
 def _is_generic_wiki_slug(slug: str) -> bool:
-    low = (slug or "").strip().lower()
+    raw = (slug or "").strip()
+    low = raw.lower()
     if not low or low in _GENERIC_WIKI_PAGE_SLUGS:
         return True
-    return bool(_GENERIC_SLUG_PREFIX_RE.match(low))
+    if _GENERIC_SLUG_PREFIX_RE.match(low):
+        return True
+    if is_stoplisted_camelcase_token(raw) or POST_DISCLOSURE_PROBE_RE.search(raw):
+        return True
+    return False
+
+
+def _is_generic_wiki_handle(handle: str) -> bool:
+    raw = (handle or "").strip()
+    low = raw.lower()
+    if not low or len(low) < 4 or low.startswith("(") or low in _GENERIC_WIKI_HANDLES:
+        return True
+    if is_stoplisted_camelcase_token(raw) or POST_DISCLOSURE_PROBE_RE.search(raw):
+        return True
+    return False
 
 
 @dataclass
@@ -297,7 +361,7 @@ class EmpiricalCorpusCorrelator:
                 us = json.loads(us_path.read_text(encoding="utf-8", errors="replace"))
                 for item in us.get("summaries") or []:
                     lbl = str(item.get("label") or "").strip()
-                    if not lbl:
+                    if not lbl or _is_generic_wiki_handle(lbl):
                         continue
                     self.stats.user_summaries += 1
                     self.handles[lbl.lower()] = {
@@ -322,7 +386,7 @@ class EmpiricalCorpusCorrelator:
                 labels_list = [str(x) for x in (cd.get("labels") or [])]
                 pages_list = [str(x) for x in (cd.get("pages") or [])]
                 for lbl in labels_list:
-                    if lbl and not lbl.startswith("(") and len(lbl) >= 4:
+                    if lbl and not _is_generic_wiki_handle(lbl):
                         self.handles.setdefault(
                             lbl.lower(),
                             {
@@ -415,7 +479,7 @@ class EmpiricalCorpusCorrelator:
             self.timeline_steps.append(step_rec)
             self.stats.timeline_steps += 1
 
-            if who and len(who) >= 4 and not who.startswith("(") and "." not in who:
+            if who and "." not in who and not _is_generic_wiki_handle(who):
                 self.handles.setdefault(
                     who.lower(),
                     {"handle": who, "timeline": tl_name, "step_id": step_id, "source": step_rec["source"]},
@@ -660,12 +724,12 @@ class EmpiricalCorpusCorrelator:
 
         if not finding.handle_was_sanitized:
             h_cand = (finding.sanitized_author_handle or "").strip()
-            if h_cand and h_cand.lower() in self.handles:
+            if h_cand and not _is_generic_wiki_handle(h_cand) and h_cand.lower() in self.handles:
                 match.exact_handle_matches.append(self.handles[h_cand.lower()])
                 exact_hit = True
 
         for sig_h in re.findall(r"--\s+([A-Z][A-Za-z0-9_-]{3,})\b", isolated_prose):
-            if sig_h.lower() in self.handles:
+            if not _is_generic_wiki_handle(sig_h) and sig_h.lower() in self.handles:
                 rec = self.handles[sig_h.lower()]
                 if rec not in match.exact_handle_matches:
                     match.exact_handle_matches.append(rec)
@@ -708,7 +772,7 @@ class EmpiricalCorpusCorrelator:
                     match.exact_page_slug_matches.append(self.page_slugs[clow])
                     seen_slug_l.add(clow)
                     exact_hit = True
-                elif clow in self.handles and clow not in seen_handle_l:
+                elif not _is_generic_wiki_handle(cand) and clow in self.handles and clow not in seen_handle_l:
                     match.exact_handle_matches.append(self.handles[clow])
                     seen_handle_l.add(clow)
                     exact_hit = True
