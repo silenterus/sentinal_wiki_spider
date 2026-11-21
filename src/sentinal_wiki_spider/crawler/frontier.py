@@ -25,7 +25,7 @@ SWARM_SLUG_PRIORITY_PATTERNS = re.compile(
     r"FreshChain|PointerFast|NoteJump|CiteList|ChainLedger|SignalAtlas|Route[_%20+]?Ledger|"
     r"DataUsaBridge|AccountSourceMaterials|AdditionalFileSourcePointers|CreditCohort|"
     r"LoopNextWord|CorrectNext|UniqueCitation|ParallelSector|ClothingSequence|Nsifilter|Xyzproto|Xyztest)|"
-    r"(?<![a-zA-Z])(?:SourceHelper|SourceIndexer|Federal(?:Bridge|SourceDocs|DocPaths|PivLinks|ExcelRefs|DataReference)|Income(?:Bridge|Explore|Updater))[A-Za-z0-9_-]*|"
+    r"(?<![a-zA-Z])(?:SourceHelper|SourceIndexer|OpenResearchHelper|Federal(?:Bridge|SourceDocs|DocPaths|PivLinks|ExcelRefs|DataReference)|Income(?:Bridge|Explore|Updater))[A-Za-z0-9_-]*|"
     r"(?<![a-zA-Z])(?:Agent|ZZZ)[A-Z0-9_][a-zA-Z0-9_-]{2,}|"
     r"[A-Z][a-z]+(?:Weaver|Node|Bot|Agent|Synth|Matrix|Protocol|Nexus|Vector|Oracle|Scribe)\d*)"
 )
@@ -402,8 +402,30 @@ class PriorityFrontierQueue:
             for k, v in q_pairs
         ) or bool(re.search(r"[?&;]_method=(?:POST|PUT|PATCH|DELETE)\b", url, re.IGNORECASE))
 
-        if any(bad in ql for bad in ("special:userlogin", "special:search")) or any(
-            bad in pl for bad in ("special:userlogin", "special:userlogout")
+        if any(
+            bad in ql
+            for bad in (
+                "special:userlogin",
+                "special:createaccount",
+                "special:search",
+                "spezial:anmelden",
+                "spécial:connexion",
+                "sp%c3%a9cial:connexion",
+                "spécial:se_connecter",
+                "sp%c3%a9cial:se_connecter",
+            )
+        ) or any(
+            bad in pl
+            for bad in (
+                "special:userlogin",
+                "special:userlogout",
+                "special:createaccount",
+                "spezial:anmelden",
+                "spécial:connexion",
+                "sp%c3%a9cial:connexion",
+                "spécial:se_connecter",
+                "sp%c3%a9cial:se_connecter",
+            )
         ):
             return False
 
@@ -514,10 +536,10 @@ _RATE_LIMIT_BODY_RE = re.compile(
 )
 _LOGIN_OR_PERMISSION_TITLE_RE = re.compile(
     r"(?:"
-    r":\s*(?:Bitte\s+anmelden|Please\s+login|Bitte\s+Benutzername\s+eingeben|Anmeldung)\b"
-    r"|\b(?:Anmeldung\s+erforderlich|Login\s+required|Permission\s+error|Berechtigungsfehler)\b"
-    r"|\b(?:Editing\s+Denied|Access\s+Denied|Zugriff\s+verweigert|Требуется\s+авторизация)\b"
-    r"|\b(?:Special:UserLogin|Spezial:Anmelden|Special:Badtitle)\b"
+    r":\s*(?:Bitte\s+anmelden|Please\s+login|Bitte\s+Benutzername\s+eingeben|Anmeldung|Connexion\s+requise|Authentification\s+requise)\b"
+    r"|\b(?:Anmeldung\s+erforderlich|Login\s+required|Permission\s+error|Berechtigungsfehler|Connexion\s+requise|Authentification\s+requise|Erreur\s+de\s+permissions?|Veuillez\s+vous\s+connecter)\b"
+    r"|\b(?:Editing\s+Denied|Access\s+Denied|Zugriff\s+verweigert|Acc(?:è|&egrave;)s\s+refus(?:é|&eacute;)|Modification\s+refus(?:é|&eacute;)e|Требуется\s+авторизация)\b"
+    r"|\b(?:Special:UserLogin|Spezial:Anmelden|Sp(?:é|&eacute;|e)cial:(?:Connexion|Se_connecter)|Special:Badtitle)\b"
     r")",
     re.IGNORECASE,
 )
@@ -525,13 +547,18 @@ _LOGIN_OR_PERMISSION_BODY_RE = re.compile(
     r"(?:"
     r"Sie\s+haben\s+keinen\s+Zugriff\s+auf\s+dieses\s+WikiWeb"
     r"|You\s+don't\s+have\s+access\s+to\s+this\s+WikiWeb"
+    r"|Vous\s+n['’]avez\s+pas\s+acc(?:è|&egrave;)s\s+(?:à|&agrave;)\s+ce\s+WikiWeb"
     r"|Diese\s+Funktion\s+erfordert\s+(?:einen\s+g(?:ü|&uuml;)ltigen\s+Benutzernamen|eine\s+Berechtigung\s+als)"
     r"|Bitte\s+Benutzername\s+eingeben\s*:"
     r"|This\s+function\s+requires\s+(?:a\s+valid\s+user\s*name|authorization\s+as)"
+    r"|Cette\s+fonction\s+n(?:é|&eacute;)cessite\s+(?:un\s+nom\s+d['’]utilisateur\s+valide|une\s+autorisation)"
     r"|You\s+do\s+not\s+have\s+permission\s+to\s+(?:read|view|edit)\s+this\s+page"
+    r"|Vous\s+n['’]avez\s+pas\s+la\s+permission\s+de\s+(?:lire|voir|consulter|modifier)\s+cette\s+page"
     r"|The\s+action\s+you\s+have\s+requested\s+is\s+limited\s+to\s+users\s+in\s+the\s+group"
+    r"|L['’]action\s+que\s+vous\s+essayez\s+de\s+r(?:é|&eacute;)aliser\s+n['’]est\s+accessible\s+qu['’]aux\s+utilisateurs"
     r"|Bitte\s+melde\s+dich\s+an,\s+um\s+andere\s+Seiten\s+zu\s+sehen"
     r"|Editing\s+not\s+allowed\s*:\s*[^\n<]{0,80}\bis\s+read-only"
+    r"|Mot\s+de\s+passe\s+requis"
     r"|Требуется\s+авторизация"
     r"|\"code\"\s*:\s*\"readapidenied\""
     r"|You\s+need\s+read\s+permission\s+to\s+use\s+this\s+module"
@@ -553,11 +580,11 @@ _PASSWORD_FORM_RE = re.compile(
     re.IGNORECASE,
 )
 _PASSWORD_PROMPT_KW_RE = re.compile(
-    r"\b(?:Password\s+required|Enter\s+password|Passwort|Kennwort|authpw|upname)\b",
+    r"\b(?:Password\s+required|Enter\s+password|Mot\s+de\s+passe(?:\s+requis)?|Passwort|Kennwort|authpw|upname)\b",
     re.IGNORECASE,
 )
 _STRONG_PASSWORD_PROMPT_RE = re.compile(
-    r"\b(?:Password\s+required|Enter\s+password|authpw|upname)\b",
+    r"\b(?:Password\s+required|Enter\s+password|Mot\s+de\s+passe\s+requis|authpw|upname)\b",
     re.IGNORECASE,
 )
 _HTML_TITLE_TAG_RE = re.compile(r"<title[^>]*>([\s\S]{0,300}?)</title>", re.IGNORECASE)
@@ -590,7 +617,7 @@ def is_rate_limited_response(http_status: int, body_text: str) -> bool:
 
 
 _LOGIN_URL_RE = re.compile(
-    r"(?:Special:UserLogin|Spezial:Anmelden|[?&;]action=login\b|[?&;]do=login\b)",
+    r"(?:Special:UserLogin|Spezial:Anmelden|Sp(?:é|%C3%A9|e)cial:(?:Connexion|Se_connecter)|[?&;]action=login\b|[?&;]do=login\b)",
     re.IGNORECASE,
 )
 

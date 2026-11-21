@@ -28,7 +28,18 @@ _SEARCH_ONLY_INPUTS = {
     "orderby",
     "orderway",
     "submit_search",
+    "title",
+    "fulltext",
+    "go",
+    "profile",
+    "redirs",
+    "searchbutton",
+    "ns0",
 }
+_FORM_MUTATING_ACTION_RE = re.compile(
+    r"[?&;](?:action|do|op|operation)=(?:save|write|post|append|submit|create|delete|update)\b",
+    re.IGNORECASE,
+)
 _WIKI_SCRIPT_RE = re.compile(
     r"(?:wiki2?\.cgi|wiki\.pl|index\.php|doku\.php|pmwiki\.php|/wiki/)",
     re.IGNORECASE,
@@ -174,7 +185,7 @@ def inspect_url_and_forms_for_get_mutation(
         if f_method == "GET" and targets_wiki_script and (
             has_textarea
             or write_fields
-            or any(act in f_action.lower() for act in ("save", "write", "post", "append"))
+            or bool(_FORM_MUTATING_ACTION_RE.search(f_action))
         ):
             mutating_get_forms += 1
             if effective_method == "GET":

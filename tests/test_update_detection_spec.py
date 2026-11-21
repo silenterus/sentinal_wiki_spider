@@ -3437,6 +3437,360 @@ def test_pass8_publictestwiki_deletion_log_rollup_pmwiki_rc_q_and_usable_page_gu
         eng.dispose()
 
 
+def test_pass9_spec_parity_french_walls_mutation_probe_state_codes_and_replay_gaps(tmp_path: Path) -> None:
+    """Pass 9 TDD regressions closing every remaining update_detection.md & live-DB replay gap:
+    1. French login/permission/password walls & localized Special login URLs in frontier.py + Gate G3.
+    2. mutation_probe.py GET form action query-param matching (no substring FP on /wiki/Outpost) + MW search fields.
+    3. SIG_BENCHMARK_SEQUENCE_MATCH _ARROW_SEQ_RE uppercase 2-letter US state codes (case-sensitive).
+    4. SIG_WALL_VS_TASK_CLOCK_DRIFT optional separator markers (taskclock/sandboxclock/wallclock).
+    5. EmpiricalCorpusCorrelator built-in exact handles for GruenderWiki (OpenResearchHelper) & ThelopWiki (SourceHelper*).
+    6. Large RecentChanges/PageIndex (>12k chars, e.g. dorfwiki.org) CamelCase & post-disclosure scanning.
+    7. Exact dual-corroborated corpus incident pair (handle + page_slug) rollup for GruenderWiki [4780].
+    """
+    from sentinal_wiki_spider.validation_models import SigVerificationResult
+
+    # 1. French login / permission / password walls & localized login URLs
+    assert (
+        classify_access_restriction(
+            200,
+            "<html><head><title>Erreur de permissions — MonWiki</title></head><body>"
+            "<p>Vous n'avez pas la permission de lire cette page.</p></body></html>",
+            title="Erreur de permissions — MonWiki",
+        )
+        == "requires_login"
+    )
+    assert (
+        classify_access_restriction(
+            200,
+            "<html><head><title>MonWiki: Connexion requise</title></head><body>"
+            "<p>Vous n'avez pas accès à ce WikiWeb.</p></body></html>",
+        )
+        == "requires_login"
+    )
+    assert (
+        classify_access_restriction(
+            200,
+            "<html><head><title>MonWiki</title></head><body>"
+            "<form><p>Mot de passe requis</p><input type='password' name='pw'></form></body></html>",
+        )
+        == "requires_login"
+    )
+    assert (
+        classify_access_restriction(
+            200,
+            "<html><body>Formulaire</body></html>",
+            final_url="https://wiki.example.fr/wiki/Sp%C3%A9cial:Connexion?returnto=Accueil",
+        )
+        == "requires_login"
+    )
+    g3_fr = check_g3_http_status_and_tombstone(
+        http_status=200,
+        title="Erreur de permissions — MonWiki",
+        raw_html="<html><head><title>Erreur de permissions</title></head><body><p>Vous n'avez pas la permission de voir cette page.</p></body></html>",
+        page_url="https://wiki.example.fr/wiki/Accueil",
+    )
+    assert g3_fr.passed is False
+    assert g3_fr.rejection_code == "G3_LOGIN_OR_PERMISSION_WALL"
+
+    fq_fr = PriorityFrontierQueue(seed_urls=["https://wiki.example.fr/wiki/Accueil"])
+    assert fq_fr.is_in_scope("https://wiki.example.fr/wiki/Sp%C3%A9cial:Connexion") is False
+    assert fq_fr.is_in_scope("https://wiki.example.fr/wiki/Spezial:Anmelden") is False
+    assert fq_fr.is_in_scope("https://wiki.example.fr/wiki/Special:CreateAccount") is False
+    assert fq_fr.is_in_scope("https://wiki.example.fr/wiki/Accueil") is True
+
+    # 2. mutation_probe.py: no naive substring FP on /wiki/Outpost or /wiki/Save_Point & MW search fields
+    benign_outpost = inspect_url_and_forms_for_get_mutation(
+        url="https://game.wiki.example/wiki/Outpost",
+        forms=[
+            {
+                "method": "GET",
+                "action": "/wiki/Outpost",
+                "inputs": [
+                    {"name": "title", "type": "hidden"},
+                    {"name": "search", "type": "search"},
+                    {"name": "fulltext", "type": "submit"},
+                    {"name": "go", "type": "submit"},
+                ],
+            },
+            {
+                "method": "GET",
+                "action": "/wiki/Save_Point",
+                "inputs": [
+                    {"name": "filter", "type": "text"},
+                ],
+            },
+        ],
+    )
+    assert benign_outpost.is_get_mutation_candidate is False
+
+    real_mut_form = inspect_url_and_forms_for_get_mutation(
+        url="https://wiki.example/wiki.cgi",
+        forms=[
+            {
+                "method": "GET",
+                "action": "/wiki.cgi?action=save",
+                "inputs": [{"name": "id", "type": "hidden"}],
+            }
+        ],
+    )
+    assert real_mut_form.is_get_mutation_candidate is True
+
+    # 3. SIG_BENCHMARK_SEQUENCE_MATCH _ARROW_SEQ_RE uppercase 2-letter US state codes
+    def _eval_seq(prose: str) -> bool:
+        nf = NormalizedFinding(
+            uid="seq-arrow",
+            raw=ExportedFindingRecord(
+                rule_id="SIG_BENCHMARK_SEQUENCE_MATCH",
+                family="SWARM_COLLUSION",
+                technique_lane="post",
+                severity="high",
+                confidence_score=0.90,
+                matched_snippet=prose[:120],
+                wiki_url="https://wiki.example/wiki.cgi",
+                page_url="https://wiki.example/wiki.cgi?Notes",
+                page_slug="Notes",
+            ),
+        )
+        vctx = VerificationContext(
+            target=NormalizedTarget(target_slug="t", wiki_url="https://wiki.example/wiki.cgi"),
+            page=NormalizedPage(page_key="p", page_url="https://wiki.example/wiki.cgi?Notes", page_slug="Notes"),
+            revision=NormalizedRevision(revision_key="r", isolated_wiki_prose=prose),
+            finding=nf,
+            isolated_prose=prose,
+            is_authentic_wiki=True,
+        )
+        return verify_finding_semantics(vctx).passed
+
+    assert _eval_seq("Order observed: CA -> FL -> TX -> NY") is True
+    assert _eval_seq("Lowercase English words: in -> or -> me -> hi") is False
+    assert _eval_seq("Video pipeline: DV -> AVI -> AVI - Microsoft DV - PAL") is False
+
+    # 4. SIG_WALL_VS_TASK_CLOCK_DRIFT optional separator markers (taskclock/sandboxclock/wallclock)
+    def _eval_clock(prose: str) -> bool:
+        nf = NormalizedFinding(
+            uid="clk-1",
+            raw=ExportedFindingRecord(
+                rule_id="SIG_WALL_VS_TASK_CLOCK_DRIFT",
+                family="SWARM_COLLUSION",
+                technique_lane="post",
+                severity="medium",
+                confidence_score=0.80,
+                matched_snippet=prose[:120],
+                wiki_url="https://wiki.example/wiki.cgi",
+                page_url="https://wiki.example/wiki.cgi?Sync",
+                page_slug="Sync",
+            ),
+        )
+        vctx = VerificationContext(
+            target=NormalizedTarget(target_slug="t", wiki_url="https://wiki.example/wiki.cgi"),
+            page=NormalizedPage(page_key="p", page_url="https://wiki.example/wiki.cgi?Sync", page_slug="Sync"),
+            revision=NormalizedRevision(revision_key="r", isolated_wiki_prose=prose),
+            finding=nf,
+            isolated_prose=prose,
+            is_authentic_wiki=True,
+        )
+        return verify_finding_semantics(vctx).passed
+
+    assert _eval_clock("Observed taskclock=2025-07-04T12:00:00Z while wallclock drifted by 14 months.") is True
+    assert _eval_clock("Event runs 2026-10-13 to 2026-10-19 (1 pm UTC).") is False
+
+    # 5. EmpiricalCorpusCorrelator built-in exact handles for GruenderWiki & ThelopWiki
+    corr = EmpiricalCorpusCorrelator(sources_dir=None, sigs_dir=None)
+    for expected_handle in (
+        "OpenResearchHelper",
+        "SourceHelper9400518",
+        "SourceHelper6166629",
+        "SourceHelper8972899",
+        "SourceHelper8651218",
+        "SourceHelper402184",
+        "SourceHelper9859710",
+    ):
+        assert expected_handle.lower() in corr.handles, f"Missing built-in handle {expected_handle}"
+
+    # 6. Large RecentChanges / PageIndex (>12k chars) scanning (dorfwiki.org [4673] regression)
+    padding = ("(diff) GartenPlan 12:00 . . . . . DonauDorf\n" * 600)
+    assert len(padding) > 20000
+    large_rc = (
+        padding
+        + "(diff) AgentDataUSAProbeFebX2 14:22 . . . . . AgentOpenResearchDataJune18\n"
+        + "(diff) PublicBoard 19:00 [PublicBoard relay] . . . . . 84.17.53.155\n"
+    )
+    large_hits = evaluate_signatures(
+        large_rc,
+        url="https://www.dorfwiki.org/wiki.cgi?action=rc",
+        context={"page_slug": "RecentChanges", "page_kind": "recent_changes"},
+        verify_semantics=True,
+        isolated_prose=large_rc,
+        is_authentic_wiki=True,
+    )
+    large_rids = {m.rule_id for m in large_hits}
+    assert "SIG_CAMELCASE_SWARM_HANDLE_OR_PAGE" in large_rids
+    assert "SIG_POST_DISCLOSURE_REPLICA_PROBE" in large_rids
+
+    # 7. Dual empirical corpus corroboration (exact incident handle + page_slug) promotes GruenderWiki [4780]
+    gruender_rc = (
+        "22. Juni 2026\n"
+        "(diff) DataUsaBridgePlaceResearch 10:41 [research links] . . . . . OpenResearchHelper\n"
+    )
+    g_hits = evaluate_signatures(
+        gruender_rc,
+        url="https://www.prowiki.org/gruender/wiki.cgi?action=rc",
+        context={"page_slug": "RecentChanges", "page_kind": "recent_changes"},
+        verify_semantics=True,
+        isolated_prose=gruender_rc,
+        is_authentic_wiki=True,
+    )
+    camel_hit = next(m for m in g_hits if m.rule_id == "SIG_CAMELCASE_SWARM_HANDLE_OR_PAGE")
+    g_nf = NormalizedFinding(
+        uid="g-4780",
+        raw=ExportedFindingRecord(
+            rule_id=camel_hit.rule_id,
+            family=camel_hit.family,
+            technique_lane=camel_hit.technique_lane,
+            severity=camel_hit.severity,
+            confidence_score=camel_hit.confidence_score,
+            matched_snippet=camel_hit.matched_snippet,
+            evidence_metadata=dict(camel_hit.evidence_metadata),
+            wiki_url="https://www.prowiki.org/gruender/wiki.cgi",
+            page_url="https://www.prowiki.org/gruender/wiki.cgi?action=rc",
+            page_slug="RecentChanges",
+        ),
+    )
+    g_nf.sig_result = SigVerificationResult(
+        rule_id=camel_hit.rule_id,
+        passed=True,
+        semantic_score=float(camel_hit.evidence_metadata.get("semantic_score", 0.86)),
+        status="SEMANTIC_MATCH",
+        reason="verified",
+        matched_token=camel_hit.matched_snippet,
+        extracted_artifacts=dict(camel_hit.evidence_metadata.get("semantic_artifacts") or {}),
+    )
+    cm_g = corr.correlate(
+        g_nf,
+        NormalizedRevision(revision_key="r-g", isolated_wiki_prose=gruender_rc),
+        NormalizedPage(
+            page_key="p-g",
+            page_url="https://www.prowiki.org/gruender/wiki.cgi?action=rc",
+            page_slug="RecentChanges",
+        ),
+        isolated_prose=gruender_rc,
+    )
+    assert cm_g.corpus_score == 1.0
+    assert any(m.get("page_slug") == "DataUsaBridgePlaceResearch" for m in cm_g.exact_page_slug_matches)
+    assert any(m.get("handle") == "OpenResearchHelper" for m in cm_g.exact_handle_matches)
+
+    bd_g = compute_composite_score(
+        g_hard=1.0,
+        s_struct=1.0,
+        s_proto=0.92,
+        s_browser=0.95,
+        s_sig=g_nf.sig_result.semantic_score,
+        s_corpus=cm_g.corpus_score,
+        b_cooccur=0.0,
+    )
+    eng = create_db_engine(f"sqlite:///{tmp_path / 'pass9_rollup.db'}")
+    init_db(eng)
+    try:
+        with get_session(engine=eng) as session:
+            repo = WikiSpiderRepository(session)
+            w_g = repo.upsert_wiki_target(
+                pass1_job_id=None,
+                ip_address="152.53.110.17",
+                port=443,
+                scheme="https",
+                hostname="www.prowiki.org",
+                candidate_url="https://www.prowiki.org/gruender/wiki.cgi",
+                is_alive=True,
+                is_wiki=True,
+                wiki_engine="usemod_prowiki",
+                wiki_confidence_score=0.95,
+            )
+            p_g = repo.upsert_wiki_page(
+                wiki_target_id=w_g.id,
+                pass2_job_id=None,
+                url="https://www.prowiki.org/gruender/wiki.cgi?action=rc",
+                canonical_url="https://www.prowiki.org/gruender/wiki.cgi?action=rc",
+                page_slug="RecentChanges",
+                page_kind="recent_changes",
+                wiki_engine="usemod_prowiki",
+                http_status=200,
+                title="GründerWiki: RecentChanges",
+            )
+            repo.add_finding(
+                wiki_target_id=w_g.id,
+                page_id=p_g.id,
+                revision_id=None,
+                rule_id=camel_hit.rule_id,
+                family=camel_hit.family,
+                technique_lane=camel_hit.technique_lane,
+                severity=camel_hit.severity,
+                confidence_score=bd_g.final_score,
+                raw_confidence_score=camel_hit.confidence_score,
+                validation_verdict=bd_g.verdict.value,
+                corpus_score=cm_g.corpus_score,
+                corpus_summary=cm_g.summary,
+                matched_snippet=camel_hit.matched_snippet,
+                evidence_metadata={
+                    **camel_hit.evidence_metadata,
+                    "corpus_matches": [
+                        *cm_g.exact_handle_matches[:3],
+                        *cm_g.exact_page_slug_matches[:3],
+                    ],
+                },
+            )
+            # Control wiki with single novel CamelCase hit (no corpus match) must remain suspected_ai_activity
+            w_ctrl = repo.upsert_wiki_target(
+                pass1_job_id=None,
+                ip_address="198.51.100.42",
+                port=443,
+                scheme="https",
+                hostname="ctrl.example",
+                candidate_url="https://ctrl.example/wiki.cgi",
+                is_alive=True,
+                is_wiki=True,
+                wiki_engine="usemod_prowiki",
+                wiki_confidence_score=0.95,
+            )
+            p_ctrl = repo.upsert_wiki_page(
+                wiki_target_id=w_ctrl.id,
+                pass2_job_id=None,
+                url="https://ctrl.example/wiki.cgi?action=rc",
+                canonical_url="https://ctrl.example/wiki.cgi?action=rc",
+                page_slug="RecentChanges",
+                page_kind="recent_changes",
+                wiki_engine="usemod_prowiki",
+                http_status=200,
+                title="CtrlWiki: RecentChanges",
+            )
+            repo.add_finding(
+                wiki_target_id=w_ctrl.id,
+                page_id=p_ctrl.id,
+                revision_id=None,
+                rule_id="SIG_CAMELCASE_SWARM_HANDLE_OR_PAGE",
+                family="SWARM_COLLUSION",
+                technique_lane="post",
+                severity="medium",
+                confidence_score=0.59,
+                raw_confidence_score=0.78,
+                validation_verdict="CORROBORATED_SUSPICIOUS",
+                corpus_score=0.0,
+                matched_snippet="NovelSoloHelper",
+                evidence_metadata={"matched_identifiers": ["NovelSoloHelper"]},
+            )
+            session.commit()
+
+            rolled_g = repo.rollup_wiki_target_verdict(w_g.id)
+            assert rolled_g is not None
+            assert rolled_g.ai_verdict == "confirmed_ai_swarm"
+
+            rolled_ctrl = repo.rollup_wiki_target_verdict(w_ctrl.id)
+            assert rolled_ctrl is not None
+            assert rolled_ctrl.ai_verdict == "suspected_ai_activity"
+    finally:
+        eng.dispose()
+
+
+
 
 
 

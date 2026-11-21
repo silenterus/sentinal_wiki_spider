@@ -1199,18 +1199,18 @@ async def _crawl_single_wiki_async(
     extractor = AsyncWikiPageExtractor(client)
     worker_count = max(1, min(int(config.concurrency), config.max_pages_per_wiki))
 
-    pages_crawled = 0
-    usable_pages_crawled = 0
-    revs_extracted = 0
-    findings_created = 0
-    rejected_findings_total = 0
+    pages_crawled: int = 0
+    usable_pages_crawled: int = 0
+    revs_extracted: int = 0
+    findings_created: int = 0
+    rejected_findings_total: int = 0
     gate_rejections: Counter[str] = Counter(wiki.gate_rejection_counts_json or {})
-    rate_limited_pages = 0
-    error_pages = 0
-    page_processing_errors = 0
-    login_walled_pages = 0
-    diff_only_login_walled_pages = 0
-    bot_challenged_pages = 0
+    rate_limited_pages: int = 0
+    error_pages: int = 0
+    page_processing_errors: int = 0
+    login_walled_pages: int = 0
+    diff_only_login_walled_pages: int = 0
+    bot_challenged_pages: int = 0
     landing_login_walled = False
     primary_index_usable = False
     unredacted_rc_events_by_url: dict[str, list[StructuralEditEvent]] = {}
@@ -2621,9 +2621,9 @@ async def _crawl_single_wiki_async(
             )
             if updated_wiki is not None:
                 updated_wiki.gate_rejection_counts_json = dict(gate_rejections)
-                total_attempted = usable_pages_crawled + login_walled_pages + bot_challenged_pages
+                total_attempted: int = usable_pages_crawled + login_walled_pages + bot_challenged_pages
                 if (updated_wiki.findings_count or 0) == 0 and total_attempted > 0:
-                    if bot_challenged_pages > 0 and (bot_challenged_pages / total_attempted) >= 0.50:
+                    if bot_challenged_pages > 0 and (bot_challenged_pages * 2) >= total_attempted:
                         updated_wiki.pass2_status = "bot_challenged"
                         updated_wiki.ai_verdict = "bot_challenged"
                         updated_wiki.ai_activity_score = 0.0
@@ -2633,7 +2633,7 @@ async def _crawl_single_wiki_async(
                             f"({bot_challenged_pages}/{total_attempted} pages)"
                         )[:512]
                     elif (
-                        (login_walled_pages > 0 and (login_walled_pages / total_attempted) >= 0.50)
+                        (login_walled_pages > 0 and (login_walled_pages * 2) >= total_attempted)
                         or (landing_login_walled and not primary_index_usable)
                     ):
                         updated_wiki.pass2_status = "requires_login"

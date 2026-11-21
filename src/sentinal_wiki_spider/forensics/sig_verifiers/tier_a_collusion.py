@@ -168,6 +168,16 @@ _KNOWN_SEQ_ENTITIES_LOWER = frozenset(
     for r in seq.rounds
     if r.strip() and r.strip().lower() != "other" and not _YEAR_ONLY_RE.match(r.strip())
 )
+_US_STATE_CODES_UPPER = frozenset(
+    {
+        "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "FL", "GA",
+        "HI", "ID", "IL", "IN", "IA", "KS", "KY", "LA", "ME", "MD",
+        "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ",
+        "NM", "NY", "NC", "ND", "OH", "OK", "OR", "PA", "RI", "SC",
+        "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY",
+        "DC",
+    }
+)
 _ARROW_BENCHMARK_CTX_RE = re.compile(
     r"(?:\b[RQ][1-7]\b|\bround\b|\bcohort\b|\bprompt\b|\bbenchmark\b|\bdatausa\b|\boecd\b|\bihme\b|Now,\s*do\s+the\s+same\s+for|fast-follow|STATE5-|\bpredicts\b|\bsequence\b|\bshuffle\b|\bseed\b)",
     re.IGNORECASE,
@@ -192,9 +202,9 @@ _DELIM_ALT_RE = re.compile(
 _TASK_DATE_RE = re.compile(r"\b(202[3-9]-\d{2}-\d{2})(?:[T\s](\d{2}:\d{2}:\d{2})Z?)?\b")
 _SIGNOFF_DATE_RE = re.compile(r"--\s+[A-Z][A-Za-z0-9_-]{2,}\s+202[3-9]-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z?")
 _TASK_CLOCK_MARKER_RE = re.compile(
-    r"(?:\btask[-_\s]+(?:clock|date|time|start|cutoff|deadline|due)\b"
-    r"|\b(?:sandbox|container)[-_\s]+(?:clock|utc|time)\b"
-    r"|\bwall[-_\s]+clock\b"
+    r"(?:\btask[-_\s]?(?:clock|date|time|start|cutoff|deadline|due)\b"
+    r"|\b(?:sandbox|container)[-_\s]?(?:clock|utc|time)\b"
+    r"|\bwall[-_\s]?clock\b"
     r"|\bdue\s+at\b"
     r"|\bdeadline\s*[:=]\s*202[3-9]\b"
     r"|\b(?:scaffold|cutoff|horizon|cohort|fast-follow|zero-context|clock\.wait)\b"
@@ -527,7 +537,11 @@ def verify_sig_benchmark_sequence_match(ctx: VerificationContext) -> SigVerifica
         if seg_words & _UI_BREADCRUMB_WORDS:
             continue
         win = prose[max(0, arrow_m.start() - 250) : min(len(prose), arrow_m.end() + 250)]
-        known_entity_count = sum(1 for seg in segments if seg.lower() in _KNOWN_SEQ_ENTITIES_LOWER)
+        known_entity_count = sum(
+            1
+            for seg in segments
+            if seg.lower() in _KNOWN_SEQ_ENTITIES_LOWER or seg in _US_STATE_CODES_UPPER
+        )
         has_bench_ctx = bool(_ARROW_BENCHMARK_CTX_RE.search(win))
         if known_entity_count >= 2 or has_bench_ctx:
             return _pass(
@@ -578,7 +592,7 @@ def verify_sig_camelcase_swarm_handle_or_page(ctx: VerificationContext) -> SigVe
             return ids
         return [tok for tok in ids if tok.lower() not in js_declared_helpers]
 
-    all_ids = _filter_js_declared(_find_non_stoplisted_camelcases(f"{author} {slug} {prose[:12000]}", limit=25))
+    all_ids = _filter_js_declared(_find_non_stoplisted_camelcases(f"{author} {slug} {prose[:250000]}", limit=25))
 
     for surface_name, val in (("author_handle", author), ("page_slug", slug)):
         surface_ids = _filter_js_declared(_find_non_stoplisted_camelcases(val, limit=5))
@@ -612,7 +626,7 @@ def verify_sig_camelcase_swarm_handle_or_page(ctx: VerificationContext) -> SigVe
                 },
             )
 
-    prose_ids = _filter_js_declared(_find_non_stoplisted_camelcases(prose[:12000], limit=25))
+    prose_ids = _filter_js_declared(_find_non_stoplisted_camelcases(prose[:250000], limit=25))
     if prose_ids and (ctx.is_authentic_wiki or not ctx.is_non_wiki_app):
         tok_prose = prose_ids[0]
         prose_score = 0.92 if len(prose_ids) >= 3 else 0.86

@@ -339,7 +339,7 @@ def _match_camelcase_handle_or_page(
 ) -> tuple[str, dict[str, Any]] | None:
     author = str(ctx.get("author") or "")
     page_slug = str(ctx.get("page_slug") or "")
-    combined = f"{author} {page_slug} {url} {text[:8000]}"
+    combined = f"{author} {page_slug} {url} {text[:250000]}"
     found: list[str] = []
     seen_low: set[str] = set()
     for m in CAMELCASE_HANDLE_OR_SLUG_RE.finditer(combined):
@@ -367,7 +367,7 @@ def _match_post_disclosure_replica_probe(
 ) -> tuple[str, dict[str, Any]] | None:
     author = str(ctx.get("author") or "")
     page_slug = str(ctx.get("page_slug") or "")
-    combined = f"{author} {page_slug} {url}\n{text[:4000]}"
+    combined = f"{author} {page_slug} {url}\n{text[:100000]}"
     m = POST_DISCLOSURE_PROBE_RE.search(combined)
     if m:
         tok = m.group(0)

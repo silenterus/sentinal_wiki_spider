@@ -1186,12 +1186,21 @@ class WikiSpiderRepository:
         has_high_or_crit = any(f.severity in ("high", "critical") for f in non_probe_findings)
 
         distinct_camel_ids: set[str] = set()
+        corpus_handle_hits: set[str] = set()
+        corpus_slug_hits: set[str] = set()
         for f in non_probe_findings:
+            em = f.evidence_metadata_json or {}
+            if float(getattr(f, "corpus_score", 0.0) or 0.0) >= 0.95:
+                for cm_entry in em.get("corpus_matches") or ():
+                    if isinstance(cm_entry, dict):
+                        if cm_entry.get("handle"):
+                            corpus_handle_hits.add(str(cm_entry["handle"]).strip().lower())
+                        if cm_entry.get("page_slug"):
+                            corpus_slug_hits.add(str(cm_entry["page_slug"]).strip().lower())
             if f.rule_id == "SIG_CAMELCASE_SWARM_HANDLE_OR_PAGE" and (f.validation_verdict or "") in (
                 "VERIFIED_TRUE_POSITIVE",
                 "CORROBORATED_SUSPICIOUS",
             ):
-                em = f.evidence_metadata_json or {}
                 multi_ids = em.get("matched_identifiers") or (em.get("semantic_artifacts") or {}).get("matched_identifiers")
                 if isinstance(multi_ids, list):
                     for mid in multi_ids:
@@ -1206,6 +1215,7 @@ class WikiSpiderRepository:
                 ).strip().lower()
                 if ident:
                     distinct_camel_ids.add(ident)
+        has_dual_corpus_corroboration = bool(corpus_handle_hits and corpus_slug_hits)
 
         is_rejected_non_wiki = (
             wiki.ai_verdict == "rejected_non_wiki"
@@ -1235,6 +1245,7 @@ class WikiSpiderRepository:
                 or has_high_or_crit
                 or len(non_probe_unique_rules) >= 2
                 or len(distinct_camel_ids) >= 3
+                or has_dual_corpus_corroboration
             ):
                 ai_score = round(
                     min(1.0, max_conf + multi_rule_bonus + cohort_bonus + struct_boost),
@@ -1262,6 +1273,7 @@ class WikiSpiderRepository:
                 or (has_multi_signal and ai_score >= 0.75)
                 or has_multi_camel_cohort
                 or has_structural_corroboration
+                or (has_dual_corpus_corroboration and ai_score >= 0.75)
             ):
                 verdict = "confirmed_ai_swarm"
             elif ai_score >= 0.25 or non_probe_findings:
