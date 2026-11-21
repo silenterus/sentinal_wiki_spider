@@ -552,20 +552,23 @@ return ((wikiEngine) => {
       return true;
     }
     if (tag === "TD") {
-      const align = String(el.getAttribute("align") || "").trim().toLowerCase();
-      if (align === "right") return true;
-      const wAttr = String(el.getAttribute("width") || (el.style && el.style.width) || "").trim().toLowerCase();
-      if (wAttr) {
-        const pxMatch = wAttr.match(/^(\d+(?:\.\d+)?)\s*(?:px)?$/);
-        if (pxMatch && parseFloat(pxMatch[1]) <= 180) return true;
-        const pctMatch = wAttr.match(/^(\d+(?:\.\d+)?)\s*%$/);
-        if (pctMatch && parseFloat(pctMatch[1]) <= 25) return true;
-      }
       const nestedTds = el.querySelectorAll ? el.querySelectorAll("td").length : 0;
       if (nestedTds >= 2) return false;
+      const valign = String(el.getAttribute("valign") || "").trim().toLowerCase();
+      const align = String(el.getAttribute("align") || "").trim().toLowerCase();
       const navCount = el.querySelectorAll("a.nav").length;
       const allLinks = el.querySelectorAll("a").length;
       if (navCount > 0 && navCount >= allLinks * 0.5) return true;
+      if (align === "right" && (valign === "top" || allLinks > 0)) return true;
+      if (valign === "top") {
+        const wAttr = String(el.getAttribute("width") || (el.style && el.style.width) || "").trim().toLowerCase();
+        if (wAttr) {
+          const pxMatch = wAttr.match(/^(\d+(?:\.\d+)?)\s*(?:px)?$/);
+          if (pxMatch && parseFloat(pxMatch[1]) <= 180) return true;
+          const pctMatch = wAttr.match(/^(\d+(?:\.\d+)?)\s*%$/);
+          if (pctMatch && parseFloat(pctMatch[1]) <= 25) return true;
+        }
+      }
     }
     const txt = String(el.textContent || "");
     if (txt.length <= 2400) {
@@ -636,9 +639,12 @@ return ((wikiEngine) => {
   for (const sel of candidates) {
     const el = document.querySelector(sel);
     if (el) {
-      matchedSelector = sel;
-      isolatedProse = cleanCloneText(el, shouldStripProWikiSidebars);
-      break;
+      const cleaned = cleanCloneText(el, shouldStripProWikiSidebars);
+      if (cleaned) {
+        matchedSelector = sel;
+        isolatedProse = cleaned;
+        break;
+      }
     }
   }
 
@@ -837,27 +843,29 @@ def _is_prowiki_sidebar_node(node: Any) -> bool:
     if tag == "td" and cls_id and _TD_LEFT_CLASS_ID_RE.search(cls_id):
         return True
     if tag == "td":
-        align = (attrs.get("align") or "").strip().lower()
-        if align == "right":
-            return True
-        w_val = (attrs.get("width") or "").strip()
-        if not w_val and attrs.get("style"):
-            m_sw = _STYLE_WIDTH_RE.search(str(attrs.get("style")))
-            if m_sw:
-                w_val = m_sw.group(1).strip()
-        if w_val:
-            m_px = _WIDTH_PX_RE.match(w_val)
-            if m_px and float(m_px.group(1)) <= 180.0:
-                return True
-            m_pct = _WIDTH_PCT_RE.match(w_val)
-            if m_pct and float(m_pct.group(1)) <= 25.0:
-                return True
         if len(node.css("td")) >= 2:
             return False
+        valign = (attrs.get("valign") or "").strip().lower()
+        align = (attrs.get("align") or "").strip().lower()
         nav_links = len(node.css("a.nav"))
         all_links = len(node.css("a"))
         if nav_links > 0 and nav_links >= all_links * 0.5:
             return True
+        if align == "right" and (valign == "top" or all_links > 0):
+            return True
+        if valign == "top":
+            w_val = (attrs.get("width") or "").strip()
+            if not w_val and attrs.get("style"):
+                m_sw = _STYLE_WIDTH_RE.search(str(attrs.get("style")))
+                if m_sw:
+                    w_val = m_sw.group(1).strip()
+            if w_val:
+                m_px = _WIDTH_PX_RE.match(w_val)
+                if m_px and float(m_px.group(1)) <= 180.0:
+                    return True
+                m_pct = _WIDTH_PCT_RE.match(w_val)
+                if m_pct and float(m_pct.group(1)) <= 25.0:
+                    return True
     txt = node.text(separator=" ", strip=True) or ""
     if len(txt) <= 2400:
         if tag == "div" and len(node.css("td")) >= 2:

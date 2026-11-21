@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
+from sentinal_wiki_spider.crawler.adapters.base import infer_wiki_page_kind
 from sentinal_wiki_spider.validation_models import (
     DecodedPayloadRecord,
     ExportedFindingRecord,
@@ -774,7 +775,7 @@ def normalize_findings_hierarchy(
                 page_id=rec.page_id,
                 page_url=rec.page_url or rec.wiki_url,
                 page_slug=rec.page_slug or "",
-                page_kind=rec.page_kind or "article",
+                page_kind=rec.page_kind or infer_wiki_page_kind(rec.page_url or rec.wiki_url, rec.page_slug or ""),
                 page_title=rec.page_title,
                 page_http_status=rec.page_http_status,
                 was_deleted_and_recreated=rec.was_deleted_and_recreated,

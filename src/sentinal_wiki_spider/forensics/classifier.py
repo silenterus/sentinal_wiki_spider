@@ -173,7 +173,15 @@ def score_and_classify_population(
     rc_score = min(1.0, len(rc_hits) * 0.18)
     ce_score = min(1.0, len(ce_hits) * 0.22)
 
-    for f in active_findings:
+    probe_findings = [
+        f
+        for f in active_findings
+        if f.rule_id == "SIG_POST_DISCLOSURE_REPLICA_PROBE"
+        or (f.evidence_metadata or {}).get("activity_epoch") == "post_disclosure_probe"
+    ]
+    non_probe_findings = [f for f in active_findings if f not in probe_findings]
+
+    for f in non_probe_findings:
         if f.family == "SWARM_COLLUSION":
             tq_score = min(1.0, max(tq_score, f.confidence_score))
         elif f.family == "RETRIEVAL_CACHE":
@@ -191,7 +199,10 @@ def score_and_classify_population(
         max(tq_score, rc_score, ce_score, max((f.confidence_score for f in active_findings), default=0.0)),
         4,
     )
-    dominant = resolve_dominant_population(tq_score, rc_score, ce_score, overall)
+    if probe_findings and not non_probe_findings and max(tq_score, rc_score, ce_score) < 0.35:
+        dominant = "post_disclosure_probe"
+    else:
+        dominant = resolve_dominant_population(tq_score, rc_score, ce_score, overall)
 
     return PopulationClassification(
         timed_quiz_score=round(tq_score, 4),

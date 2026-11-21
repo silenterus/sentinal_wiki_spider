@@ -8,6 +8,7 @@ import ipaddress
 import json
 import os
 import re
+import socket
 import threading
 from collections import Counter
 from collections.abc import Callable
@@ -1528,6 +1529,8 @@ async def _crawl_single_wiki_async(
                     page_row.screenshot_element_path = elem_p
 
             page_tq, page_rc, page_ce, page_comp = 0.0, 0.0, 0.0, 0.0
+            page_has_probe = False
+            page_has_non_probe = False
 
             for _rkind, rev_rec in grouped_revs:
                 norm_body, repaired_latin1, raw_sha256 = normalize_encoding(rev_rec.body_text)
@@ -1755,6 +1758,14 @@ async def _crawl_single_wiki_async(
                     page_ce = max(page_ce, pop_class.carrier_exfil_score)
                     max_kept_conf = max(f.confidence_score for f in kept_finding_matches)
                     page_comp = max(page_comp, max_kept_conf)
+                    for kf in kept_finding_matches:
+                        if (
+                            kf.rule_id == "SIG_POST_DISCLOSURE_REPLICA_PROBE"
+                            or (kf.evidence_metadata or {}).get("activity_epoch") == "post_disclosure_probe"
+                        ):
+                            page_has_probe = True
+                        else:
+                            page_has_non_probe = True
 
                 red_html = redact_text_with_audit(
                     snapshot.raw_html[:65536],
@@ -2078,12 +2089,24 @@ async def _crawl_single_wiki_async(
             page_row.retrieval_cache_score = max(float(page_row.retrieval_cache_score or 0.0), page_rc)
             page_row.carrier_exfil_score = max(float(page_row.carrier_exfil_score or 0.0), page_ce)
             page_row.composite_ai_score = max(float(page_row.composite_ai_score or 0.0), page_comp)
-            page_row.dominant_population = resolve_dominant_population(
-                page_row.timed_quiz_score,
-                page_row.retrieval_cache_score,
-                page_row.carrier_exfil_score,
-                page_row.composite_ai_score,
-            )
+            if (
+                page_has_probe
+                and not page_has_non_probe
+                and max(
+                    float(page_row.timed_quiz_score or 0.0),
+                    float(page_row.retrieval_cache_score or 0.0),
+                    float(page_row.carrier_exfil_score or 0.0),
+                )
+                < 0.35
+            ):
+                page_row.dominant_population = "post_disclosure_probe"
+            else:
+                page_row.dominant_population = resolve_dominant_population(
+                    page_row.timed_quiz_score,
+                    page_row.retrieval_cache_score,
+                    page_row.carrier_exfil_score,
+                    page_row.composite_ai_score,
+                )
 
             # Section 7.1(3): When api.php JSON / raw wikitext batch contains a Tier D trigger or carrier,
             # schedule Selenium verify_page() on the rendered article URL for visual/DOM corroboration.
@@ -2622,7 +2645,17 @@ async def _crawl_single_wiki_async(
             if updated_wiki is not None:
                 updated_wiki.gate_rejection_counts_json = dict(gate_rejections)
                 total_attempted: int = usable_pages_crawled + login_walled_pages + bot_challenged_pages
-                if (updated_wiki.findings_count or 0) == 0 and total_attempted > 0:
+                verified_tp_count = int(
+                    session.scalar(
+                        select(func.count(WikiFinding.id)).where(
+                            WikiFinding.wiki_target_id == updated_wiki.id,
+                            WikiFinding.validation_verdict == "VERIFIED_TRUE_POSITIVE",
+                            WikiFinding.rule_id != "SIG_POST_DISCLOSURE_REPLICA_PROBE",
+                        )
+                    )
+                    or 0
+                )
+                if verified_tp_count == 0 and total_attempted > 0:
                     if bot_challenged_pages > 0 and (bot_challenged_pages * 2) >= total_attempted:
                         updated_wiki.pass2_status = "bot_challenged"
                         updated_wiki.ai_verdict = "bot_challenged"
@@ -2675,6 +2708,64 @@ async def _crawl_single_wiki_async(
         raise
 
     return pages_crawled, revs_extracted, findings_created, rejected_findings_total, dict(gate_rejections), was_stopped
+
+
+_NON_RESOLVABLE_TEST_TLDS = (".example", ".invalid", ".test", ".localhost")
+
+
+async def _resolve_missing_target_ips_for_limiter(
+    targets: list[WikiTarget],
+    host_to_ip: dict[str, str],
+    *,
+    timeout_sec: float = 1.5,
+) -> dict[str, str]:
+    """Resolve missing backend IPs for direct `seed_urls` targets so shared-IP clusters share rate limits."""
+    unresolved: dict[str, list[WikiTarget]] = {}
+    for t_obj in targets:
+        t_ip = str(t_obj.ip_address or "").strip()
+        if t_ip and t_ip not in ("0.0.0.0", "::"):
+            continue
+        cand_host = (t_obj.hostname or safe_urlsplit(t_obj.candidate_url or "").hostname or "").strip().lower().strip("[]")
+        if not cand_host or cand_host in host_to_ip or is_loopback_host(cand_host):
+            continue
+        if cand_host.endswith(_NON_RESOLVABLE_TEST_TLDS):
+            continue
+        try:
+            ipaddress.ip_address(cand_host)
+            continue
+        except ValueError:
+            pass
+        unresolved.setdefault(cand_host, []).append(t_obj)
+
+    if not unresolved:
+        return host_to_ip
+
+    loop = asyncio.get_running_loop()
+
+    async def _lookup_one(host: str) -> tuple[str, str]:
+        try:
+            infos = await asyncio.wait_for(
+                loop.getaddrinfo(host, None, type=socket.SOCK_STREAM),
+                timeout=timeout_sec,
+            )
+            for _fam, _typ, _proto, _canon, sockaddr in infos:
+                if sockaddr and sockaddr[0]:
+                    return host, str(sockaddr[0]).strip()
+        except Exception:
+            pass
+        return host, ""
+
+    results = await asyncio.gather(*(_lookup_one(h) for h in unresolved), return_exceptions=False)
+    for host, resolved_ip in results:
+        if resolved_ip and resolved_ip not in ("0.0.0.0", "::") and not is_loopback_host(resolved_ip):
+            host_to_ip[host] = resolved_ip
+            bare = host.removeprefix("www.")
+            if bare and bare != host:
+                host_to_ip.setdefault(bare, resolved_ip)
+            for t_obj in unresolved.get(host) or ():
+                if not (t_obj.ip_address or "").strip():
+                    t_obj.ip_address = resolved_ip
+    return host_to_ip
 
 
 async def execute_pass2_crawl_async(
@@ -2889,6 +2980,8 @@ async def execute_pass2_crawl_async(
                 u_host = (safe_urlsplit(a_obj.candidate_url or "").hostname or "").lower()
                 if u_host:
                     host_to_ip[u_host] = a_obj.ip_address
+
+    await _resolve_missing_target_ips_for_limiter(targets, host_to_ip)
 
     host_limiter = HostRateLimiter(
         max_per_host=2,

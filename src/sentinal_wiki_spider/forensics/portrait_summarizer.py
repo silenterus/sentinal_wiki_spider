@@ -66,6 +66,10 @@ def classify_handle_role(
     is_camelcase: bool,
 ) -> str:
     """Classify observable wiki role from triggered SIG_* rules and population axis."""
+    if dominant_population == "post_disclosure_probe" or (
+        rules_triggered and rules_triggered == {"SIG_POST_DISCLOSURE_REPLICA_PROBE"}
+    ):
+        return "post_disclosure_probe"
     if "SIG_LAUNCHPAD_HUB_ROUTING" in rules_triggered or "SIG_DELIMITER_ENVELOPE" in rules_triggered:
         return "launchpad_coordinator"
     if "SIG_PRNG_SEED_CRACKING" in rules_triggered or "SIG_STATE5_SIGNAL_TOKEN" in rules_triggered:

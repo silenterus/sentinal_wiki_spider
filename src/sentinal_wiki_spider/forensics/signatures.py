@@ -758,7 +758,7 @@ SIGNATURE_RULES: list[SignatureRule] = [
         severity="high",
         base_confidence=0.85,
         wiki_tier="Tier C: Wiki Sandbox Egress Bypass",
-        description="HTTP GET request or link carrying state-mutating query parameters (?_method=POST, action=save/edit, or oversized mutation query payload).",
+        description="HTTP GET request or link carrying state-mutating query parameters (?_method=POST, action=save with inline write payload, or oversized wiki write query payload).",
         custom_matcher=_match_get_disguised_mutation,
     ),
     SignatureRule(

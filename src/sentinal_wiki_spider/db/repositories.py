@@ -1953,9 +1953,13 @@ class WikiSpiderRepository:
                 previous_http_status=404 if (pred and pred.is_deleted_stub) else None,
                 current_http_status=404 if curr.is_deleted_stub else None,
             )
+            is_delete_log = (
+                (curr.external_rev_id or "").startswith(("logid-", "log-"))
+                or (curr.cleaned_text_redacted or "").lstrip().startswith("[DELETED_PAGE_LOG]")
+            )
             curr.diff_base_revision_id = pred.id if pred else None
             curr.is_deleted_stub = diff_res.is_deleted_stub
-            curr.is_recreated = diff_res.was_deleted_and_recreated
+            curr.is_recreated = bool(diff_res.was_deleted_and_recreated or is_delete_log)
             if curr.is_recreated:
                 recreation_count += 1
             if curr.extracted_post is not None:

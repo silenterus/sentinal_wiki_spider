@@ -76,7 +76,7 @@ def _is_prowiki_surface(url: str, raw_html: str) -> bool:
     low_html = (raw_html or "")[:32768].lower()
     if "action=history" in low_html and "invalid command: action=history" not in low_html and "befehl: action=history" not in low_html:
         return False
-    if any(host in low_url for host in ("wikiservice.at", "prowiki.org")):
+    if any(host in low_url for host in ("wikiservice.at", "prowiki.org", "dorfwiki.org")):
         return True
     if any(
         tok in low_html

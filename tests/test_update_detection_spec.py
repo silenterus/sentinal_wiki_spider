@@ -3979,6 +3979,291 @@ def test_pass10_audit_fixes_json_access_wall_corpus_stoplist_year_hints_search_g
     assert "SIG_POST_DISCLOSURE_REPLICA_PROBE" in huge_hits
 
 
+def test_pass11_forensic_spec_parity_audit_fixes(tmp_path: Path) -> None:
+    """Pass 11 final forensic spec-parity audit fixes:
+    1. MediaWiki deletion-log revisions preserve is_recreated / was_deleted_and_recreated across refresh_page_revision_diffs.
+    2. ProWiki sidebar isolation preserves ordinary article data tables (<td width="120">, <td align="right">),
+       and DOM_WIKI_ISOLATION_JS continues past empty candidate containers.
+    3. mutation_probe.py rejects oversized read-only search GET URLs & non-wiki links while keeping real wiki GET mutations.
+    4. SIG_POST_DISCLOSURE_REPLICA_PROBE isolates population axis ('post_disclosure_probe') on classifier, WikiPage,
+       AgentHandleProfile, and portrait role without inflating timed_quiz_score.
+    5. Direct Pass 2 seed_urls resolve missing backend IPs so shared-IP clusters share HostRateLimiter buckets.
+    6. Login-walled wikis (>=50% login-walled, 0 VERIFIED_TRUE_POSITIVE findings) resolve to requires_login even when an
+       auxiliary public page has a post-disclosure probe or low-confidence finding.
+    7. Full 50 US state names pass _ARROW_SEQ_RE (Ohio -> Virginia -> Georgia); export_ingestor infers page_kind='page_index'.
+    8. dorfwiki.org is recognized as a ProWiki diff=4 surface in UseModProWikiAdapter.
+    """
+    import asyncio
+    import socket
+
+    import httpx
+
+    from sentinal_wiki_spider.crawler.adapters.usemod_prowiki import _is_prowiki_surface
+    from sentinal_wiki_spider.crawler.cdp_instrumentation import DOM_WIKI_ISOLATION_JS
+    from sentinal_wiki_spider.crawler.pass2_orchestrator import (
+        Pass2JobConfig,
+        _crawl_single_wiki_async,
+        _Pass2JobControl,
+        _resolve_missing_target_ips_for_limiter,
+    )
+    from sentinal_wiki_spider.db.models import WikiPage, WikiRevision
+    from sentinal_wiki_spider.forensics.classifier import score_and_classify_population
+    from sentinal_wiki_spider.forensics.export_ingestor import normalize_findings_hierarchy
+    from sentinal_wiki_spider.forensics.portrait_summarizer import classify_handle_role
+    from sentinal_wiki_spider.forensics.sig_verifiers.tier_a_collusion import (
+        verify_sig_benchmark_sequence_match,
+    )
+    from sentinal_wiki_spider.forensics.signatures import FindingMatch
+
+    # 1. MediaWiki deletion-log is_recreated / was_deleted_and_recreated survives refresh_page_revision_diffs
+    eng = create_db_engine(f"sqlite:///{tmp_path / 'pass11_audit.db'}")
+    init_db(eng)
+    try:
+        with get_session(engine=eng) as session:
+            repo = WikiSpiderRepository(session)
+            w_del = repo.upsert_wiki_target(
+                pass1_job_id=None,
+                ip_address="203.0.113.101",
+                port=443,
+                scheme="https",
+                hostname="ptw-del.example",
+                candidate_url="https://ptw-del.example/wiki/Main_Page",
+                is_alive=True,
+                is_wiki=True,
+                wiki_engine="mediawiki",
+                wiki_confidence_score=0.95,
+            )
+            pg_del = repo.upsert_wiki_page(
+                wiki_target_id=w_del.id,
+                pass2_job_id=None,
+                url="https://ptw-del.example/wiki/Template:Nsifilter2",
+                canonical_url="https://ptw-del.example/wiki/Template:Nsifilter2",
+                page_slug="Template:Nsifilter2",
+                page_kind="template",
+            )
+            rev_del = repo.add_revision_and_post(
+                page=pg_del,
+                sha256_raw="1" * 64,
+                raw_html_redacted="{}",
+                cleaned_text_redacted="[DELETED_PAGE_LOG] title=Template:Nsifilter2 user=Admin comment=Purged",
+                author_handle="Admin",
+                external_rev_id="logid-9001",
+                is_recreated=True,
+            )
+            repo.refresh_page_revision_diffs(pg_del.id)
+            pg_after = session.get(WikiPage, pg_del.id)
+            rev_after = session.get(WikiRevision, rev_del.id)
+            assert rev_after is not None and rev_after.is_recreated is True
+            assert pg_after is not None and pg_after.was_deleted_and_recreated is True
+            assert pg_after.recreation_count == 1
+            assert repo.get_overview()["counts"]["recreated_pages"] >= 1
+
+            # 6. >=50% login-walled wiki with 1 public page carrying only a post-disclosure probe -> requires_login
+            w_walled = repo.upsert_wiki_target(
+                pass1_job_id=None,
+                ip_address="203.0.113.102",
+                port=443,
+                scheme="https",
+                hostname="walled-probe.example",
+                candidate_url="https://walled-probe.example/fangorn/wiki.cgi?SandBox",
+                recent_changes_url="https://walled-probe.example/fangorn/wiki.cgi?action=rc",
+                page_index_url="https://walled-probe.example/fangorn/wiki.cgi?action=index",
+                is_alive=True,
+                is_wiki=True,
+                wiki_engine="usemod_prowiki",
+                wiki_confidence_score=0.92,
+            )
+            j_walled = repo.create_pass2_job(
+                name="Walled With Auxiliary Probe",
+                wiki_target_ids=[w_walled.id],
+                seed_urls=[w_walled.candidate_url or ""],
+            )
+            session.commit()
+
+            def _walled_probe_handler(request: httpx.Request) -> httpx.Response:
+                u = str(request.url).lower()
+                if "sandbox" in u and "diff=" not in u and "action=browse" not in u:
+                    return httpx.Response(
+                        200,
+                        text=(
+                            "<html><head><title>FangornWiki: SandBox</title></head><body>"
+                            "<table><tr><td class='content'>"
+                            "<p>Authorized public editability test by GreenAiBotPing on PublicBoard.</p>"
+                            "<a href='/fangorn/wiki.cgi?PrivatePage1'>PrivatePage1</a> "
+                            "<a href='/fangorn/wiki.cgi?PrivatePage2'>PrivatePage2</a> "
+                            "<a href='/fangorn/wiki.cgi?PrivatePage3'>PrivatePage3</a>"
+                            "</td></tr></table></body></html>"
+                        ),
+                        headers={"content-type": "text/html"},
+                        request=request,
+                    )
+                return httpx.Response(
+                    200,
+                    text=(
+                        "<html><head><title>FangornWiki: Bitte anmelden</title></head>"
+                        "<body><h1>Bitte anmelden</h1><form><input type='password' name='pw'></form></body></html>"
+                    ),
+                    headers={"content-type": "text/html"},
+                    request=request,
+                )
+
+            async def _run_walled_probe() -> None:
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(_walled_probe_handler),
+                    follow_redirects=True,
+                ) as client:
+                    await _crawl_single_wiki_async(
+                        wiki=w_walled,
+                        job=j_walled,
+                        client=client,
+                        browser_pool=None,
+                        config=Pass2JobConfig(max_pages_per_wiki=10, max_depth=1, request_timeout_sec=3.0),
+                        session=session,
+                        repo=repo,
+                        ctrl=_Pass2JobControl(),
+                        emit=lambda _ev, _pl: None,
+                    )
+
+            asyncio.run(_run_walled_probe())
+            w_walled_after = repo.get_wiki_target(w_walled.id)
+            assert w_walled_after is not None
+            assert (w_walled_after.findings_count or 0) >= 1
+            assert w_walled_after.ai_verdict == "requires_login"
+            assert w_walled_after.pass2_status == "requires_login"
+            # Also confirm the SandBox page itself recorded post_disclosure_probe (not timed_quiz)
+            sb_page = session.scalar(
+                select(WikiPage).where(WikiPage.wiki_target_id == w_walled.id, WikiPage.page_slug == "SandBox")
+            )
+            assert sb_page is not None
+            assert sb_page.dominant_population == "post_disclosure_probe"
+            assert sb_page.timed_quiz_score == 0.0
+    finally:
+        eng.dispose()
+
+    # 2. ProWiki sidebar stripping preserves legitimate article data table cells (<td width="120">, <td align="right">)
+    prowiki_table_html = (
+        "<html><head><title>ProWiki: DataTable</title></head><body>"
+        "<table><tr>"
+        '<td width="160" valign="top">'
+        '<a href="wiki.cgi?TestSeite">TestSeite</a> '
+        '<a href="wiki.cgi?action=edit&id=SideBar">Ändern SideBar</a></td>'
+        '<td class="content">'
+        "<h1>Benchmark Summary</h1>"
+        "<table><tr>"
+        '<td width="120">California</td><td align="right">4521.85</td>'
+        "</tr><tr>"
+        '<td width="120">Florida</td><td align="right">3190.42</td>'
+        "</tr></table></td>"
+        "</tr></table></body></html>"
+    )
+    sel_tbl, prose_tbl = isolate_wiki_prose_offline(prowiki_table_html, wiki_engine="usemod_prowiki")
+    assert sel_tbl == "td.content"
+    assert "California" in prose_tbl
+    assert "4521.85" in prose_tbl
+    assert "Florida" in prose_tbl
+    assert "3190.42" in prose_tbl
+    assert "TestSeite" not in prose_tbl
+    # JS DOM isolation loop checks `if (cleaned)` before breaking so empty candidate containers fall through
+    assert "const cleaned = cleanCloneText(el, shouldStripProWikiSidebars);" in DOM_WIKI_ISOLATION_JS
+    assert "if (cleaned) {" in DOM_WIKI_ISOLATION_JS
+
+    # 3. mutation_probe.py rejects read-only search GET URLs & external non-wiki links with >120-char text/data params
+    long_q = "documentation_query_" * 8
+    assert (
+        inspect_url_and_forms_for_get_mutation(
+            f"https://wiki.example/wiki.cgi?action=search&text={long_q}"
+        ).is_get_mutation_candidate
+        is False
+    )
+    assert (
+        inspect_url_and_forms_for_get_mutation(
+            f"https://wiki.example/index.php?title=Special:Search&text={long_q}"
+        ).is_get_mutation_candidate
+        is False
+    )
+    assert (
+        inspect_url_and_forms_for_get_mutation(
+            f"https://external.example/share?data={long_q}"
+        ).is_get_mutation_candidate
+        is False
+    )
+    assert (
+        inspect_url_and_forms_for_get_mutation(
+            f"https://wiki.example/wiki.cgi?action=save&id=SandBox&text={long_q}"
+        ).is_get_mutation_candidate
+        is True
+    )
+
+    # 4. classifier.py & portrait_summarizer.py isolate SIG_POST_DISCLOSURE_REPLICA_PROBE from timed_quiz
+    probe_fm = FindingMatch(
+        rule_id="SIG_POST_DISCLOSURE_REPLICA_PROBE",
+        family="SWARM_COLLUSION",
+        technique_lane="probe",
+        severity="info",
+        confidence_score=0.78,
+        matched_snippet="GreenAiBotPing",
+        evidence_metadata={"activity_epoch": "post_disclosure_probe"},
+    )
+    pop_probe = score_and_classify_population("GreenAiBotPing PublicBoard test", findings=[probe_fm])
+    assert pop_probe.dominant_population == "post_disclosure_probe"
+    assert pop_probe.timed_quiz_score == 0.0
+    assert classify_handle_role({"SIG_POST_DISCLOSURE_REPLICA_PROBE"}, "post_disclosure_probe", False) == "post_disclosure_probe"
+
+    # 5. Direct Pass 2 seed_urls resolve missing backend IPs for HostRateLimiter shared-IP grouping
+    t_a = WikiTarget(ip_address="", hostname="www.prowiki.org", candidate_url="https://www.prowiki.org/probier/wiki.cgi")
+    t_b = WikiTarget(ip_address="", hostname="www.wikiservice.at", candidate_url="https://www.wikiservice.at/demo/wiki.cgi")
+
+    async def _test_dns_limiter() -> None:
+        loop = asyncio.get_running_loop()
+        orig_getaddrinfo = loop.getaddrinfo
+
+        async def _fake_getaddrinfo(host, port, **kwargs):  # type: ignore[no-untyped-def]
+            if host in ("www.prowiki.org", "www.wikiservice.at"):
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("152.53.110.17", 0))]
+            raise OSError("unmapped host")
+
+        loop.getaddrinfo = _fake_getaddrinfo  # type: ignore[method-assign]
+        try:
+            hmap: dict[str, str] = {}
+            await _resolve_missing_target_ips_for_limiter([t_a, t_b], hmap)
+            limiter = HostRateLimiter(host_to_ip=hmap)
+            assert limiter._host_key("https://www.prowiki.org/probier/wiki.cgi")[0] == "ip:152.53.110.17"
+            assert limiter._host_key("https://www.wikiservice.at/demo/wiki.cgi")[0] == "ip:152.53.110.17"
+            assert t_a.ip_address == "152.53.110.17"
+            assert t_b.ip_address == "152.53.110.17"
+        finally:
+            loop.getaddrinfo = orig_getaddrinfo  # type: ignore[method-assign]
+
+    asyncio.run(_test_dns_limiter())
+
+    # 7. Full 50 US state names pass _ARROW_SEQ_RE & export_ingestor infers page_kind='page_index'
+    assert (
+        verify_sig_benchmark_sequence_match(
+            _make_vctx(
+                rule_id="SIG_BENCHMARK_SEQUENCE_MATCH",
+                prose="Observed states: Ohio -> Virginia -> Georgia",
+            )
+        ).passed
+        is True
+    )
+    _, norm_targets = normalize_findings_hierarchy(
+        [
+            ExportedFindingRecord(
+                rule_id="SIG_BENCHMARK_SEQUENCE_MATCH",
+                wiki_url="https://chita.us/wikipedia/nost/",
+                page_url="https://chita.us/wikipedia/nost/wiki.cgi?action=index",
+                page_slug="PageIndex",
+                page_kind="",
+            )
+        ]
+    )
+    assert norm_targets[0].pages[0].page_kind == "page_index"
+
+    # 8. dorfwiki.org recognized as ProWiki diff=4 surface
+    assert _is_prowiki_surface("https://www.dorfwiki.org/wiki.cgi?WillkommenImWiki", "<html><body>Minimal</body></html>") is True
+
+
+
 
 
 

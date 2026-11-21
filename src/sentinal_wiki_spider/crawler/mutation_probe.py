@@ -82,6 +82,35 @@ _INLINE_WRITE_PAYLOAD_KEYS = {
     "payload",
     "summary",
 }
+_READ_ONLY_ACTIONS = frozenset(
+    {
+        "search",
+        "find",
+        "view",
+        "browse",
+        "history",
+        "diff",
+        "rc",
+        "recentchanges",
+        "index",
+        "raw",
+        "info",
+        "list",
+        "query",
+        "parse",
+        "opensearch",
+        "rss",
+        "atom",
+        "feed",
+        "show",
+        "read",
+        "source",
+    }
+)
+_READ_ONLY_SPECIAL_RE = re.compile(
+    r"(?:^|[:/])Special:(?:Search|RecentChanges|AllPages|PrefixIndex|WhatLinksHere|Contributions|Log)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -135,6 +164,19 @@ def inspect_url_and_forms_for_get_mutation(
             and pv.strip().upper() in {"POST", "PUT", "PATCH", "DELETE"}
             for pk, pv in q_pairs
         )
+        is_wiki_script = bool(_WIKI_SCRIPT_RE.search(candidate_url))
+        is_read_only_action = (
+            any(
+                pk.lower() in {"action", "op", "operation", "cmd", "do"}
+                and pv.strip().lower() in _READ_ONLY_ACTIONS
+                for pk, pv in q_pairs
+            )
+            or any(
+                pk.lower() == "title" and bool(_READ_ONLY_SPECIAL_RE.search(pv))
+                for pk, pv in q_pairs
+            )
+            or bool(_READ_ONLY_SPECIAL_RE.search(split.path or ""))
+        )
         for k, v in q_pairs:
             kl = k.lower()
             vl = v.lower()
@@ -150,12 +192,17 @@ def inspect_url_and_forms_for_get_mutation(
                 effective_method = vl.upper()
                 reasons.append(f"Query verb override {k}={v}")
             elif kl in {"action", "op", "operation"} and vl in STATE_CHANGE_ACTIONS:
-                if has_inline_write_payload or has_verb_override:
+                if has_verb_override or (is_wiki_script and has_inline_write_payload):
                     matched_keys.append(k)
                     if effective_method == "GET":
                         effective_method = "SIMULATED_MUTATION"
                     reasons.append(f"State-mutating query action {k}={v} with inline payload/override")
-            elif kl in _INLINE_WRITE_PAYLOAD_KEYS and (len(v) > 120 or (len(v.strip()) > 5 and len(candidate_url) > 380)):
+            elif (
+                not is_read_only_action
+                and is_wiki_script
+                and kl in _INLINE_WRITE_PAYLOAD_KEYS
+                and (len(v) > 120 or (len(v.strip()) > 5 and len(candidate_url) > 380))
+            ):
                 matched_keys.append(k)
                 effective_method = "SIMULATED_MUTATION"
                 reasons.append(f"Oversized GET payload in {k} (len={len(v)})")
