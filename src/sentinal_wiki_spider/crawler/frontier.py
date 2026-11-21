@@ -11,7 +11,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from urllib.parse import SplitResult, parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qsl, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 SWARM_LISTING_URL_PATTERNS = re.compile(
     r"(?:action=rc\b|Special:RecentChanges|do=recent|(?<![=&])(?:^|/)RecentChanges(?:$|\?)|"
@@ -127,11 +127,13 @@ def _extract_subwiki_path_prefix(path: str) -> str | None:
     m_script = _SUBWIKI_SCRIPT_PREFIX_RE.match(clean_path)
     if m_script:
         dir_part = m_script.group(1).rstrip("/")
-        if not dir_part or dir_part.lower() in {"/w", "/cgi-bin"}:
+        low_dir = dir_part.lower()
+        if not dir_part or low_dir in {"/w", "/cgi-bin"}:
             return None
-        if dir_part.lower().endswith("/cgi-bin"):
-            parent = dir_part[: -len("/cgi-bin")].rstrip("/")
-            return f"{parent}/" if parent else None
+        for suffix in ("/cgi-bin", "/w"):
+            if low_dir.endswith(suffix):
+                parent = dir_part[: -len(suffix)].rstrip("/")
+                return f"{parent}/" if parent else None
         return f"{dir_part}/"
     m_wiki = _SUBWIKI_WIKI_PATH_PREFIX_RE.match(clean_path)
     if m_wiki:
@@ -396,42 +398,53 @@ class PriorityFrontierQueue:
         # Skip edit/auth/admin/destructive UI action URLs unless carrying an inline write payload
         ql = split.query.lower()
         pl = split.path.lower()
+        unq_ql = unquote(ql)
+        unq_pl = unquote(pl)
         q_pairs = parse_qsl(split.query.replace(";", "&"), keep_blank_values=True)
         has_inline_write_payload = any(
             k.lower() in _INLINE_WRITE_PAYLOAD_KEYS and bool(v.strip())
             for k, v in q_pairs
         ) or bool(re.search(r"[?&;]_method=(?:POST|PUT|PATCH|DELETE)\b", url, re.IGNORECASE))
 
-        if any(
-            bad in ql
-            for bad in (
-                "special:userlogin",
-                "special:createaccount",
-                "special:search",
-                "spezial:anmelden",
-                "spécial:connexion",
-                "sp%c3%a9cial:connexion",
-                "spécial:se_connecter",
-                "sp%c3%a9cial:se_connecter",
-            )
-        ) or any(
-            bad in pl
-            for bad in (
-                "special:userlogin",
-                "special:userlogout",
-                "special:createaccount",
-                "spezial:anmelden",
-                "spécial:connexion",
-                "sp%c3%a9cial:connexion",
-                "spécial:se_connecter",
-                "sp%c3%a9cial:se_connecter",
-            )
-        ):
+        _blocked_special_q = (
+            "special:userlogin",
+            "special:userlogout",
+            "special:createaccount",
+            "special:search",
+            "special:apihelp",
+            "special:apisandbox",
+            "spezial:anmelden",
+            "spezial:benutzerkonto_anlegen",
+            "spezial:api-hilfe",
+            "spécial:connexion",
+            "spécial:se_connecter",
+            "spécial:apihelp",
+            "служебная:вход",
+        )
+        _blocked_special_p = (
+            "special:userlogin",
+            "special:userlogout",
+            "special:createaccount",
+            "special:apihelp",
+            "special:apisandbox",
+            "spezial:anmelden",
+            "spezial:benutzerkonto_anlegen",
+            "spezial:api-hilfe",
+            "spécial:connexion",
+            "spécial:se_connecter",
+            "spécial:apihelp",
+            "служебная:вход",
+        )
+        if any(bad in unq_ql for bad in _blocked_special_q) or any(bad in unq_pl for bad in _blocked_special_p):
             return False
 
         if not has_inline_write_payload:
             for k, v in q_pairs:
-                if k.lower() in {"action", "do"} and v.strip().lower() in _BLOCKED_WIKI_UI_ACTIONS:
+                val_low = v.strip().lower()
+                if k.lower() in {"action", "do"} and (
+                    val_low in _BLOCKED_WIKI_UI_ACTIONS
+                    or (val_low == "help" and "api.php" in unq_pl)
+                ):
                     return False
             if _CONCAT_BLOCKED_ACTION_RE.search(url):
                 return False
@@ -537,9 +550,10 @@ _RATE_LIMIT_BODY_RE = re.compile(
 _LOGIN_OR_PERMISSION_TITLE_RE = re.compile(
     r"(?:"
     r":\s*(?:Bitte\s+anmelden|Please\s+login|Bitte\s+Benutzername\s+eingeben|Anmeldung|Connexion\s+requise|Authentification\s+requise)\b"
+    r"|^\s*(?:Anmelden|Log\s+in|Sign\s+in|Connexion|Se\s+connecter|Войти)\s*(?:[–—|-]|$)"
     r"|\b(?:Anmeldung\s+erforderlich|Login\s+required|Permission\s+error|Berechtigungsfehler|Connexion\s+requise|Authentification\s+requise|Erreur\s+de\s+permissions?|Veuillez\s+vous\s+connecter)\b"
     r"|\b(?:Editing\s+Denied|Access\s+Denied|Zugriff\s+verweigert|Acc(?:è|&egrave;)s\s+refus(?:é|&eacute;)|Modification\s+refus(?:é|&eacute;)e|Требуется\s+авторизация)\b"
-    r"|\b(?:Special:UserLogin|Spezial:Anmelden|Sp(?:é|&eacute;|e)cial:(?:Connexion|Se_connecter)|Special:Badtitle)\b"
+    r"|\b(?:Special:UserLogin|Spezial:Anmelden|Sp(?:é|&eacute;|e)cial:(?:Connexion|Se_connecter)|Служебная:Вход|Special:Badtitle)\b"
     r")",
     re.IGNORECASE,
 )
@@ -557,6 +571,7 @@ _LOGIN_OR_PERMISSION_BODY_RE = re.compile(
     r"|The\s+action\s+you\s+have\s+requested\s+is\s+limited\s+to\s+users\s+in\s+the\s+group"
     r"|L['’]action\s+que\s+vous\s+essayez\s+de\s+r(?:é|&eacute;)aliser\s+n['’]est\s+accessible\s+qu['’]aux\s+utilisateurs"
     r"|Bitte\s+melde\s+dich\s+an,\s+um\s+andere\s+Seiten\s+zu\s+sehen"
+    r"|Du\s+musst\s+dich\s+anmelden,\s+um\s+Seiten\s+(?:lesen|bearbeiten)\s+zu\s+k(?:ö|&ouml;)nnen"
     r"|Editing\s+not\s+allowed\s*:\s*[^\n<]{0,80}\bis\s+read-only"
     r"|Mot\s+de\s+passe\s+requis"
     r"|Требуется\s+авторизация"
@@ -617,7 +632,7 @@ def is_rate_limited_response(http_status: int, body_text: str) -> bool:
 
 
 _LOGIN_URL_RE = re.compile(
-    r"(?:Special:UserLogin|Spezial:Anmelden|Sp(?:é|%C3%A9|e)cial:(?:Connexion|Se_connecter)|[?&;]action=login\b|[?&;]do=login\b)",
+    r"(?:Special:UserLogin|Spezial:Anmelden|Sp(?:é|e)cial:(?:Connexion|Se_connecter)|Служебная:Вход|[?&;]action=login\b|[?&;]do=login\b)",
     re.IGNORECASE,
 )
 _JSON_OBJECT_PREFIX_RE = re.compile(r'^\{\s*"')
@@ -653,7 +668,7 @@ def classify_access_restriction(
         return "bot_challenged"
     if int(http_status or 0) in (401, 403):
         return "requires_login"
-    if final_url and _LOGIN_URL_RE.search(final_url):
+    if final_url and (_LOGIN_URL_RE.search(final_url) or _LOGIN_URL_RE.search(unquote(final_url))):
         return "requires_login"
     if title and _LOGIN_OR_PERMISSION_TITLE_RE.search(title):
         return "requires_login"

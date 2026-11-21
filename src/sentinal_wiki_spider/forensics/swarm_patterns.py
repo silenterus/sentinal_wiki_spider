@@ -17,6 +17,10 @@ CAMELCASE_SWARM_RE = re.compile(
 
 _TESTSEITE_PREFIX_RE = re.compile(r"^testseite[0-9a-z_-]*$", re.IGNORECASE)
 _GERMAN_KI_AGENT_RE = re.compile(r"KiAgent(?:en)?$")
+_PLATFORM_BOT_PREFIX_RE = re.compile(
+    r"^(?:Telegram|Discord|Slack|Twitch|Twitter|Reddit|Mastodon|Matrix|WhatsApp|GitHub|GitLab|Jira|MediaWiki|Wikipedia)[A-Za-z0-9_]*Bot$",
+    re.IGNORECASE,
+)
 
 CAMELCASE_SWARM_STOPLIST = frozenset(
     {
@@ -72,6 +76,11 @@ CAMELCASE_SWARM_STOPLIST = frozenset(
         "agentruntime",
         "agenticworkflow",
         "agenticai",
+        "swarmplayer",
+        "sequencediagram",
+        "sequencematcher",
+        "bridgepattern",
+        "relayrace",
         # Post-disclosure human/researcher replica probes (routed to SIG_POST_DISCLOSURE_REPLICA_PROBE)
         "greenaibot",
         "greenaibotping",
@@ -99,6 +108,8 @@ def is_stoplisted_camelcase_token(token: str) -> bool:
     if _TESTSEITE_PREFIX_RE.match(low):
         return True
     if _GERMAN_KI_AGENT_RE.search(raw):
+        return True
+    if _PLATFORM_BOT_PREFIX_RE.match(raw):
         return True
     return False
 

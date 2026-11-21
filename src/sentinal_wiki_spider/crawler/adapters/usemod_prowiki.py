@@ -265,9 +265,16 @@ class UseModProWikiAdapter(BaseWikiAdapter):
         base_priority: list[str] = []
         cgi_base = snapshot.final_url.split("?")[0]
         if not cgi_base.lower().endswith((".cgi", ".pl")):
+            norm_cur_path = re.sub(r"/{2,}", "/", split.path or "/")
+            cur_dir = norm_cur_path if norm_cur_path.endswith("/") else (norm_cur_path.rsplit("/", 1)[0] + "/")
+            enforce_dir = cur_dir.lower() not in ("/", "/cgi-bin/")
             for lk in snapshot.discovered_links:
                 base_cand = lk.split("?", 1)[0]
-                if base_cand.lower().endswith(".cgi") and safe_urlsplit(base_cand).netloc == split.netloc:
+                cand_sp = safe_urlsplit(base_cand)
+                if base_cand.lower().endswith(".cgi") and cand_sp.netloc == split.netloc:
+                    cand_path = re.sub(r"/{2,}", "/", cand_sp.path or "/")
+                    if enforce_dir and not cand_path.lower().startswith(cur_dir.lower()):
+                        continue
                     cgi_base = base_cand
                     break
         supports_history = not _is_prowiki_surface(snapshot.final_url, snapshot.raw_html)

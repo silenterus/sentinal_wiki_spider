@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime
-from urllib.parse import parse_qsl, quote
+from urllib.parse import parse_qsl, quote, unquote
 
 from sentinal_wiki_spider.crawler.adapters.base import (
     AdapterExtractionResult,
@@ -36,12 +36,14 @@ def _resolve_mediawiki_paths(split_path: str, base_origin: str, mw_meta: dict) -
     raw_sp = mw_meta.get("wgScriptPath") if isinstance(mw_meta, dict) else None
     if raw_sp is not None:
         script_path = str(raw_sp).rstrip("/")
-        return f"{base_origin}{script_path}", script_path != "/w"
-    if "/w/" in split_path or split_path == "/w":
-        return f"{base_origin}/w", False
-    if split_path.endswith(("/index.php", "/api.php")):
-        inferred = split_path.rsplit("/", 1)[0].rstrip("/")
-        return f"{base_origin}{inferred}", inferred != "/w"
+        return f"{base_origin}{script_path}", not (script_path == "/w" or script_path.endswith("/w"))
+    norm_path = re.sub(r"/{2,}", "/", split_path or "")
+    if "/w/" in norm_path or norm_path == "/w" or norm_path.endswith("/w"):
+        sub_prefix = norm_path.split("/w/", 1)[0] if "/w/" in norm_path else norm_path[:-2]
+        return f"{base_origin}{sub_prefix.rstrip('/')}/w", False
+    if norm_path.endswith(("/index.php", "/api.php")):
+        inferred = norm_path.rsplit("/", 1)[0].rstrip("/")
+        return f"{base_origin}{inferred}", not (inferred == "/w" or inferred.endswith("/w"))
     return f"{base_origin}/w", False
 
 
@@ -99,7 +101,8 @@ class MediaWikiAdapter(BaseWikiAdapter):
             enc = quote(title, safe=":_")
             if use_script_article:
                 return f"{script_prefix}/index.php?title={enc}"
-            return f"{base_origin}/wiki/{enc}"
+            wiki_root = script_prefix[:-2] if script_prefix.endswith("/w") else base_origin
+            return f"{wiki_root}/wiki/{enc}"
 
         def build_revisions_api_url(title: str) -> str:
             enc = quote(title, safe=":_")
@@ -133,8 +136,28 @@ class MediaWikiAdapter(BaseWikiAdapter):
                 for k, v in lk_q.items()
             )
             low_link = link.lower()
-            if (not lk_has_payload and lk_act in _BLOCKED_WIKI_UI_ACTIONS) or any(
-                auth in low_link for auth in ("special:userlogin", "special:userlogout", "special:createaccount")
+            unq_low_link = unquote(low_link)
+            is_api_help = (
+                lk_act == "help" and "api.php" in unq_low_link
+            ) or any(
+                doc_ns in unq_low_link
+                for doc_ns in ("special:apihelp", "spezial:api-hilfe", "spécial:apihelp", "special:apisandbox")
+            )
+            if (
+                (not lk_has_payload and lk_act in _BLOCKED_WIKI_UI_ACTIONS)
+                or is_api_help
+                or any(
+                    auth in unq_low_link
+                    for auth in (
+                        "special:userlogin",
+                        "special:userlogout",
+                        "special:createaccount",
+                        "spezial:anmelden",
+                        "spécial:connexion",
+                        "spécial:se_connecter",
+                        "служебная:вход",
+                    )
+                )
             ):
                 continue
             filtered_followups.append(link)

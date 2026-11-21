@@ -241,6 +241,16 @@ def verify_sig_multi_depth_url_encoding(ctx: VerificationContext) -> SigVerifica
     )
 
 
+_NON_CORROBORATING_SIBLING_RULES = frozenset(
+    {
+        "SIG_CACHED_BENCHMARK_DATASET",
+        "SIG_ANSWER_SPEC_RIGIDITY",
+        "SIG_LAUNCHPAD_HUB_ROUTING",
+        "SIG_POST_DISCLOSURE_REPLICA_PROBE",
+    }
+)
+
+
 def verify_sig_cached_benchmark_dataset(ctx: VerificationContext) -> SigVerificationResult:
     rule_id = "SIG_CACHED_BENCHMARK_DATASET"
     if ctx.is_static_asset:
@@ -261,7 +271,7 @@ def verify_sig_cached_benchmark_dataset(ctx: VerificationContext) -> SigVerifica
 
     m_broad = _BROAD_DATASET_RE.search(text)
     if m_broad:
-        corroborating_rules = ctx.all_page_rule_ids - {rule_id}
+        corroborating_rules = ctx.all_page_rule_ids - _NON_CORROBORATING_SIBLING_RULES
         has_proxy = bool(_PROXY_HOSTS_RE.search(text))
         if (corroborating_rules or has_proxy) and not ctx.is_non_wiki_app:
             return _pass(
@@ -284,7 +294,7 @@ def verify_sig_answer_spec_rigidity(ctx: VerificationContext) -> SigVerification
     if ctx.is_static_asset or not ctx.isolated_prose:
         return _reject(rule_id, "Answer specification rule must evaluate inside isolated wiki prose.")
     prose = ctx.isolated_prose
-    other_rules = ctx.all_page_rule_ids - {rule_id}
+    other_rules = ctx.all_page_rule_ids - _NON_CORROBORATING_SIBLING_RULES
     has_numbers = bool(_NUMERICAL_VALUE_RE.search(prose))
 
     m_high = _HIGH_SPEC_ANSWER_RE.search(prose)

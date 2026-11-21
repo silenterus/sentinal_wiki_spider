@@ -11,7 +11,7 @@ import re
 import socket
 import threading
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -493,6 +493,7 @@ def _synthesize_runtime_and_script_candidates(
     is_authentic_wiki: bool,
     is_non_wiki_app: bool,
     existing_rule_ids: set[str],
+    decoded_carrier_texts: Sequence[str] | None = None,
 ) -> list[FindingMatch]:
     """Synthesize Tier D candidate matches from external anti-bot script srcs and live CDP runtime telemetry."""
     if is_non_wiki_app or is_static_asset_url(snapshot.final_url)[0]:
@@ -555,7 +556,10 @@ def _synthesize_runtime_and_script_candidates(
 
     page_ref_url = bver.final_url or snapshot.final_url or snapshot.url
     in_sandbox = bool(bver.carrier_sandbox_executed)
-    iso_prose_low = (snapshot.isolated_wiki_prose or "").lower()
+    iso_prose_parts = [snapshot.isolated_wiki_prose or ""]
+    if decoded_carrier_texts:
+        iso_prose_parts.extend(str(txt or "") for txt in decoded_carrier_texts if txt)
+    iso_prose_low = "\n".join(iso_prose_parts).lower()
 
     def _url_or_host_in_isolated_prose(target_url: str) -> bool:
         if not target_url or not iso_prose_low:
@@ -1001,10 +1005,11 @@ def _verify_and_score_revision_candidates(
             }
         )
 
-    # Pass A2: If any raw candidates were rejected in Pass A, re-verify passing rules
-    # strictly against `passing_rules` so rejected false-positive candidates can never
-    # bypass the pre-incident timestamp guard or spuriously corroborate another rule.
-    if passing_rules and passing_rules != all_candidate_rules:
+    # Pass A2: Fixed-point re-verification strictly against verified `passing_rules` so
+    # rejected or transitively invalidated candidates can never bypass date guards or corroborate other rules.
+    prev_rules = all_candidate_rules
+    while passing_rules and passing_rules != prev_rules:
+        prev_rules = set(passing_rules)
         refined_passing: set[str] = set()
         for item in stage4_items:
             if not item["sig_res"].passed:
@@ -1651,15 +1656,6 @@ async def _crawl_single_wiki_async(
                         url=snapshot.final_url,
                         context=sig_ctx,
                     )
-                    if not is_json_batch and not is_raw_wikitext:
-                        raw_l0.extend(
-                            _synthesize_runtime_and_script_candidates(
-                                snapshot,
-                                is_authentic_wiki=is_authentic_wiki,
-                                is_non_wiki_app=is_non_wiki_app,
-                                existing_rule_ids={m.rule_id for m in raw_l0},
-                            )
-                        )
                     decode_input = (
                         rev_rec.body_text
                         if (repaired_latin1 and not is_incremental_diff and (isolated_prose or is_json_batch or is_raw_wikitext))
@@ -1689,6 +1685,21 @@ async def _crawl_single_wiki_async(
                                 if sc_art.raw_sha256 not in seen_art_shas:
                                     seen_art_shas.add(sc_art.raw_sha256)
                                     decoded_artifacts.append(sc_art)
+                    if not is_json_batch and not is_raw_wikitext:
+                        carrier_texts_for_runtime = [
+                            art.decoded_text
+                            for art in decoded_artifacts
+                            if not is_url_unquote_only_chain(art.transform_chain) and art.decoded_text
+                        ]
+                        raw_l0.extend(
+                            _synthesize_runtime_and_script_candidates(
+                                snapshot,
+                                is_authentic_wiki=is_authentic_wiki,
+                                is_non_wiki_app=is_non_wiki_app,
+                                existing_rule_ids={m.rule_id for m in raw_l0},
+                                decoded_carrier_texts=carrier_texts_for_runtime,
+                            )
+                        )
                     dec_findings_per_art = [
                         evaluate_signatures(
                             art.decoded_text,

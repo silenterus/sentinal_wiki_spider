@@ -1200,13 +1200,15 @@ def evaluate_signatures(
             continue
         pass1_verified.append((f, nf, sig_res))
 
-    # Pass A2: Re-verify passing findings strictly against verified sibling rule IDs so
-    # rejected L0 candidates cannot corroborate medium-confidence rules or bypass date guards.
+    # Pass A2: Fixed-point re-verification strictly against verified sibling rule IDs so
+    # rejected (or transitively invalidated) L0 candidates cannot corroborate rules or bypass date guards.
     passing_rules = {f.rule_id for f, _, _ in pass1_verified}
+    prev_rules = all_rule_ids
     final_pairs = pass1_verified
-    if pass1_verified and passing_rules != all_rule_ids:
+    while final_pairs and passing_rules != prev_rules:
+        prev_rules = passing_rules
         reverified: list[tuple[FindingMatch, NormalizedFinding, Any]] = []
-        for f, nf, _ in pass1_verified:
+        for f, nf, _ in final_pairs:
             vctx2 = VerificationContext(
                 target=norm_target,
                 page=norm_page,
@@ -1224,6 +1226,7 @@ def evaluate_signatures(
             if sig_res2.passed:
                 reverified.append((f, nf, sig_res2))
         final_pairs = reverified
+        passing_rules = {f.rule_id for f, _, _ in final_pairs}
 
     verified: list[FindingMatch] = []
     for f, _, sig_res in final_pairs:

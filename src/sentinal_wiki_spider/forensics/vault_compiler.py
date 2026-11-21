@@ -1258,9 +1258,11 @@ async def validate_records_async(
                     for f in rev.findings
                     if not f.hard_rejected and f.sig_result is not None and f.sig_result.passed
                 }
-                # Pass A2: Re-verify passing findings against verified passing_rules only so rejected
-                # candidates cannot corroborate other rules or bypass the pre-incident timestamp guard.
-                if passing_rules and passing_rules != all_page_rules:
+                # Pass A2: Fixed-point re-verification against verified passing_rules only so rejected
+                # or transitively invalidated candidates cannot corroborate other rules or bypass date guards.
+                prev_rules = all_page_rules
+                while passing_rules and passing_rules != prev_rules:
+                    prev_rules = set(passing_rules)
                     refined_passing: set[str] = set()
                     for f in rev.findings:
                         if not f.hard_rejected and f.sig_result is not None and f.sig_result.passed:
