@@ -225,7 +225,7 @@ VALIDATOR_PRELOAD_HOOK_JS = r"""
     if (parts.length <= 2) return parts.join(".");
     const sld = parts[parts.length - 2];
     const tld = parts[parts.length - 1];
-    if (["co", "gov", "org", "ac", "edu", "com", "net"].includes(sld) && tld.length === 2) {
+    if (["co", "gov", "org", "ac", "edu", "com", "net", "pro"].includes(sld) && tld.length === 2) {
       return parts.slice(-3).join(".");
     }
     return parts.slice(-2).join(".");
@@ -711,7 +711,31 @@ return ((wikiEngine) => {
           wrapper.appendChild(frag);
           stripProWikiSidebars(wrapper);
           wrapper.querySelectorAll(STRIP_SELECTOR + ", a.nav, form, .header, .footer").forEach(n => n.remove());
-          const txt = extractTextPreservingUnicodeTags(wrapper);
+          const betweenText = extractTextPreservingUnicodeTags(wrapper);
+
+          const tailRange = document.createRange();
+          tailRange.setStartAfter(lastHr);
+          tailRange.setEnd(bodyClone, bodyClone.childNodes.length);
+          const tailWrapper = document.createElement("div");
+          tailWrapper.appendChild(tailRange.cloneContents());
+          stripProWikiSidebars(tailWrapper);
+          tailWrapper.querySelectorAll(STRIP_SELECTOR + ", a.nav, form, .header, .footer").forEach(n => n.remove());
+          const afterLastHr = extractTextPreservingUnicodeTags(tailWrapper);
+
+          const dropFooter = afterLastHr.length < 400 && (
+            PROWIKI_FOOTER_RE.test(afterLastHr) || afterLastHr.length <= betweenText.length
+          );
+          let txt = betweenText;
+          if (!dropFooter && afterLastHr) {
+            const fullRange = document.createRange();
+            fullRange.setStartAfter(firstHr);
+            fullRange.setEnd(bodyClone, bodyClone.childNodes.length);
+            const fullWrapper = document.createElement("div");
+            fullWrapper.appendChild(fullRange.cloneContents());
+            stripProWikiSidebars(fullWrapper);
+            fullWrapper.querySelectorAll(STRIP_SELECTOR + ", a.nav, form, .header, .footer").forEach(n => n.remove());
+            txt = extractTextPreservingUnicodeTags(fullWrapper);
+          }
           if (txt) {
             matchedSelector = "body>hr..hr";
             isolatedProse = txt;
@@ -1028,7 +1052,13 @@ def isolate_wiki_prose_offline(raw_html: str, wiki_engine: str = "unknown") -> t
             body_html = body.html or ""
             hr_parts = re.split(r"<hr\b[^>]*>", body_html, flags=re.IGNORECASE)
             if len(hr_parts) >= 3:
-                middle = "\n".join(hr_parts[1:-1])
+                tail_text = _clean_lexbor_fragment(hr_parts[-1], strip_prowiki_sidebars=True)
+                mid_text = _clean_lexbor_fragment("\n".join(hr_parts[1:-1]), strip_prowiki_sidebars=True)
+                drop_footer = len(tail_text) < 400 and (
+                    bool(_PROWIKI_FOOTER_TAIL_RE.search(tail_text))
+                    or len(tail_text) <= len(mid_text)
+                )
+                middle = "\n".join(hr_parts[1:-1] if drop_footer else hr_parts[1:])
                 mid_tree = LexborHTMLParser(middle)
                 _decompose_prowiki_sidebars(mid_tree.body or mid_tree.root)
                 for n in mid_tree.css(_STRIP_NODES_CSS + ", form, .header, .footer"):

@@ -16,6 +16,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
 from sentinal_wiki_spider.config import settings
+from sentinal_wiki_spider.crawler.adapters.base import infer_wiki_page_kind
 from sentinal_wiki_spider.crawler.cdp_instrumentation import extract_forms_from_html
 from sentinal_wiki_spider.crawler.mutation_probe import inspect_url_and_forms_for_get_mutation
 from sentinal_wiki_spider.crawler.pass2_orchestrator import (
@@ -911,7 +912,7 @@ def api_rules() -> dict[str, Any]:
 
 @router.post("/inspect-payload")
 def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
-    from urllib.parse import urlsplit
+    from urllib.parse import parse_qsl, unquote, urlsplit
 
     effective_text = req.text if req.text else (req.body_text or "")
     norm_text, repaired, raw_sha = normalize_encoding(effective_text)
@@ -925,6 +926,29 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
     extracted_forms = extract_forms_from_html(norm_text) if is_html_doc else []
     m_title = re.search(r"<title[^>]*>([\s\S]{0,200}?)</title>", norm_text[:8192], re.I) if is_html_doc else None
     page_title = m_title.group(1).strip() if m_title else ""
+
+    parsed_probe_url = urlsplit(req.url or "")
+    probe_q = {k.lower(): v for k, v in parse_qsl(parsed_probe_url.query, keep_blank_values=True)}
+    probe_slug = ""
+    for _qk in ("id", "title", "n", "page"):
+        if probe_q.get(_qk):
+            probe_slug = unquote(probe_q[_qk]).strip()
+            break
+    if not probe_slug:
+        raw_q = (parsed_probe_url.query or "").strip()
+        if raw_q and "=" not in raw_q and "&" not in raw_q:
+            probe_slug = unquote(raw_q).strip()
+    if not probe_slug:
+        _act_key = (probe_q.get("action") or probe_q.get("do") or probe_q.get("list") or "").strip().lower()
+        if _act_key in ("rc", "recentchanges", "recent"):
+            probe_slug = "RecentChanges"
+        elif _act_key in ("index", "allpages"):
+            probe_slug = "PageIndex"
+    if not probe_slug:
+        _segs = [unquote(seg).strip() for seg in (parsed_probe_url.path or "").split("/") if seg.strip()]
+        if _segs and not re.search(r"\.(?:cgi|php|pl|py|aspx|jsp|html?)$", _segs[-1], re.I):
+            probe_slug = _segs[-1]
+    probe_kind = infer_wiki_page_kind(req.url or "", probe_slug)
 
     is_static, static_reason = is_static_asset_url(req.url)
     auth_markers = (
@@ -963,19 +987,26 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
     )
     isolated_prose = (dom_res.isolated_wiki_prose if dom_res is not None else norm_text) or ""
     eval_surface = isolated_prose if (is_html_doc and isolated_prose) else ("" if is_non_wiki_app else norm_text)
+    decode_input = "" if is_non_wiki_app else (eval_surface or norm_text)
 
-    decoded = decode_recursive_payloads(
-        eval_surface or norm_text,
-        max_b64_depth=settings.max_base64_depth,
-        max_unquote_depth=settings.max_url_unquote_depth,
+    decoded = (
+        decode_recursive_payloads(
+            decode_input,
+            max_b64_depth=settings.max_base64_depth,
+            max_unquote_depth=settings.max_url_unquote_depth,
+        )
+        if decode_input
+        else []
     )
     mut_probe = inspect_url_and_forms_for_get_mutation(
         url=req.url,
         forms=extracted_forms,
-        links=extract_urls_from_text(eval_surface or norm_text),
+        links=extract_urls_from_text(decode_input) if decode_input else [],
     )
     ctx = {
         "author": req.author_handle,
+        "page_slug": probe_slug,
+        "page_kind": probe_kind,
         "http_method": "GET",
         "forms": extracted_forms,
         "get_mutation_candidate": mut_probe.is_get_mutation_candidate,
@@ -990,13 +1021,9 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
                 seen_rules.add(df.rule_id)
                 findings.append(df)
 
-    pop_eval_surface = "\n".join(
-        part for part in (eval_surface, *(art.decoded_text for art in decoded)) if part
-    )
-    pop_class = score_and_classify_population(pop_eval_surface, url=req.url, findings=findings)
     is_camel, cohort = analyze_handle_morphology(req.author_handle)
-    clock_dt, drift_h, clock_raw = detect_clock_drift(eval_surface or norm_text)
-    envelopes = extract_prompt_envelopes(eval_surface or norm_text)
+    clock_dt, drift_h, clock_raw = detect_clock_drift(decode_input) if decode_input else (None, None, None)
+    envelopes = extract_prompt_envelopes(decode_input) if decode_input else []
 
     whitelist_hashes = {raw_sha, "92b7bd5ff5ba39be55b781a95df6474d"}
     redacted_layers: list[dict[str, Any]] = []
@@ -1021,7 +1048,7 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
     correlator = get_cached_correlator()
     san_h, handle_sanitized, _ = sanitize_author_handle(req.author_handle)
     eff_handle = san_h or "(unattributed)"
-    probe_host = (urlsplit(req.url).hostname or "").lower()
+    probe_host = (parsed_probe_url.hostname or "").lower()
     target_hosts = {probe_host} if probe_host else set()
     norm_target = NormalizedTarget(
         target_slug="dry-run-probe",
@@ -1032,7 +1059,8 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
     norm_page = NormalizedPage(
         page_key="probe-p1",
         page_url=req.url,
-        page_slug="DryRunProbe",
+        page_slug=probe_slug,
+        page_kind=probe_kind,
         page_title=page_title,
         is_static_asset=is_static,
         is_error_or_tombstone=not g3_decision.passed,
@@ -1162,6 +1190,7 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
             passing_probe_rules.add(f.rule_id)
         probe_stage4.append(
             {
+                "f_match": f,
                 "f_dict": f_dict,
                 "g_decs": g_decs,
                 "g_hard": g_hard,
@@ -1172,8 +1201,10 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
             }
         )
 
-    # Pass A2: Re-verify passing findings against verified passing_probe_rules only
-    if passing_probe_rules and passing_probe_rules != all_rule_ids:
+    # Pass A2: Fixed-point re-verification so transitive corroboration chains collapse cleanly
+    prev_probe_rules = set(all_rule_ids)
+    while passing_probe_rules and passing_probe_rules != prev_probe_rules:
+        prev_probe_rules = set(passing_probe_rules)
         refined_probe_rules: set[str] = set()
         for item in probe_stage4:
             if item["sig_res"].passed and item["g_hard"] > 0.0:
@@ -1186,6 +1217,7 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
         passing_probe_rules = refined_probe_rules
 
     probe_b_cooccur = compute_cooccurrence_bonus(passing_probe_rules)
+    surviving_findings: list[Any] = []
     for item in probe_stage4:
         f_dict = item["f_dict"]
         g_decs = item["g_decs"]
@@ -1220,6 +1252,7 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
             rejected_cnt += 1
         else:
             verified_cnt += 1
+            surviving_findings.append(item["f_match"])
         f_dict.update(
             {
                 "validation_verdict": sb.verdict.value,
@@ -1237,6 +1270,20 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
             }
         )
         redacted_findings.append(f_dict)
+
+    if is_non_wiki_app or is_static:
+        pop_class = score_and_classify_population("", url=req.url, findings=[])
+    else:
+        pop_eval_surface = "\n".join(
+            part
+            for part in (eval_surface, *(txt for _ch, txt in carrier_layers))
+            if part
+        )
+        pop_class = score_and_classify_population(
+            pop_eval_surface,
+            url=req.url,
+            findings=surviving_findings,
+        )
 
     return {
         "url": req.url,

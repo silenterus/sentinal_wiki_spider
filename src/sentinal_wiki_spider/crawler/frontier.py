@@ -230,7 +230,7 @@ def registrable_domain(hostname: str) -> str:
     parts = [p for p in host_only.strip(".").split(".") if p]
     if len(parts) <= 2:
         return ".".join(parts)
-    if parts[-2] in {"co", "gov", "org", "ac", "edu", "com", "net"} and len(parts[-1]) == 2:
+    if parts[-2] in {"co", "gov", "org", "ac", "edu", "com", "net", "pro"} and len(parts[-1]) == 2:
         return ".".join(parts[-3:])
     return ".".join(parts[-2:])
 

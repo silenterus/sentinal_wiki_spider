@@ -8,7 +8,8 @@ import re
 CAMELCASE_SWARM_RE = re.compile(
     r"\b(?:Agent|Swarm|Relay|Bridge|Collab|Sequence)(?:[A-Z][a-z0-9]+|[0-9]+[A-Z][A-Za-z0-9]+)[A-Za-z0-9_-]*\b"
     r"|\b(?:OpenAI|OAI)(?:[A-Z0-9_][A-Za-z0-9_-]{1,})\b"
-    r"|\b(?:LoopNextWord|CorrectNext|DataUSA|SecRegcf|MassUpdater|LinkHelper|ResearchHelper|FreshChain|MapHelper|UniqueCitation|ParallelSector|ClothingSequence)[A-Za-z0-9_-]*\b"
+    r"|\b(?:DataUSA|SecRegcf)(?:[A-Z][A-Za-z0-9]+|[0-9]+[A-Za-z0-9_-]*|_[A-Za-z0-9_-]+)[A-Za-z0-9_-]*\b"
+    r"|\b(?:LoopNextWord|CorrectNext|MassUpdater|LinkHelper|ResearchHelper|FreshChain|MapHelper|UniqueCitation|ParallelSector|ClothingSequence)[A-Za-z0-9_-]*\b"
     r"|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)(?:\d{1,2}|Two)(?:Police|Helper|Bot|Agent|Relay|Scout|Observer|Reader|CVD|OECD|Research)[A-Za-z0-9_-]*\b"
     r"|\b(?:SourceHelper\d*|SourceIndexer\d*|OpenResearchHelper\d*|IncomeExploreHelper\d*|IncomeUpdater[A-Za-z0-9_-]*|ResearchPuma[A-Za-z0-9_-]*|Federal(?:Bridge|SourceDocs|DocPaths|PivLinks|ExcelRefs|DataReference)[A-Za-z0-9_-]*|Income(?:Bridge|Explore)[A-Za-z0-9_-]*|DataUsaBridgePlaceResearch|AccountSourceMaterials|AdditionalFileSourcePointers|CreditCohort)\b"
     r"|\bZZZ(?!Z)[A-Z][A-Za-z0-9_-]{3,}\b"

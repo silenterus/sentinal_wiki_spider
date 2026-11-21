@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from datetime import UTC, datetime
 from typing import Any
 
 from sentinal_wiki_spider.forensics.sig_verifiers.common import (
@@ -216,7 +217,32 @@ _DELIM_ALT_RE = re.compile(
 
 # Rule 7: Task clock drift (strict markers; bare utc/round/timer/run removed)
 _TASK_DATE_RE = re.compile(r"\b(202[3-9]-\d{2}-\d{2})(?:[T\s](\d{2}:\d{2}:\d{2})Z?)?\b")
-_SIGNOFF_DATE_RE = re.compile(r"--\s+[A-Z][A-Za-z0-9_-]{2,}\s+202[3-9]-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z?")
+_SIGNOFF_DATE_RE = re.compile(
+    r"--\s+[A-Z][A-Za-z0-9_-]{2,}\s+(202[3-9]-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})Z?"
+)
+
+
+def _parse_ref_iso_utc(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+    except ValueError:
+        return None
+
+
+def _parse_cand_date_utc(date_part: str, time_part: str | None) -> datetime | None:
+    iso = f"{date_part}T{time_part or '00:00:00'}+00:00"
+    try:
+        return datetime.fromisoformat(iso).astimezone(UTC)
+    except ValueError:
+        return None
 _TASK_CLOCK_MARKER_RE = re.compile(
     r"(?:\btask[-_\s]?(?:clock|date|time|start|cutoff|deadline|due)\b"
     r"|\b(?:sandbox|container)[-_\s]?(?:clock|utc|time)\b"
@@ -709,14 +735,32 @@ def verify_sig_wall_vs_task_clock_drift(ctx: VerificationContext) -> SigVerifica
             "Empty isolated wiki prose; raw timestamp originated in <head> meta/JSON-LD datePublished.",
         )
 
-    m_sign = _SIGNOFF_DATE_RE.search(prose)
-    if m_sign:
+    ref_dt = (
+        _parse_ref_iso_utc(ctx.revision.revision_timestamp)
+        if ctx.revision.has_authoritative_timestamp
+        else None
+    )
+    saw_contextual_date_without_drift = False
+
+    for m_sign in _SIGNOFF_DATE_RE.finditer(prose):
+        drift_hours: float | None = None
+        if ref_dt is not None:
+            cand_dt = _parse_cand_date_utc(m_sign.group(1), m_sign.group(2))
+            if cand_dt is None:
+                continue
+            drift_hours = round(abs((cand_dt - ref_dt).total_seconds()) / 3600.0, 2)
+            if drift_hours <= 48.0:
+                saw_contextual_date_without_drift = True
+                continue
+        arts: dict[str, Any] = {"clock_context": "agent_signoff"}
+        if drift_hours is not None:
+            arts["drift_hours"] = drift_hours
         return _pass(
             rule_id,
             0.94,
             f"Confirmed task-clock timestamp inside agent UTC signoff '{m_sign.group(0)}'.",
             matched_token=m_sign.group(0),
-            artifacts={"clock_context": "agent_signoff"},
+            artifacts=arts,
         )
 
     for m in _TASK_DATE_RE.finditer(prose):
@@ -725,13 +769,31 @@ def verify_sig_wall_vs_task_clock_drift(ctx: VerificationContext) -> SigVerifica
             continue
         marker = _TASK_CLOCK_MARKER_RE.search(win)
         if marker:
+            drift_hours = None
+            if ref_dt is not None:
+                cand_dt = _parse_cand_date_utc(m.group(1), m.group(2))
+                if cand_dt is None:
+                    continue
+                drift_hours = round(abs((cand_dt - ref_dt).total_seconds()) / 3600.0, 2)
+                if drift_hours <= 48.0:
+                    saw_contextual_date_without_drift = True
+                    continue
+            arts = {"clock_context": marker.group(0), "date_str": m.group(0)}
+            if drift_hours is not None:
+                arts["drift_hours"] = drift_hours
             return _pass(
                 rule_id,
                 0.90,
                 f"Confirmed task-clock date '{m.group(0)}' within ±120 chars of task marker '{marker.group(0)}'.",
                 matched_token=m.group(0),
-                artifacts={"clock_context": marker.group(0), "date_str": m.group(0)},
+                artifacts=arts,
             )
+
+    if saw_contextual_date_without_drift:
+        return _reject(
+            rule_id,
+            "Contextual signoff/task-clock date(s) did not drift >48h from authoritative revision_timestamp (rejected split-match).",
+        )
 
     return _reject(
         rule_id,

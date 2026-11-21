@@ -1218,6 +1218,7 @@ async def _crawl_single_wiki_async(
     diff_only_login_walled_pages: int = 0
     bot_challenged_pages: int = 0
     landing_login_walled = False
+    primary_index_login_walled = False
     primary_index_usable = False
     unredacted_rc_events_by_url: dict[str, list[StructuralEditEvent]] = {}
     touched_profile_ids: set[int] = set()
@@ -2396,7 +2397,9 @@ async def _crawl_single_wiki_async(
                             _PRIMARY_INDEX_URL_RE.search(eff_url)
                             or _PRIMARY_INDEX_URL_RE.search(item.url)
                         )
-                        if item.depth == 0 and not is_primary_index_url:
+                        if is_primary_index_url:
+                            primary_index_login_walled = True
+                        elif item.depth == 0:
                             landing_login_walled = True
                     gate_rejections["G3_LOGIN_OR_PERMISSION_WALL"] += 1
                     emit(
@@ -2519,7 +2522,9 @@ async def _crawl_single_wiki_async(
                 pages_crawled += 1
                 if page_was_usable:
                     usable_pages_crawled += 1
-                    if _PRIMARY_INDEX_URL_RE.search(snapshot.final_url or item.url):
+                    if _PRIMARY_INDEX_URL_RE.search(snapshot.final_url or item.url) or _PRIMARY_INDEX_URL_RE.search(
+                        item.url
+                    ):
                         primary_index_usable = True
                 revs_extracted += r_delta
                 findings_created += f_delta
@@ -2678,7 +2683,7 @@ async def _crawl_single_wiki_async(
                         )[:512]
                     elif (
                         (login_walled_pages > 0 and (login_walled_pages * 2) >= total_attempted)
-                        or (landing_login_walled and not primary_index_usable)
+                        or ((landing_login_walled or primary_index_login_walled) and not primary_index_usable)
                     ):
                         updated_wiki.pass2_status = "requires_login"
                         updated_wiki.ai_verdict = "requires_login"
