@@ -226,10 +226,33 @@
       summary = `Imported ${Number(ev.imported_count || 0)} target(s) (${Number(ev.crawlable_count || 0)} crawlable, ${Number(ev.skipped_restricted_count || 0)} restricted skipped${ev.auto_crawl ? ", auto-crawl enabled" : ""}).`;
       if (!ev.replay) refreshDashboard();
     } else if (ev.event === "pass2_started") {
-      summary = `Pass 2 #${ev.pass2_job_id} started (${ev.wikis_planned} wiki(s), max_pages=${ev.max_pages_per_wiki})`;
+      const aliasTxt = ev.clustered_aliases_count ? `, deduplicated=${ev.clustered_aliases_count}` : "";
+      summary = `Pass 2 #${ev.pass2_job_id} started (${ev.wikis_planned} wiki(s), engine=${ev.browser_engine || "selenium"}, max_pages=${ev.max_pages_per_wiki}${aliasTxt})`;
       if (!ev.replay) refreshDashboard();
+    } else if (ev.event === "pass2_dns_resolving") {
+      summary = `[DNS] Resolving ${ev.unresolved_hosts} target host(s) for shared-IP rate limiting...`;
+    } else if (ev.event === "pass2_dns_progress") {
+      summary = `[DNS] Checked ${ev.checked_hosts}/${ev.total_hosts} host(s) (${ev.resolved_hosts} resolved, ${ev.elapsed_sec}s)...`;
+    } else if (ev.event === "pass2_dns_resolved") {
+      summary = `[DNS] Resolved ${ev.resolved_hosts}/${ev.total_hosts} host(s) in ${ev.elapsed_sec}s`;
+    } else if (ev.event === "pass2_browser_fallback") {
+      summary = `[WARN] Browser '${ev.requested_browser_engine}' failed (${ev.error}); falling back to '${ev.active_browser_engine}'`;
+    } else if (ev.event === "pass2_browser_status") {
+      const wTag = ev.worker_index && ev.pool_size ? ` worker ${ev.worker_index}/${ev.pool_size}` : "";
+      const elTxt = ev.elapsed_sec != null ? ` (${ev.elapsed_sec}s)` : "";
+      const errTxt = ev.error ? `: ${ev.error}` : "";
+      summary = `[Browser] ${ev.browser_kind || ev.browser_engine || "browser"}${wTag} -> ${ev.status}${elTxt}${errTxt}`;
+    } else if (ev.event === "pass2_wiki_started") {
+      const idxTxt = ev.is_cluster_failover
+        ? `failover <- #${ev.failover_from_wiki_id}`
+        : (ev.wiki_index && ev.wikis_planned ? `${ev.wiki_index}/${ev.wikis_planned}` : `#${ev.wiki_id}`);
+      summary = `[Pass 2] [${idxTxt}] Starting ${ev.candidate_url} (${ev.wiki_engine}, ${ev.seeds_count || 0} seed(s))`;
     } else if (ev.event === "pass2_page_crawled") {
       summary = `[Pass 2] [${ev.wiki_engine}] ${ev.url} (slug=${ev.page_slug}, http=${ev.http_status})`;
+    } else if (ev.event === "pass2_page_retry") {
+      summary = `[Retry] HTTP ${ev.http_status || 429} on ${ev.url} (waiting ${ev.wait_sec}s)`;
+    } else if (ev.event === "pass2_sandbox_executed") {
+      summary = `[Sandbox] ${ev.verdict} (${ev.mode || "carrier"}) on ${ev.url}`;
     } else if (ev.event === "pass2_finding_detected") {
       summary = `[FINDING] ${ev.rule_id} (${ev.severity}) on ${ev.page_slug} by ${ev.author_handle || "unknown"}`;
     } else if (ev.event === "pass2_wiki_verdict") {
@@ -237,6 +260,9 @@
       if (!ev.replay) refreshDashboard();
     } else if (ev.event === "pass2_completed") {
       summary = `Pass 2 #${ev.pass2_job_id} ${ev.status}: ${ev.pages_crawled} pages, ${ev.revisions_extracted} revs, ${ev.findings_count} findings.`;
+      if (!ev.replay) refreshDashboard();
+    } else if (ev.event === "pass2_stopped") {
+      summary = `Pass 2 #${ev.pass2_job_id} stopped: ${ev.pages_crawled || 0} pages, ${ev.findings_count || 0} findings.`;
       if (!ev.replay) refreshDashboard();
     } else if (ev.event === "pass2_pause" || ev.event === "pass2_resume" || ev.event === "pass2_stop" || ev.event === "pass2_paused") {
       summary = `Pass 2 #${ev.job_id || ev.pass2_job_id} -> ${ev.status || "paused"}`;

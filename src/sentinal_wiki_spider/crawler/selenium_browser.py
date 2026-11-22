@@ -11,6 +11,7 @@ import socketserver
 import threading
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -235,6 +236,7 @@ class SeleniumCDPWorkerPool(BrowserBackend):
         render_settle_ms: int | None = None,
         window_width: int | None = None,
         window_height: int | None = None,
+        status_callback: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         self.pool_size = max(1, min(8, int(pool_size if pool_size is not None else settings.pass2_browser_pool_size)))
         self.headless = bool(settings.pass2_headless if headless is None else headless)
@@ -246,6 +248,7 @@ class SeleniumCDPWorkerPool(BrowserBackend):
         )
         self.window_width = int(settings.pass2_window_width if window_width is None else window_width)
         self.window_height = int(settings.pass2_window_height if window_height is None else window_height)
+        self._status_callback = status_callback
 
         self._pool: queue.Queue[Any] = queue.Queue(maxsize=self.pool_size)
         self._init_lock = threading.Lock()
@@ -254,14 +257,30 @@ class SeleniumCDPWorkerPool(BrowserBackend):
         self._closed = False
         self._browser_kind: str = "chrome"
 
+    def _emit_status(self, status: str, **payload: Any) -> None:
+        if self._status_callback is not None:
+            try:
+                self._status_callback(status, payload)
+            except Exception:
+                pass
+
     @staticmethod
-    def _launch_chrome_driver(opts: Any) -> Any:
+    def _launch_chrome_driver(
+        opts: Any,
+        *,
+        on_fallback: Callable[[Exception], None] | None = None,
+    ) -> Any:
         from selenium import webdriver
         from selenium.webdriver.chrome.service import Service as ChromeService
 
         try:
             return webdriver.Chrome(options=opts)
         except Exception as primary_exc:
+            if on_fallback is not None:
+                try:
+                    on_fallback(primary_exc)
+                except Exception:
+                    pass
             try:
                 from webdriver_manager.chrome import ChromeDriverManager
 
@@ -271,13 +290,22 @@ class SeleniumCDPWorkerPool(BrowserBackend):
                 raise primary_exc from None
 
     @staticmethod
-    def _launch_edge_driver(opts: Any) -> Any:
+    def _launch_edge_driver(
+        opts: Any,
+        *,
+        on_fallback: Callable[[Exception], None] | None = None,
+    ) -> Any:
         from selenium import webdriver
         from selenium.webdriver.edge.service import Service as EdgeService
 
         try:
             return webdriver.Edge(options=opts)
         except Exception as primary_exc:
+            if on_fallback is not None:
+                try:
+                    on_fallback(primary_exc)
+                except Exception:
+                    pass
             try:
                 from webdriver_manager.microsoft import EdgeChromiumDriverManager
 
@@ -286,12 +314,22 @@ class SeleniumCDPWorkerPool(BrowserBackend):
             except Exception:
                 raise primary_exc from None
 
-    def _create_driver(self) -> Any:
+    def _create_driver(self, worker_index: int = 1) -> Any:
         from selenium.webdriver.chrome.options import Options as ChromeOptions
         from selenium.webdriver.edge.options import Options as EdgeOptions
 
         kind, binary = _find_browser_binary()
         self._browser_kind = kind
+        t0 = time.monotonic()
+        self._emit_status(
+            "starting",
+            browser_engine=self.engine_name,
+            browser_kind=kind,
+            worker_index=worker_index,
+            pool_size=self.pool_size,
+            headless=self.headless,
+            binary=binary or "",
+        )
 
         common_args = [
             "--disable-gpu",
@@ -305,6 +343,17 @@ class SeleniumCDPWorkerPool(BrowserBackend):
         if self.headless:
             common_args.insert(0, "--headless=new")
 
+        def _on_driver_fallback(exc: Exception) -> None:
+            self._emit_status(
+                "downloading_driver",
+                browser_engine=self.engine_name,
+                browser_kind=kind,
+                worker_index=worker_index,
+                pool_size=self.pool_size,
+                headless=self.headless,
+                error=f"{type(exc).__name__}: {exc}"[:200],
+            )
+
         if kind == "chrome":
             opts = ChromeOptions()
             for a in common_args:
@@ -312,7 +361,7 @@ class SeleniumCDPWorkerPool(BrowserBackend):
             if binary:
                 opts.binary_location = binary
             opts.set_capability("goog:loggingPrefs", {"performance": "ALL", "browser": "ALL"})
-            driver = self._launch_chrome_driver(opts)
+            driver = self._launch_chrome_driver(opts, on_fallback=_on_driver_fallback)
         else:
             opts = EdgeOptions()
             for a in common_args:
@@ -320,7 +369,7 @@ class SeleniumCDPWorkerPool(BrowserBackend):
             if binary:
                 opts.binary_location = binary
             opts.set_capability("ms:loggingPrefs", {"performance": "ALL", "browser": "ALL"})
-            driver = self._launch_edge_driver(opts)
+            driver = self._launch_edge_driver(opts, on_fallback=_on_driver_fallback)
 
         driver.set_page_load_timeout(self.page_timeout_sec)
         driver.set_script_timeout(self.page_timeout_sec)
@@ -331,6 +380,15 @@ class SeleniumCDPWorkerPool(BrowserBackend):
         driver.execute_cdp_cmd(
             "Page.addScriptToEvaluateOnNewDocument",
             {"source": VALIDATOR_PRELOAD_HOOK_JS},
+        )
+        self._emit_status(
+            "ready",
+            browser_engine=self.engine_name,
+            browser_kind=kind,
+            worker_index=worker_index,
+            pool_size=self.pool_size,
+            headless=self.headless,
+            elapsed_sec=round(time.monotonic() - t0, 2),
         )
         return driver
 
@@ -343,18 +401,29 @@ class SeleniumCDPWorkerPool(BrowserBackend):
             driver = self._pool.get_nowait()
         except queue.Empty:
             need_create = False
+            worker_index = 1
             with self._init_lock:
                 if self._created_count < self.pool_size:
                     self._created_count += 1
+                    worker_index = self._created_count
                     need_create = True
             if need_create:
                 try:
-                    driver = self._create_driver()
+                    driver = self._create_driver(worker_index=worker_index)
                     with self._init_lock:
                         self._all_drivers.append(driver)
-                except Exception:
+                except Exception as exc:
                     with self._init_lock:
                         self._created_count = max(0, self._created_count - 1)
+                    self._emit_status(
+                        "error",
+                        browser_engine=self.engine_name,
+                        browser_kind=self._browser_kind,
+                        worker_index=worker_index,
+                        pool_size=self.pool_size,
+                        headless=self.headless,
+                        error=f"{type(exc).__name__}: {exc}"[:240],
+                    )
                     raise
             else:
                 driver = self._pool.get(timeout=max(30.0, self.page_timeout_sec * 2.0))
@@ -682,6 +751,7 @@ class PlaywrightVerifierPool(BrowserBackend):
         render_settle_ms: int | None = None,
         window_width: int | None = None,
         window_height: int | None = None,
+        status_callback: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         self.headless = bool(settings.pass2_headless if headless is None else headless)
         self.page_timeout_sec = float(
@@ -692,16 +762,54 @@ class PlaywrightVerifierPool(BrowserBackend):
         )
         self.window_width = int(settings.pass2_window_width if window_width is None else window_width)
         self.window_height = int(settings.pass2_window_height if window_height is None else window_height)
+        self._status_callback = status_callback
         self._lock = threading.Lock()
         self._pw: Any = None
         self._browser: Any = None
+
+    def _emit_status(self, status: str, **payload: Any) -> None:
+        if self._status_callback is not None:
+            try:
+                self._status_callback(status, payload)
+            except Exception:
+                pass
 
     def _ensure_browser(self) -> Any:
         if self._browser is None:
             from playwright.sync_api import sync_playwright
 
-            self._pw = sync_playwright().start()
-            self._browser = self._pw.chromium.launch(headless=self.headless)
+            t0 = time.monotonic()
+            self._emit_status(
+                "starting",
+                browser_engine=self.engine_name,
+                browser_kind="chromium",
+                worker_index=1,
+                pool_size=1,
+                headless=self.headless,
+            )
+            try:
+                self._pw = sync_playwright().start()
+                self._browser = self._pw.chromium.launch(headless=self.headless)
+            except Exception as exc:
+                self._emit_status(
+                    "error",
+                    browser_engine=self.engine_name,
+                    browser_kind="chromium",
+                    worker_index=1,
+                    pool_size=1,
+                    headless=self.headless,
+                    error=f"{type(exc).__name__}: {exc}"[:240],
+                )
+                raise
+            self._emit_status(
+                "ready",
+                browser_engine=self.engine_name,
+                browser_kind="chromium",
+                worker_index=1,
+                pool_size=1,
+                headless=self.headless,
+                elapsed_sec=round(time.monotonic() - t0, 2),
+            )
         return self._browser
 
     def fetch_and_verify_page(
@@ -938,6 +1046,7 @@ def create_browser_pool(
     headless: bool | None = None,
     page_timeout_sec: float | None = None,
     render_settle_ms: int | None = None,
+    status_callback: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> BrowserBackend | None:
     """Factory returning a configured Selenium 4 + CDP or Playwright backend, or None for httpx-only mode."""
     eng = (browser_engine or settings.pass2_browser_engine or "selenium").strip().lower()
@@ -948,12 +1057,14 @@ def create_browser_pool(
             headless=headless,
             page_timeout_sec=page_timeout_sec,
             render_settle_ms=render_settle_ms,
+            status_callback=status_callback,
         )
     return SeleniumCDPWorkerPool(
         pool_size=pool_size,
         headless=headless,
         page_timeout_sec=page_timeout_sec,
         render_settle_ms=render_settle_ms,
+        status_callback=status_callback,
     )
 
 

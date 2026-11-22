@@ -10,6 +10,7 @@ import os
 import re
 import socket
 import threading
+import time
 from collections import Counter
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -702,6 +703,9 @@ async def _run_carrier_sandboxes_for_snapshot(
     browser_pool: BrowserBackend | None,
     carrier_wait_ms: int,
     sandbox_cache: dict[str, BrowserVerificationResult],
+    emit: Callable[[str, dict[str, Any]], None] | None = None,
+    job_id: int | None = None,
+    wiki_id: int | None = None,
 ) -> None:
     """Execute any decoded or inline Tier-D JS/HTML carrier payloads in the network-intercepted Selenium sandbox."""
     if browser_pool is None:
@@ -759,6 +763,19 @@ async def _run_carrier_sandboxes_for_snapshot(
                     )
                     sandbox_cache[art.raw_sha256] = s_res
                     ran_decoded_sandbox = True
+                    if emit is not None:
+                        emit(
+                            "pass2_sandbox_executed",
+                            {
+                                "pass2_job_id": job_id,
+                                "wiki_id": wiki_id,
+                                "url": snapshot.final_url or snapshot.url,
+                                "mode": "decoded_carrier",
+                                "transform_chain": art.transform_chain,
+                                "verdict": s_res.verdict.value,
+                                "browser_score": float(s_res.browser_score),
+                            },
+                        )
                 except Exception:
                     continue
 
@@ -792,6 +809,19 @@ async def _run_carrier_sandboxes_for_snapshot(
                 )
                 sandbox_cache[payload_key] = s_res
                 sandbox_cache[inline_key] = s_res
+                if emit is not None:
+                    emit(
+                        "pass2_sandbox_executed",
+                        {
+                            "pass2_job_id": job_id,
+                            "wiki_id": wiki_id,
+                            "url": snapshot.final_url or snapshot.url,
+                            "mode": "inline_script",
+                            "transform_chain": "inline",
+                            "verdict": s_res.verdict.value,
+                            "browser_score": float(s_res.browser_score),
+                        },
+                    )
                 break
             except Exception:
                 continue
@@ -1176,6 +1206,10 @@ async def _crawl_single_wiki_async(
     base_findings: int = 0,
     fetch_sem: asyncio.Semaphore | None = None,
     progress_totals: dict[str, int] | None = None,
+    wiki_index: int = 0,
+    wikis_planned: int = 0,
+    is_cluster_failover: bool = False,
+    failover_from_wiki_id: int | None = None,
 ) -> tuple[int, int, int, int, dict[str, int], bool]:
     """Crawl one confirmed `WikiTarget` using Selenium 4 + CDP (or httpx fallback) + 5-stage inline verification."""
     from sentinal_wiki_spider.forensics.app_fingerprints import (
@@ -1187,6 +1221,15 @@ async def _crawl_single_wiki_async(
     job_id = int(job.id)
     wiki_seeds = _build_wiki_seed_urls(wiki)
     if not wiki_seeds:
+        emit(
+            "pass2_wiki_error",
+            {
+                "pass2_job_id": job_id,
+                "wiki_id": wiki_id,
+                "candidate_url": wiki.candidate_url,
+                "error": "No valid HTTP(S) seed URLs configured for wiki target",
+            },
+        )
         return 0, 0, 0, 0, {}, False
 
     prior_persisted_pages_count = int(
@@ -1197,6 +1240,21 @@ async def _crawl_single_wiki_async(
     wiki.pass2_job_id = job_id
     wiki.error_reason = None
     session.commit()
+    emit(
+        "pass2_wiki_started",
+        {
+            "pass2_job_id": job_id,
+            "wiki_id": wiki_id,
+            "wiki_index": wiki_index,
+            "wikis_planned": wikis_planned,
+            "candidate_url": wiki.candidate_url,
+            "wiki_engine": wiki.wiki_engine or "generic_wiki",
+            "seeds_count": len(wiki_seeds),
+            "max_pages_per_wiki": config.max_pages_per_wiki,
+            "is_cluster_failover": is_cluster_failover,
+            "failover_from_wiki_id": failover_from_wiki_id,
+        },
+    )
 
     frontier = PriorityFrontierQueue(
         seed_urls=wiki_seeds,
@@ -1276,12 +1334,32 @@ async def _crawl_single_wiki_async(
                 retried_urls.add(canon_retry)
                 if host_limiter is not None:
                     wait_s = host_limiter.cooldown(item.url)
+                    emit(
+                        "pass2_page_retry",
+                        {
+                            "pass2_job_id": job_id,
+                            "wiki_id": wiki_id,
+                            "url": item.url,
+                            "http_status": snap.http_status,
+                            "wait_sec": round(max(0.0, float(wait_s)), 2),
+                        },
+                    )
                     if wait_s > 0:
                         await asyncio.sleep(wait_s)
                     async with host_limiter.slot(item.url):
                         snap = await _fetch_once(item.url)
                 else:
                     delay_s = 0.02 if is_loopback_host(safe_urlsplit(item.url).hostname) else 2.5
+                    emit(
+                        "pass2_page_retry",
+                        {
+                            "pass2_job_id": job_id,
+                            "wiki_id": wiki_id,
+                            "url": item.url,
+                            "http_status": snap.http_status,
+                            "wait_sec": round(delay_s, 2),
+                        },
+                    )
                     await asyncio.sleep(delay_s)
                     snap = await _fetch_once(item.url)
         return snap
@@ -1962,6 +2040,7 @@ async def _crawl_single_wiki_async(
                                     "pass2_job_id": job.id,
                                     "wiki_id": wiki.id,
                                     "page_id": page_row.id,
+                                    "url": snapshot.final_url,
                                     "page_slug": page_row.page_slug,
                                     "rule_id": f_row.rule_id,
                                     "family": f_row.family,
@@ -2089,12 +2168,14 @@ async def _crawl_single_wiki_async(
                                     "pass2_job_id": job.id,
                                     "wiki_id": wiki.id,
                                     "page_id": page_row.id,
+                                    "url": snapshot.final_url,
                                     "page_slug": page_row.page_slug,
                                     "rule_id": f_row.rule_id,
                                     "family": f_row.family,
                                     "severity": f_row.severity,
                                     "confidence_score": f_row.confidence_score,
                                     "validation_verdict": f_row.validation_verdict,
+                                    "author_handle": sanitized_author,
                                     "decoded_layer": art.decode_depth,
                                 },
                             )
@@ -2186,6 +2267,12 @@ async def _crawl_single_wiki_async(
                     "browser_engine": b_engine,
                     "browser_verdict": b_verdict,
                     "pages_crawled": pages_crawled + 1,
+                    "max_pages_per_wiki": config.max_pages_per_wiki,
+                    "revisions_delta": page_revs_delta,
+                    "findings_delta": page_findings_delta,
+                    "rejected_delta": page_rejected_delta,
+                    "total_pages_crawled": tot_pages_live,
+                    "total_findings": tot_findings_live,
                 },
             )
         )
@@ -2441,6 +2528,9 @@ async def _crawl_single_wiki_async(
                     browser_pool=browser_pool,
                     carrier_wait_ms=config.carrier_sandbox_wait_ms,
                     sandbox_cache=sandbox_cache,
+                    emit=emit,
+                    job_id=job_id,
+                    wiki_id=wiki_id,
                 )
 
                 try:
@@ -2709,13 +2799,22 @@ async def _crawl_single_wiki_async(
                     "wiki_id": updated_wiki.id,
                     "candidate_url": updated_wiki.candidate_url,
                     "wiki_engine": updated_wiki.wiki_engine,
+                    "pass2_status": updated_wiki.pass2_status,
                     "ai_verdict": updated_wiki.ai_verdict,
                     "ai_activity_score": updated_wiki.ai_activity_score,
                     "dominant_population": updated_wiki.dominant_population,
+                    "pages_crawled_count": pages_crawled,
+                    "total_pages_on_wiki": updated_wiki.pages_crawled_count,
                     "findings_count": updated_wiki.findings_count,
                     "revisions_analyzed_count": updated_wiki.revisions_analyzed_count,
                     "rejected_findings_count": rejected_findings_total,
                     "gate_rejection_counts": dict(gate_rejections),
+                    "error_reason": updated_wiki.error_reason,
+                    "rejection_summary": updated_wiki.rejection_summary,
+                    "wiki_index": wiki_index,
+                    "wikis_planned": wikis_planned,
+                    "is_cluster_failover": is_cluster_failover,
+                    "failover_from_wiki_id": failover_from_wiki_id,
                 },
             )
     except Exception as exc:
@@ -2738,6 +2837,9 @@ async def _resolve_missing_target_ips_for_limiter(
     host_to_ip: dict[str, str],
     *,
     timeout_sec: float = 1.5,
+    max_concurrency: int = 24,
+    emit: Callable[[str, dict[str, Any]], None] | None = None,
+    job_id: int | None = None,
 ) -> dict[str, str]:
     """Resolve missing backend IPs for direct `seed_urls` targets so shared-IP clusters share rate limits."""
     unresolved: dict[str, list[WikiTarget]] = {}
@@ -2760,20 +2862,58 @@ async def _resolve_missing_target_ips_for_limiter(
     if not unresolved:
         return host_to_ip
 
+    total_hosts = len(unresolved)
+    started_at = time.monotonic()
+    last_progress_at = started_at
+    checked_hosts = 0
+    resolved_hosts = 0
+    if emit is not None:
+        emit(
+            "pass2_dns_resolving",
+            {
+                "pass2_job_id": job_id,
+                "unresolved_hosts": total_hosts,
+                "total_targets": len(targets),
+            },
+        )
+
     loop = asyncio.get_running_loop()
+    dns_sem = asyncio.Semaphore(max(1, int(max_concurrency)))
 
     async def _lookup_one(host: str) -> tuple[str, str]:
-        try:
-            infos = await asyncio.wait_for(
-                loop.getaddrinfo(host, None, type=socket.SOCK_STREAM),
-                timeout=timeout_sec,
-            )
-            for _fam, _typ, _proto, _canon, sockaddr in infos:
-                if sockaddr and sockaddr[0]:
-                    return host, str(sockaddr[0]).strip()
-        except Exception:
-            pass
-        return host, ""
+        nonlocal checked_hosts, resolved_hosts, last_progress_at
+        resolved_ip = ""
+        async with dns_sem:
+            try:
+                infos = await asyncio.wait_for(
+                    loop.getaddrinfo(host, None, type=socket.SOCK_STREAM),
+                    timeout=timeout_sec,
+                )
+                for _fam, _typ, _proto, _canon, sockaddr in infos:
+                    if sockaddr and sockaddr[0]:
+                        resolved_ip = str(sockaddr[0]).strip()
+                        break
+            except Exception:
+                pass
+        checked_hosts += 1
+        if resolved_ip and resolved_ip not in ("0.0.0.0", "::") and not is_loopback_host(resolved_ip):
+            resolved_hosts += 1
+        if emit is not None and checked_hosts < total_hosts:
+            now = time.monotonic()
+            if (now - last_progress_at) >= 2.5 or (checked_hosts % 100 == 0):
+                last_progress_at = now
+                emit(
+                    "pass2_dns_progress",
+                    {
+                        "pass2_job_id": job_id,
+                        "checked_hosts": checked_hosts,
+                        "total_hosts": total_hosts,
+                        "resolved_hosts": resolved_hosts,
+                        "unresolved_hosts": checked_hosts - resolved_hosts,
+                        "elapsed_sec": round(now - started_at, 2),
+                    },
+                )
+        return host, resolved_ip
 
     results = await asyncio.gather(*(_lookup_one(h) for h in unresolved), return_exceptions=False)
     for host, resolved_ip in results:
@@ -2785,6 +2925,18 @@ async def _resolve_missing_target_ips_for_limiter(
             for t_obj in unresolved.get(host) or ():
                 if not (t_obj.ip_address or "").strip():
                     t_obj.ip_address = resolved_ip
+
+    if emit is not None:
+        emit(
+            "pass2_dns_resolved",
+            {
+                "pass2_job_id": job_id,
+                "total_hosts": total_hosts,
+                "resolved_hosts": resolved_hosts,
+                "unresolved_hosts": total_hosts - resolved_hosts,
+                "elapsed_sec": round(time.monotonic() - started_at, 2),
+            },
+        )
     return host_to_ip
 
 
@@ -3000,7 +3152,11 @@ async def execute_pass2_crawl_async(
 
     browser_pool: BrowserBackend | None = None
     active_browser_engine = requested_engine
+    browser_fallback_reason: str | None = None
     if targets and requested_engine in ("selenium", "hybrid", "playwright"):
+        def _browser_status_cb(status: str, detail: dict[str, Any]) -> None:
+            _emit("pass2_browser_status", {"pass2_job_id": job.id, "status": status, **detail})
+
         try:
             browser_pool = create_browser_pool(
                 browser_engine=requested_engine,
@@ -3008,27 +3164,45 @@ async def execute_pass2_crawl_async(
                 headless=config.headless,
                 page_timeout_sec=max(5.0, float(config.request_timeout_sec)),
                 render_settle_ms=settings.pass2_render_settle_ms,
+                status_callback=_browser_status_cb,
             )
             if browser_pool is None:
                 active_browser_engine = "httpx"
-        except Exception:
+        except Exception as exc:
             browser_pool = None
             active_browser_engine = "httpx"
+            browser_fallback_reason = f"{type(exc).__name__}: {exc}"[:300]
             repo.update_pass2_job(job.id, browser_engine="httpx")
             session.commit()
 
+    clustered_aliases_count = sum(len(v) for v in cluster_aliases_by_primary.values())
     _emit(
         "pass2_started",
         {
             "pass2_job_id": job.id,
             "name": job.name,
             "wikis_planned": len(targets),
+            "clustered_aliases_count": clustered_aliases_count,
             "concurrency": cfg_payload["concurrency"],
             "max_pages_per_wiki": cfg_payload["max_pages_per_wiki"],
+            "max_depth": cfg_payload["max_depth"],
+            "requested_browser_engine": requested_engine,
             "browser_engine": active_browser_engine,
             "browser_pool_size": pool_size,
+            "headless": cfg_payload["headless"],
+            "capture_screenshots": cfg_payload["capture_screenshots"],
         },
     )
+    if browser_fallback_reason:
+        _emit(
+            "pass2_browser_fallback",
+            {
+                "pass2_job_id": job.id,
+                "requested_browser_engine": requested_engine,
+                "active_browser_engine": active_browser_engine,
+                "error": browser_fallback_reason,
+            },
+        )
 
     total_pages = 0
     total_revs = 0
@@ -3061,7 +3235,12 @@ async def execute_pass2_crawl_async(
                 if u_host:
                     host_to_ip[u_host] = a_obj.ip_address
 
-    await _resolve_missing_target_ips_for_limiter(targets, host_to_ip)
+    await _resolve_missing_target_ips_for_limiter(
+        targets,
+        host_to_ip,
+        emit=_emit,
+        job_id=job.id,
+    )
 
     host_limiter = HostRateLimiter(
         max_per_host=2,
@@ -3083,6 +3262,8 @@ async def execute_pass2_crawl_async(
     )
     fetch_sem = asyncio.Semaphore(worker_concurrency)
     job_id = int(job.id)
+    wikis_planned_count = len(targets)
+    wiki_started_seq = 0
 
     try:
         async with httpx.AsyncClient(
@@ -3096,7 +3277,7 @@ async def execute_pass2_crawl_async(
 
             async def _wiki_worker() -> None:
                 nonlocal total_pages, total_revs, total_findings, total_rejected
-                nonlocal wikis_with_ai, wikis_completed, wikis_failed, was_stopped
+                nonlocal wikis_with_ai, wikis_completed, wikis_failed, was_stopped, wiki_started_seq
                 while True:
                     if ctrl.stopped.is_set():
                         was_stopped = True
@@ -3105,6 +3286,8 @@ async def execute_pass2_crawl_async(
                         wiki = next(wiki_iter)
                     except StopIteration:
                         break
+                    wiki_started_seq += 1
+                    current_wiki_idx = wiki_started_seq
                     target_id = int(wiki.id)
                     target_url = str(wiki.candidate_url or "")
                     try:
@@ -3124,6 +3307,8 @@ async def execute_pass2_crawl_async(
                             base_findings=total_findings,
                             fetch_sem=fetch_sem,
                             progress_totals=progress_totals,
+                            wiki_index=current_wiki_idx,
+                            wikis_planned=wikis_planned_count,
                         )
                         total_pages += p_cnt
                         total_revs += r_cnt
@@ -3173,6 +3358,10 @@ async def execute_pass2_crawl_async(
                                         base_findings=total_findings,
                                         fetch_sem=fetch_sem,
                                         progress_totals=progress_totals,
+                                        wiki_index=current_wiki_idx,
+                                        wikis_planned=wikis_planned_count,
+                                        is_cluster_failover=True,
+                                        failover_from_wiki_id=target_id,
                                     )
                                     total_pages += ap_cnt
                                     total_revs += ar_cnt
@@ -3292,6 +3481,42 @@ async def execute_pass2_crawl_async(
             finished=True,
         )
         session.commit()
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        stopped_pages = max(total_pages, progress_totals["pages"])
+        stopped_revs = max(total_revs, progress_totals["revs"])
+        stopped_findings = max(total_findings, progress_totals["findings"])
+        stopped_rejected = max(total_rejected, progress_totals["rejected"])
+        try:
+            session.rollback()
+            repo.update_pass2_job(
+                job_id,
+                status="stopped",
+                pages_crawled=stopped_pages,
+                revisions_extracted=stopped_revs,
+                findings_count=stopped_findings,
+                rejected_findings_count=stopped_rejected,
+                gate_rejection_counts=dict(agg_gate_rejections),
+                browser_engine=active_browser_engine,
+                wikis_with_ai_count=wikis_with_ai,
+                finished=True,
+            )
+            session.commit()
+        except Exception:
+            pass
+        _emit(
+            "pass2_stopped",
+            {
+                "pass2_job_id": job_id,
+                "status": "stopped",
+                "wikis_completed": wikis_completed,
+                "wikis_failed": wikis_failed,
+                "wikis_with_ai_count": wikis_with_ai,
+                "pages_crawled": stopped_pages,
+                "revisions_extracted": stopped_revs,
+                "findings_count": stopped_findings,
+            },
+        )
+        raise
     except Exception:
         session.rollback()
         repo.update_pass2_job(

@@ -42,6 +42,7 @@ uv run sentinal-wiki-spider import-targets preset:german_untested_wikis
 # Crawl one or more presets directly (or pass preset:* as a positional argument)
 uv run sentinal-wiki-spider crawl --preset prowiki-wikiservice --preset oddmuse-wikis --browser-engine selenium
 uv run sentinal-wiki-spider crawl preset:all --browser-engine httpx
+# Live progress logs stream automatically during crawls (use -v/--verbose for extra details or -q/--quiet for minimal output)
 ```
 
 The REST API exposes `GET /api/presets`, `GET /api/presets/detail?preset_id=...`, and `preset_ids` / `preset:*` support on `POST /api/targets/import` and `POST /api/pass2/crawl`, and the Web UI provides one-click preset pills and a folder/search preset browser on the **Crawl & Targets** page.

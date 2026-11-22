@@ -7,7 +7,7 @@ import sqlite3
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import httpx
 import typer
@@ -17,6 +17,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from sentinal_wiki_spider import __version__
+from sentinal_wiki_spider.cli_logging import CLICrawlLogger
 from sentinal_wiki_spider.config import settings
 from sentinal_wiki_spider.crawler.pass2_orchestrator import Pass2JobConfig, execute_pass2_crawl
 from sentinal_wiki_spider.db.engine import export_sqlite_snapshot_bytes, get_session, init_db
@@ -176,7 +177,13 @@ def _execute_cli_crawl(
     pass2_workers: int | None,
     workers: int | None,
     urls: list[str] | None,
+    verbose: bool = False,
+    quiet: bool = False,
 ) -> None:
+    if verbose and quiet:
+        console.print("[red]Cannot combine --verbose (-v) and --quiet (-q).[/red]")
+        raise typer.Exit(code=2)
+
     eff_browser = _validate_browser_engine(browser_engine)
     eff_workers = (
         pass2_workers
@@ -184,6 +191,7 @@ def _execute_cli_crawl(
         else (workers if workers is not None else concurrency)
     )
     norm_engine = engine.strip().lower() if engine and engine.strip() else None
+    crawl_log = CLICrawlLogger(console, verbose=verbose, quiet=quiet)
 
     preset_specs: list[str] = []
     for raw_preset in preset or []:
@@ -231,41 +239,77 @@ def _execute_cli_crawl(
 
     try:
         if preset_specs:
-            preset_records = load_preset_target_records_many(preset_specs, raise_on_unknown=True)
-            console.print(
-                f"[cyan]Loaded preset targets[/cyan]: {len(preset_records)} unique wiki URL(s) "
-                f"from {len(preset_specs)} preset spec(s)"
+            crawl_log.log_phase(
+                "PRESET",
+                f"Loading preset specification(s): {', '.join(preset_specs)}...",
+                style="cyan",
             )
+            matched_presets_by_id: dict[str, Any] = {}
+            for spec in preset_specs:
+                for p in resolve_matching_presets(spec, include_targets=False):
+                    matched_presets_by_id.setdefault(p.preset_id, p)
+            preset_records = load_preset_target_records_many(preset_specs, raise_on_unknown=True)
+            matched_files_note = (
+                f" ({len(matched_presets_by_id)} preset file(s) matched)"
+                if matched_presets_by_id
+                else ""
+            )
+            crawl_log.log_phase(
+                "PRESET",
+                (
+                    f"Loaded preset targets: {len(preset_records)} unique wiki URL(s) "
+                    f"from {len(preset_specs)} preset spec(s){matched_files_note}"
+                ),
+                style="bold cyan",
+                force=True,
+            )
+            if verbose and matched_presets_by_id:
+                for p in matched_presets_by_id.values():
+                    crawl_log.log_info(
+                        f"  preset {p.preset_id} ({p.relative_path}): {p.target_count} URL(s)",
+                        tag="PRESET",
+                    )
             imported_records.extend(preset_records)
         if input_targets is not None:
             if not input_targets.is_file():
                 raise FileNotFoundError(f"Target handoff file not found: {input_targets}")
+            crawl_log.log_phase("IMPORT", f"Reading targets from {input_targets}...", style="cyan")
             if _is_sqlite_file(input_targets):
-                imported_records.extend(
-                    load_targets_from_pass1_sqlite(
-                        input_targets,
-                        only_wikis=True,
-                        min_wiki_score=float(min_wiki_score) if min_wiki_score is not None else 0.0,
-                    )
-                )
-            else:
-                imported_records.extend(load_targets_from_file(input_targets))
-        if from_pass1_db is not None:
-            imported_records.extend(
-                load_targets_from_pass1_sqlite(
-                    from_pass1_db,
+                file_records = load_targets_from_pass1_sqlite(
+                    input_targets,
                     only_wikis=True,
                     min_wiki_score=float(min_wiki_score) if min_wiki_score is not None else 0.0,
                 )
+            else:
+                file_records = load_targets_from_file(input_targets)
+            crawl_log.log_phase("IMPORT", f"Loaded {len(file_records)} target record(s) from {input_targets}", style="cyan")
+            imported_records.extend(file_records)
+        if from_pass1_db is not None:
+            crawl_log.log_phase("IMPORT", f"Reading confirmed wikis from Pass 1 SQLite DB {from_pass1_db}...", style="cyan")
+            db_import_records = load_targets_from_pass1_sqlite(
+                from_pass1_db,
+                only_wikis=True,
+                min_wiki_score=float(min_wiki_score) if min_wiki_score is not None else 0.0,
             )
+            crawl_log.log_phase(
+                "IMPORT",
+                f"Loaded {len(db_import_records)} target record(s) from {from_pass1_db}",
+                style="cyan",
+            )
+            imported_records.extend(db_import_records)
         if from_pass1_api is not None:
-            imported_records.extend(
-                fetch_targets_from_pass1_api(
-                    from_pass1_api,
-                    only_wikis=True,
-                    min_wiki_score=float(min_wiki_score) if min_wiki_score is not None else 0.35,
-                )
+            crawl_log.log_phase("IMPORT", f"Fetching confirmed wikis from Pass 1 API {from_pass1_api}...", style="cyan")
+            api_records = fetch_targets_from_pass1_api(
+                from_pass1_api,
+                only_wikis=True,
+                min_wiki_score=float(min_wiki_score) if min_wiki_score is not None else 0.35,
             )
+            crawl_log.log_phase(
+                "IMPORT",
+                f"Fetched {len(api_records)} target record(s) from {from_pass1_api}",
+                style="cyan",
+            )
+            imported_records.extend(api_records)
     except (FileNotFoundError, ValueError, sqlite3.Error, httpx.HTTPError, httpx.InvalidURL) as exc:
         console.print(f"[red]Target import failed:[/red] {exc}")
         raise typer.Exit(code=1)
@@ -276,6 +320,11 @@ def _execute_cli_crawl(
         target_ids: list[int] = []
 
         if imported_records:
+            crawl_log.log_phase(
+                "IMPORT",
+                f"Ingesting {len(imported_records)} target(s) into Pass 2 database...",
+                style="cyan",
+            )
             ingest_res = ingest_discovered_targets(
                 session,
                 imported_records,
@@ -283,10 +332,15 @@ def _execute_cli_crawl(
                 min_wiki_score=float(min_wiki_score) if min_wiki_score is not None else 0.0,
             )
             session.commit()
-            console.print(
-                f"[cyan]Imported Pass 1 targets[/cyan]: recorded={ingest_res['imported_count']}, "
-                f"crawlable={len(ingest_res['crawlable_wiki_ids'])}, "
-                f"skipped_restricted={ingest_res['skipped_restricted_count']}"
+            crawl_log.log_phase(
+                "IMPORT",
+                (
+                    f"Imported Pass 1 targets: recorded={ingest_res['imported_count']}, "
+                    f"crawlable={len(ingest_res['crawlable_wiki_ids'])}, "
+                    f"skipped_restricted={ingest_res['skipped_restricted_count']}"
+                ),
+                style="cyan",
+                force=True,
             )
             for wid in ingest_res["crawlable_wiki_ids"]:
                 row = repo.get_wiki_target(wid)
@@ -339,6 +393,21 @@ def _execute_cli_crawl(
             )
             raise typer.Exit(code=1)
 
+        total_queued = len(target_ids) + len(clean_urls)
+        browser_details = (
+            f"{eff_browser} (pool={browser_pool_size}, headless={headless}, screenshots={screenshots})"
+            if eff_browser != "httpx"
+            else "httpx"
+        )
+        crawl_log.log_phase(
+            "START",
+            (
+                f"Launching Pass 2 crawl: targets={total_queued}, engine={browser_details}, "
+                f"workers={eff_workers}, max_pages={max_pages}, max_depth={max_depth}"
+            ),
+            style="bold green",
+        )
+
         cfg = Pass2JobConfig(
             name="CLI Pass 2 Deep Wiki Crawl",
             wiki_target_ids=target_ids,
@@ -351,11 +420,23 @@ def _execute_cli_crawl(
             headless=headless,
             capture_screenshots=screenshots,
         )
-        summary = execute_pass2_crawl(session, cfg)
+        try:
+            summary = execute_pass2_crawl(session, cfg, event_callback=crawl_log)
+        except KeyboardInterrupt:
+            snap = crawl_log.stats_snapshot()
+            console.print(
+                f"\n[yellow]Interrupted by user (Ctrl+C)[/yellow]: "
+                f"wikis={snap['wikis_finished']}/{snap['wikis_planned']}, "
+                f"pages={snap['pages_crawled']}, findings={snap['findings_detected']}, "
+                f"elapsed={crawl_log.format_elapsed()}. Progress has been saved to the database."
+            )
+            raise typer.Exit(code=130)
+
         if compile_vault or vault_dir is not None:
             out_vault = vault_dir or (
                 Path(settings.evidence_vault_dir) / f"run_{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}"
             )
+            crawl_log.log_phase("VAULT", f"Compiling LLM Evidence Vault to {out_vault}...", style="cyan")
             crawled_ids = [int(w["id"]) for w in (summary.get("wikis") or []) if w.get("id")]
             vault_res = compile_vault_from_db(
                 session,
@@ -373,7 +454,8 @@ def _execute_cli_crawl(
         f"workers={summary.get('concurrency', eff_workers)}, "
         f"wikis={summary['wikis_crawled']}, pages={summary['pages_crawled']}, "
         f"revisions={summary['revisions_extracted']}, findings={summary['findings_count']}, "
-        f"rejected={summary.get('rejected_findings_count', 0)}"
+        f"rejected={summary.get('rejected_findings_count', 0)}, "
+        f"elapsed={crawl_log.format_elapsed()}"
     )
     _print_pass2_verdict_table(summary.get("wikis") or [])
 
@@ -456,6 +538,14 @@ def cmd_crawl(
         int | None,
         typer.Option("--workers", min=1, help="Alias for --pass2-workers."),
     ] = None,
+    verbose: Annotated[
+        bool,
+        typer.Option("--verbose", "-v", help="Show detailed live crawl logs (browser verdicts, gate counts, preset breakdown)."),
+    ] = False,
+    quiet: Annotated[
+        bool,
+        typer.Option("--quiet", "-q", help="Suppress live per-page/per-wiki crawl logs and show only errors and final summary."),
+    ] = False,
     urls: Annotated[
         list[str] | None,
         typer.Argument(help="Optional explicit wiki URLs or preset:* specs to crawl directly."),
@@ -484,6 +574,8 @@ def cmd_crawl(
         pass2_workers=pass2_workers,
         workers=workers,
         urls=urls,
+        verbose=verbose,
+        quiet=quiet,
     )
 
 
@@ -518,8 +610,20 @@ def cmd_import_targets(
     max_pages: Annotated[int, typer.Option("--max-pages", min=1, help="Max pages per wiki when --crawl is set.")] = 30,
     max_depth: Annotated[int, typer.Option("--max-depth", min=0, help="Max link hop depth when --crawl is set.")] = 2,
     concurrency: Annotated[int, typer.Option("--concurrency", min=1, help="Crawl workers when --crawl is set.")] = 16,
+    verbose: Annotated[
+        bool,
+        typer.Option("--verbose", "-v", help="Show detailed live crawl logs when --crawl is enabled."),
+    ] = False,
+    quiet: Annotated[
+        bool,
+        typer.Option("--quiet", "-q", help="Suppress live per-page/per-wiki crawl logs when --crawl is enabled."),
+    ] = False,
 ) -> None:
     """Import discovered wiki targets from a Pass 1 file, Pass 1 SQLite DB, or Pass 1 REST API."""
+    if verbose and quiet:
+        console.print("[red]Cannot combine --verbose (-v) and --quiet (-q).[/red]")
+        raise typer.Exit(code=2)
+
     eff_browser = _validate_browser_engine(browser_engine)
     raw_source = str(source or "")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_source):
@@ -581,6 +685,16 @@ def cmd_import_targets(
             if not res["crawlable_wiki_ids"]:
                 console.print("[yellow]No crawlable wikis among imported targets.[/yellow]")
                 return
+            crawl_log = CLICrawlLogger(console, verbose=verbose, quiet=quiet)
+            crawl_log.log_phase(
+                "START",
+                (
+                    f"Launching Pass 2 crawl: targets={len(res['crawlable_wiki_ids'])}, "
+                    f"engine={eff_browser}, workers={concurrency}, "
+                    f"max_pages={max_pages}, max_depth={max_depth}"
+                ),
+                style="bold green",
+            )
             cfg = Pass2JobConfig(
                 name=f"CLI Import & Crawl ({source_kind})",
                 wiki_target_ids=res["crawlable_wiki_ids"],
@@ -589,11 +703,21 @@ def cmd_import_targets(
                 max_depth=max_depth,
                 browser_engine=eff_browser,
             )
-            summary = execute_pass2_crawl(session, cfg)
+            try:
+                summary = execute_pass2_crawl(session, cfg, event_callback=crawl_log)
+            except KeyboardInterrupt:
+                snap = crawl_log.stats_snapshot()
+                console.print(
+                    f"\n[yellow]Interrupted by user (Ctrl+C)[/yellow]: "
+                    f"wikis={snap['wikis_finished']}/{snap['wikis_planned']}, "
+                    f"pages={snap['pages_crawled']}, findings={snap['findings_detected']}, "
+                    f"elapsed={crawl_log.format_elapsed()}. Progress has been saved to the database."
+                )
+                raise typer.Exit(code=130)
             console.print(
                 f"[green]Pass 2 completed[/green]: wikis={summary['wikis_crawled']}, "
                 f"pages={summary['pages_crawled']}, revisions={summary['revisions_extracted']}, "
-                f"findings={summary['findings_count']}"
+                f"findings={summary['findings_count']}, elapsed={crawl_log.format_elapsed()}"
             )
             _print_pass2_verdict_table(summary.get("wikis") or [])
             return
