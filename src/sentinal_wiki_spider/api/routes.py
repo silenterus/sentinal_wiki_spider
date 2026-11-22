@@ -93,6 +93,15 @@ from sentinal_wiki_spider.forensics.target_ingestor import (
 )
 from sentinal_wiki_spider.forensics.vault_compiler import compile_vault_from_db
 from sentinal_wiki_spider.handoff_models import DiscoveredWikiTargetRecord
+from sentinal_wiki_spider.presets import (
+    get_wiki_preset,
+    get_wiki_presets,
+    is_preset_spec,
+    load_preset_target_records_many,
+    serialize_wiki_preset,
+    summarize_preset_groups,
+    validate_preset_spec_syntax,
+)
 from sentinal_wiki_spider.validation_models import (
     BrowserDOMVerdict,
     DecodedPayloadRecord,
@@ -128,6 +137,7 @@ class Pass2CrawlRequest(BaseModel):
     name: str = "Pass 2 Deep Wiki AI Crawl"
     wiki_target_ids: list[Annotated[int, Field(ge=1)]] = Field(default_factory=list)
     seed_urls: list[str] = Field(default_factory=list)
+    preset_ids: list[str] = Field(default_factory=list)
     only_unverified: bool = False
     min_wiki_score: float = Field(default=0.35, ge=0.0, le=1.0, allow_inf_nan=False)
     concurrency: int = Field(default=16, ge=1, le=512)
@@ -151,6 +161,7 @@ class Pass2CrawlRequest(BaseModel):
 
 class ImportTargetsRequest(BaseModel):
     targets: list[DiscoveredWikiTargetRecord] = Field(default_factory=list)
+    preset_ids: list[str] = Field(default_factory=list)
     raw_content: str | None = None
     format_hint: str = "auto"
     pass1_sqlite_path: str | None = None
@@ -263,35 +274,108 @@ def _validate_sqlite_import_path(raw_path: str) -> Path:
     return path
 
 
-def _validate_seed_urls_list(seed_urls: list[str] | None) -> list[str]:
-    validated: list[str] = []
+def _validate_seed_urls_and_presets(
+    seed_urls: list[str] | None,
+    preset_ids: list[str] | None = None,
+) -> tuple[list[str], list[str], list[DiscoveredWikiTargetRecord]]:
+    validated_urls: list[str] = []
+    collected_preset_specs: list[str] = []
+
+    for raw_pid in preset_ids or []:
+        raw_str = str(raw_pid or "")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_str):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid preset_id (contains control characters): {raw_pid!r}",
+            )
+        trimmed = raw_str.strip()
+        if not trimmed:
+            raise HTTPException(status_code=400, detail="Preset ID cannot be empty.")
+        try:
+            clean_pid = validate_preset_spec_syntax(trimmed)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if clean_pid not in collected_preset_specs:
+            collected_preset_specs.append(clean_pid)
+
     for raw in seed_urls or []:
         raw_str = str(raw or "")
         if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_str):
-            raise HTTPException(status_code=400, detail=f"Invalid seed URL (contains control characters): {raw!r}")
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid seed URL (contains control characters): {raw!r}",
+            )
         trimmed = raw_str.strip()
         if not trimmed:
+            continue
+        if is_preset_spec(trimmed):
+            try:
+                clean_pid = validate_preset_spec_syntax(trimmed)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if clean_pid not in collected_preset_specs:
+                collected_preset_specs.append(clean_pid)
             continue
         try:
             clean = validate_and_normalize_http_url(trimmed, canonicalize=True)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if clean not in validated:
-            validated.append(clean)
-    return validated
+        if clean not in validated_urls:
+            validated_urls.append(clean)
+
+    preset_records: list[DiscoveredWikiTargetRecord] = []
+    if collected_preset_specs:
+        try:
+            preset_records = load_preset_target_records_many(
+                collected_preset_specs,
+                raise_on_unknown=True,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return validated_urls, collected_preset_specs, preset_records
 
 
 def _launch_pass2_crawl(req: Pass2CrawlRequest) -> dict[str, Any]:
-    clean_seeds = _validate_seed_urls_list(req.seed_urls)
+    clean_seeds, preset_specs, preset_records = _validate_seed_urls_and_presets(
+        req.seed_urls,
+        req.preset_ids,
+    )
     if any(int(x) <= 0 for x in req.wiki_target_ids):
         raise HTTPException(
             status_code=400,
             detail="wiki_target_ids must contain only positive integer IDs (>= 1).",
         )
+    had_explicit_targets = bool(req.wiki_target_ids) or bool(clean_seeds) or bool(preset_specs)
     with get_session() as session:
         repo = WikiSpiderRepository(session)
         target_ids = list(dict.fromkeys(int(x) for x in req.wiki_target_ids))
-        if not target_ids and not clean_seeds:
+        if preset_records:
+            if req.source_pass1_job_id is not None:
+                preset_records = [
+                    rec.model_copy(update={"source_pass1_job_id": req.source_pass1_job_id})
+                    if rec.source_pass1_job_id is None
+                    else rec
+                    for rec in preset_records
+                ]
+            preset_ingest = ingest_discovered_targets(
+                session,
+                preset_records,
+                only_wikis=False,
+                min_wiki_score=0.0,
+            )
+            session.commit()
+            for wid in preset_ingest["crawlable_wiki_ids"]:
+                row = repo.get_wiki_target(wid)
+                if row is None:
+                    continue
+                if req.only_unverified and (
+                    row.ai_verdict != "unverified" or row.pass2_status in ("running", "queued")
+                ):
+                    continue
+                if wid not in target_ids:
+                    target_ids.append(wid)
+        if not had_explicit_targets and not target_ids and not clean_seeds:
             confirmed = repo.list_wiki_targets(
                 only_wikis=True,
                 min_wiki_score=req.min_wiki_score,
@@ -398,23 +482,67 @@ def api_overview() -> dict[str, Any]:
         return repo.get_overview()
 
 
+@router.get("/presets")
+def api_presets(
+    group: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    include_targets: bool = Query(default=False),
+) -> dict[str, Any]:
+    """List dynamically discovered wiki preset files from `settings.presets_dir`."""
+    all_presets = get_wiki_presets(include_targets=False)
+    groups = summarize_preset_groups(all_presets)
+    if group is None and not (q or "").strip() and not include_targets:
+        filtered = all_presets
+    else:
+        filtered = get_wiki_presets(
+            include_targets=include_targets,
+            group=group,
+            query=q,
+        )
+    return {
+        "presets_dir": str(Path(settings.presets_dir).resolve()),
+        "total": len(filtered),
+        "total_all": len(all_presets),
+        "total_targets": sum(p.target_count for p in filtered),
+        "groups": groups,
+        "presets": [
+            serialize_wiki_preset(p, include_targets=include_targets)
+            for p in filtered
+        ],
+    }
+
+
+@router.get("/presets/detail")
+def api_preset_detail(preset_id: str = Query(..., min_length=1)) -> dict[str, Any]:
+    """Return full metadata and target URL list for one wiki preset file."""
+    try:
+        clean_id = validate_preset_spec_syntax(preset_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    preset = get_wiki_preset(clean_id, include_targets=True)
+    if preset is None:
+        raise HTTPException(status_code=404, detail=f"Preset not found: {preset_id}")
+    return serialize_wiki_preset(preset, include_targets=True)
+
+
 @router.post("/targets/import")
 async def api_import_targets(req: ImportTargetsRequest) -> dict[str, Any]:
-    """Import discovered wiki targets from Pass 1 JSONL/JSON/CSV/URLs, Pass 1 SQLite, or Pass 1 API."""
+    """Import discovered wiki targets from Pass 1 JSONL/JSON/CSV/URLs, presets, Pass 1 SQLite, or Pass 1 API."""
     if not (
         req.targets
+        or req.preset_ids
         or (req.raw_content and req.raw_content.strip())
         or (req.pass1_sqlite_path and req.pass1_sqlite_path.strip())
         or (req.pass1_api_url and req.pass1_api_url.strip())
     ):
         raise HTTPException(
             status_code=400,
-            detail="Provide at least one of targets, raw_content, pass1_sqlite_path, or pass1_api_url.",
+            detail="Provide at least one of targets, preset_ids, raw_content, pass1_sqlite_path, or pass1_api_url.",
         )
 
-    # Validate crawl_config.seed_urls upfront before committing imported rows
-    if req.auto_crawl and req.crawl_config and req.crawl_config.seed_urls:
-        _validate_seed_urls_list(req.crawl_config.seed_urls)
+    # Validate crawl_config.seed_urls & preset_ids upfront before committing imported rows
+    if req.auto_crawl and req.crawl_config and (req.crawl_config.seed_urls or req.crawl_config.preset_ids):
+        _validate_seed_urls_and_presets(req.crawl_config.seed_urls, req.crawl_config.preset_ids)
 
     collected: list[DiscoveredWikiTargetRecord] = []
 
@@ -424,6 +552,22 @@ async def api_import_targets(req: ImportTargetsRequest) -> dict[str, Any]:
             if req.pass1_job_id is not None and item_dict.get("source_pass1_job_id") is None:
                 item_dict["source_pass1_job_id"] = req.pass1_job_id
             collected.append(_coerce_dict_to_handoff_record(item_dict))
+
+        if req.preset_ids:
+            for raw_pid in req.preset_ids:
+                if any(ord(ch) < 32 or ord(ch) == 127 for ch in str(raw_pid or "")):
+                    raise ValueError(f"Invalid preset_id (contains control characters): {raw_pid!r}")
+                if not str(raw_pid or "").strip():
+                    raise ValueError("Preset ID cannot be empty.")
+            preset_records = load_preset_target_records_many(req.preset_ids, raise_on_unknown=True)
+            if req.pass1_job_id is not None:
+                preset_records = [
+                    rec.model_copy(update={"source_pass1_job_id": req.pass1_job_id})
+                    if rec.source_pass1_job_id is None
+                    else rec
+                    for rec in preset_records
+                ]
+            collected.extend(preset_records)
 
         if req.raw_content and req.raw_content.strip():
             raw_records = parse_handoff_payload(req.raw_content, format_hint=req.format_hint)

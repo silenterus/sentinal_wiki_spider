@@ -213,7 +213,7 @@ def test_pass2_cross_phase_ast_and_ui_static_audit() -> None:
     # No inline event handlers or inline scripts (strict CSP)
     assert re.search(r"\bon[a-z]+\s*=", html, re.I) is None
     assert re.search(r"<script(?![^>]*\bsrc=)[^>]*>", html, re.I) is None
-    assert "/api/presets" not in js
+    assert "/api/presets" in js
     assert "/api/pass1/" not in js
 
     html_ids = set(re.findall(r'\bid="([^"]+)"', html))
@@ -225,12 +225,12 @@ def test_pass2_cross_phase_ast_and_ui_static_audit() -> None:
 
 
 def test_cli_help_removed_pass1_commands_and_static_commands(isolated_pass2_env: dict[str, Any]) -> None:
-    """Verify CLI exposes Pass 2 commands, removes pass1/two-pass/presets, and runs audit-sigs/rules/status."""
+    """Verify CLI exposes Pass 2 commands (including presets), removes pass1/two-pass, and runs audit-sigs/rules/status."""
     res_help = runner.invoke(cli_app, ["--help"])
     assert res_help.exit_code == 0
-    for expected in ("ui", "crawl", "pass2", "import-targets", "compile-vault", "audit-sigs", "wikis", "rules", "export", "status"):
+    for expected in ("ui", "crawl", "pass2", "import-targets", "presets", "compile-vault", "audit-sigs", "wikis", "rules", "export", "status"):
         assert expected in res_help.output
-    for removed in ("pass1", "two-pass", "presets"):
+    for removed in ("pass1", "two-pass"):
         assert re.search(rf"^\s*│\s*{re.escape(removed)}\s", res_help.output, re.M) is None
 
     res_audit = runner.invoke(cli_app, ["audit-sigs"])
@@ -346,8 +346,10 @@ def test_api_routes_import_crawl_review_results_vault_ui_and_csp(isolated_pass2_
     app = create_app()
     try:
         with TestClient(app) as client:
-            # 1. Removed Pass 1 / preset endpoints must return 404/405
-            assert client.get("/api/presets").status_code == 404
+            # 1. Removed Pass 1 scanner endpoints must return 404 while Pass 2 /api/presets returns 200
+            r_presets = client.get("/api/presets")
+            assert r_presets.status_code == 200
+            assert isinstance(r_presets.json()["presets"], list)
             assert client.post("/api/pass1/scan", json={"ranges": ["127.0.0.1"]}).status_code == 404
             assert client.get("/api/pass1/jobs").status_code == 404
             assert client.get("/api/pass1/processed").status_code == 404

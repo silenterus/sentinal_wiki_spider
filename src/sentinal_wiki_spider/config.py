@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     repo_root: Path = Field(default_factory=_default_repo_root)
     data_dir: Path = Field(default_factory=lambda: _default_repo_root() / "data")
     exports_dir: Path = Field(default_factory=lambda: _default_repo_root() / "data" / "exports")
+    presets_dir: Path = Field(default_factory=lambda: _default_repo_root() / "presets")
     sources_dir: Path = Field(default_factory=lambda: _default_repo_root() / "sources")
     sigs_dir: Path = Field(default_factory=lambda: _default_repo_root() / "docs" / "sigs")
     db_url: str = Field(
@@ -106,6 +107,8 @@ class Settings(BaseSettings):
             self.screenshots_dir = self.data_dir / "screenshots"
         if "evidence_vault_dir" not in self.model_fields_set:
             self.evidence_vault_dir = self.data_dir / "evidence_vault"
+        if "presets_dir" not in self.model_fields_set:
+            self.presets_dir = self.repo_root / "presets"
         if "sources_dir" not in self.model_fields_set:
             self.sources_dir = self.repo_root / "sources"
         if "sigs_dir" not in self.model_fields_set:

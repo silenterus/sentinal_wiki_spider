@@ -61,15 +61,15 @@ _JSON_DB_COLUMN_MAP: tuple[tuple[str, str, Any], ...] = (
 
 def _infer_engine_from_url(url: str) -> str:
     low = (url or "").lower()
-    if "wiki.cgi" in low or "wiki2.cgi" in low:
+    if "wiki.cgi" in low or "wiki2.cgi" in low or "wikiservice.at" in low or "prowiki" in low:
         return "usemod_prowiki"
-    if "wiki.pl" in low:
+    if "wiki.pl" in low or "ludism.org" in low or "texteditors.org" in low:
         return "oddmuse"
     if "doku.php" in low:
         return "dokuwiki"
     if "pmwiki.php" in low:
         return "pmwiki"
-    if "index.php" in low or "api.php" in low or "/wiki/" in low:
+    if "index.php" in low or "api.php" in low or "/wiki/" in low or "special:" in low or "/w/" in low or "publictestwiki" in low:
         return "mediawiki"
     return "generic_wiki"
 
@@ -385,9 +385,34 @@ def _parse_plain_urls_payload(text: str) -> list[DiscoveredWikiTargetRecord]:
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        for token in re.split(r"[\s,]+", line):
+        cleaned = re.sub(r"\s+#.*$", "", line).strip()
+        if not cleaned:
+            continue
+        if (
+            cleaned.lower().startswith("preset:")
+            and "," not in cleaned
+            and not re.search(r"\s+(?:https?://|preset:)", cleaned, re.IGNORECASE)
+        ):
+            from sentinal_wiki_spider.presets import load_preset_target_records
+
+            for rec in load_preset_target_records(cleaned, raise_on_unknown=True):
+                if rec.candidate_url not in seen:
+                    seen.add(rec.candidate_url)
+                    records.append(rec)
+            continue
+        for token in re.split(r"[\s,]+", cleaned):
             tok = token.strip()
-            if not tok or not tok.lower().startswith(("http://", "https://")):
+            if not tok:
+                continue
+            if tok.lower().startswith("preset:"):
+                from sentinal_wiki_spider.presets import load_preset_target_records
+
+                for rec in load_preset_target_records(tok, raise_on_unknown=True):
+                    if rec.candidate_url not in seen:
+                        seen.add(rec.candidate_url)
+                        records.append(rec)
+                continue
+            if not tok.lower().startswith(("http://", "https://")):
                 continue
             rec = _record_from_plain_url(tok)
             if rec is not None and rec.candidate_url not in seen:

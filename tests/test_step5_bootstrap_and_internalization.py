@@ -40,9 +40,9 @@ SRC_ROOT = PASS2_ROOT / "src" / "sentinal_wiki_spider"
 
 
 def test_pass2_directory_hygiene_assets_and_zero_spider_subpackage() -> None:
-    """Pass 2 must have no spider/ subpackage, no presets/, 39 SIG_*.md docs, sources/, and create_sources.bat."""
+    """Pass 2 must have no spider/ subpackage, active presets/, 39 SIG_*.md docs, sources/, and create_sources.bat."""
     assert not (SRC_ROOT / "spider").exists(), "Pass 2 must not contain src/sentinal_wiki_spider/spider/"
-    assert not (PASS2_ROOT / "presets").exists(), "Pass 2 must not contain presets/"
+    assert (PASS2_ROOT / "presets").is_dir(), "Pass 2 must contain presets/"
 
     sigs_dir = PASS2_ROOT / "docs" / "sigs"
     assert sigs_dir.is_dir()
@@ -96,7 +96,6 @@ def test_pass2_config_defaults_removed_pass1_fields_and_path_derivation(
     assert settings.pass2_browser_engine == "selenium"
 
     removed_pass1_fields = (
-        "presets_dir",
         "pass1_concurrency",
         "pass1_connect_timeout_sec",
         "pass1_read_timeout_sec",
@@ -122,6 +121,7 @@ def test_pass2_config_defaults_removed_pass1_fields_and_path_derivation(
     assert s_root.exports_dir == custom_root / "data" / "exports"
     assert s_root.screenshots_dir == custom_root / "data" / "screenshots"
     assert s_root.evidence_vault_dir == custom_root / "data" / "evidence_vault"
+    assert s_root.presets_dir == custom_root / "presets"
     assert s_root.sources_dir == custom_root / "sources"
     assert s_root.sigs_dir == custom_root / "docs" / "sigs"
     assert s_root.sqlite_path == (custom_root / "data" / "sentinal_wiki_spider.db")

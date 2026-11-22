@@ -357,11 +357,11 @@ def mock_wiki_network():
 
 
 def test_standalone_no_pass1_or_sentinel_swarm_and_selenium_cdp_ready() -> None:
-    """Ensure src/sentinal_wiki_spider has zero imports of Pass 1 or sentinel_swarm, no spider/presets dirs, and ships Selenium 4 + CDP."""
+    """Ensure src/sentinal_wiki_spider has zero imports of Pass 1 or sentinel_swarm, no spider/ dir, active presets/, and ships Selenium 4 + CDP."""
     project_root = Path(__file__).resolve().parent.parent
     pkg_root = project_root / "src" / "sentinal_wiki_spider"
     assert not (pkg_root / "spider").exists()
-    assert not (project_root / "presets").exists()
+    assert (project_root / "presets").is_dir()
 
     py_files = list(pkg_root.rglob("*.py"))
     assert len(py_files) >= 15
@@ -1023,9 +1023,9 @@ def test_standalone_cli_subprocess_smoke(tmp_path: Path) -> None:
         timeout=15,
     )
     assert res_help.returncode == 0
-    for cmd in ("ui", "import-targets", "crawl", "wikis", "rules", "audit-sigs", "compile-vault", "export", "status"):
+    for cmd in ("ui", "import-targets", "crawl", "presets", "wikis", "rules", "audit-sigs", "compile-vault", "export", "status"):
         assert cmd in res_help.stdout
-    for removed in ("two-pass", "presets"):
+    for removed in ("two-pass",):
         assert removed not in res_help.stdout
 
     res_rules = subprocess.run(

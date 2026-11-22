@@ -10,6 +10,9 @@
   let currentPageDetail = null;
   let activePass2JobId = null;
   let pollTimer = null;
+  let availablePresets = [];
+  let availablePresetGroups = [];
+  let presetById = {};
   const selectedWikiIdsForPass2 = new Set();
   const collapsedWikiGroups = new Set();
   let lastLoadedWikis = [];
@@ -3024,8 +3027,239 @@
     }
   }
 
+  // ==================== WIKI PRESET BROWSER & SELECTION ====================
+  function getCrawlSeedLines() {
+    const box = document.getElementById("crawlSeedsInput");
+    const raw = String(box?.value || "").trim();
+    if (!raw || raw.startsWith("{") || raw.startsWith("[")) return [];
+    return raw
+      .split(/\r?\n/)
+      .map((ln) => ln.trim())
+      .filter((ln) => ln && !ln.startsWith("#"));
+  }
+
+  function getCrawlSeedTokens() {
+    const tokens = [];
+    for (const ln of getCrawlSeedLines()) {
+      const cleaned = ln.replace(/\s+#.*$/, "").trim();
+      if (!cleaned) continue;
+      if (cleaned.toLowerCase().startsWith("preset:") && !cleaned.includes(",") && !/\s+(?:https?:\/\/|preset:)/i.test(cleaned)) {
+        tokens.push(cleaned);
+        continue;
+      }
+      for (const tok of cleaned.split(/[\s,]+/)) {
+        const t = tok.trim();
+        if (t) tokens.push(t);
+      }
+    }
+    return tokens;
+  }
+
+  function syncActivePresetPills() {
+    const tokens = new Set(getCrawlSeedTokens().map((t) => t.toLowerCase()));
+    const hasAll = tokens.has("preset:all") || tokens.has("preset:*");
+    document.querySelectorAll("#wikiPresetPills .preset-pill").forEach((pill) => {
+      const pid = String(pill.dataset.presetId || "").toLowerCase();
+      pill.classList.toggle("active", Boolean(pid && (hasAll || tokens.has(pid))));
+    });
+    const allBtn = document.getElementById("btnAddAllPresets");
+    if (allBtn) {
+      allBtn.classList.toggle("active", hasAll);
+    }
+  }
+
+  function appendPresetTokenToSeeds(token, statusMsg, { toggle = false } = {}) {
+    const box = document.getElementById("crawlSeedsInput");
+    if (!box) return;
+    const raw = String(box.value || "").trim();
+    const isStructuredPayload = raw.startsWith("{") || raw.startsWith("[");
+    if (isStructuredPayload) {
+      box.value = token;
+      syncActivePresetPills();
+      setStatus(statusMsg || `Replaced structured payload with ${token}.`);
+      return;
+    }
+    const lines = raw
+      ? raw.split(/\r?\n/).map((ln) => ln.trim()).filter(Boolean)
+      : [];
+    const targetLower = token.toLowerCase();
+    const idx = lines.findIndex((ln) => ln.toLowerCase() === targetLower);
+    if (idx >= 0) {
+      if (toggle) {
+        lines.splice(idx, 1);
+        box.value = lines.join("\n");
+        syncActivePresetPills();
+        setStatus(`Removed ${token} from target input.`);
+      } else {
+        syncActivePresetPills();
+        setStatus(`${token} is already in target input.`);
+      }
+      return;
+    }
+    lines.push(token);
+    box.value = lines.join("\n");
+    syncActivePresetPills();
+    setStatus(statusMsg || `Added ${token}. Click "Import Only" or "Import & Start Pass 2 Deep Crawl".`);
+  }
+
+  function addPresetToCrawlInput(preset, { toggle = false } = {}) {
+    if (!preset || !preset.preset_id) return;
+    const count = Number(preset.target_count || 0);
+    if (count === 0) {
+      setStatus(`Preset ${preset.preset_id} (presets/${preset.relative_path}) has no target URLs.`, true);
+      return;
+    }
+    appendPresetTokenToSeeds(
+      preset.preset_id,
+      `Added ${preset.preset_id} (${count.toLocaleString()} wiki URL(s)). Click "Import Only" or "Import & Start Pass 2 Deep Crawl".`,
+      { toggle }
+    );
+  }
+
+  function renderSelectedPresetMeta() {
+    const sel = document.getElementById("presetFileSelect");
+    const metaEl = document.getElementById("presetSelectedMeta");
+    if (!sel || !metaEl) return;
+    const p = presetById[sel.value];
+    if (!p) {
+      metaEl.textContent = availablePresets.length
+        ? "No presets match the current folder/filter."
+        : "No preset files found in presets/.";
+      return;
+    }
+    const samples = (p.sample_urls || []).slice(0, 3);
+    const sampleHtml = samples.length
+      ? ` · sample: <code>${escapeHtml(samples.join(", "))}</code>`
+      : "";
+    const catHtml = p.category ? ` · category: <code>${escapeHtml(p.category)}</code>` : "";
+    const descHtml = p.description ? ` — ${escapeHtml(p.description)}` : "";
+    metaEl.innerHTML =
+      `<code>${escapeHtml(p.preset_id)}</code> · <code>presets/${escapeHtml(p.relative_path)}</code>` +
+      ` · <strong>${Number(p.target_count || 0).toLocaleString()}</strong> wiki(s)${catHtml}${sampleHtml}${descHtml}`;
+  }
+
+  function renderPresetFileSelect() {
+    const groupSel = document.getElementById("presetGroupSelect");
+    const searchEl = document.getElementById("presetSearchInput");
+    const fileSel = document.getElementById("presetFileSelect");
+    const addFolderBtn = document.getElementById("btnAddGroupPresets");
+    if (!fileSel) return;
+
+    const groupVal = groupSel?.value || "all";
+    const q = String(searchEl?.value || "").trim().toLowerCase();
+    const prevSelected = fileSel.value;
+
+    const filtered = availablePresets.filter((p) => {
+      if (groupVal === "__root__" && p.group) return false;
+      if (groupVal !== "all" && groupVal !== "__root__" && p.group !== groupVal) return false;
+      if (!q) return true;
+      const hay = `${p.preset_id} ${p.label} ${p.description} ${p.relative_path} ${p.group} ${p.category}`.toLowerCase();
+      return hay.includes(q);
+    });
+
+    if (!filtered.length) {
+      fileSel.innerHTML = '<option value="">No matching presets</option>';
+    } else {
+      fileSel.innerHTML = filtered
+        .map((p) => {
+          const cnt = Number(p.target_count || 0).toLocaleString();
+          return `<option value="${escapeHtml(p.preset_id)}">${escapeHtml(p.label)} (${cnt} wiki${Number(p.target_count || 0) === 1 ? "" : "s"})</option>`;
+        })
+        .join("");
+      if (prevSelected && filtered.some((p) => p.preset_id === prevSelected)) {
+        fileSel.value = prevSelected;
+      }
+    }
+
+    if (addFolderBtn) {
+      if (groupVal === "all") {
+        addFolderBtn.textContent = `+ Add All (${availablePresets.length})`;
+      } else if (groupVal === "__root__") {
+        const rootCount = availablePresets.filter((p) => !p.group).length;
+        addFolderBtn.textContent = `+ Add Root (${rootCount})`;
+      } else {
+        const grpCount = availablePresets.filter((p) => p.group === groupVal).length;
+        addFolderBtn.textContent = `+ Add ${groupVal} (${grpCount})`;
+      }
+    }
+
+    renderSelectedPresetMeta();
+  }
+
+  function renderPresetsUi(data) {
+    availablePresets = data.presets || [];
+    availablePresetGroups = data.groups || [];
+    presetById = {};
+    for (const p of availablePresets) {
+      presetById[p.preset_id] = p;
+    }
+
+    const summaryEl = document.getElementById("presetDirSummary");
+    if (summaryEl) {
+      const totalTargets = Number(
+        data.total_targets ?? availablePresets.reduce((acc, p) => acc + Number(p.target_count || 0), 0)
+      );
+      summaryEl.textContent = `${availablePresets.length.toLocaleString()} file(s) · ${totalTargets.toLocaleString()} entries`;
+    }
+
+    const groupSel = document.getElementById("presetGroupSelect");
+    if (groupSel) {
+      const prevGrp = groupSel.value || "all";
+      groupSel.innerHTML =
+        `<option value="all">All Folders (${availablePresets.length})</option>` +
+        availablePresetGroups
+          .map((g) => `<option value="${escapeHtml(g.value)}">${escapeHtml(g.label)} (${g.count})</option>`)
+          .join("");
+      if (Array.from(groupSel.options).some((o) => o.value === prevGrp)) {
+        groupSel.value = prevGrp;
+      }
+    }
+
+    const pillsEl = document.getElementById("wikiPresetPills");
+    if (pillsEl) {
+      const rootPresets = availablePresets.filter((p) => !p.group);
+      const quickList = (rootPresets.length ? rootPresets : availablePresets).slice(0, 12);
+      pillsEl.innerHTML = quickList.length
+        ? quickList
+            .map((p) => {
+              const cnt = Number(p.target_count || 0);
+              const title = `${p.preset_id} (${cnt.toLocaleString()} wiki URL(s)) — presets/${p.relative_path}${p.description ? ` — ${p.description}` : ""}`;
+              return `<button type="button" class="preset-pill" data-preset-id="${escapeHtml(p.preset_id)}" title="${escapeHtml(title)}">${escapeHtml(p.label)}<span class="preset-pill-count">${cnt}</span></button>`;
+            })
+            .join("")
+        : '<span class="muted-small">No preset files in presets/.</span>';
+
+      pillsEl.querySelectorAll(".preset-pill").forEach((pill) => {
+        pill.addEventListener("click", () => {
+          const p = presetById[pill.dataset.presetId];
+          if (p) addPresetToCrawlInput(p, { toggle: true });
+        });
+      });
+    }
+
+    renderPresetFileSelect();
+    syncActivePresetPills();
+  }
+
+  async function loadPresets(showFeedback = false) {
+    try {
+      const data = await apiGet("/api/presets");
+      renderPresetsUi(data);
+      if (showFeedback) {
+        setStatus(`Reloaded ${(data.presets || []).length.toLocaleString()} preset(s) from presets/.`);
+      }
+    } catch (err) {
+      const summaryEl = document.getElementById("presetDirSummary");
+      if (summaryEl) summaryEl.textContent = "failed to load";
+      const metaEl = document.getElementById("presetSelectedMeta");
+      if (metaEl) metaEl.textContent = `Could not load presets: ${err.message}`;
+    }
+  }
+
   // ==================== EVENT BINDINGS ====================
   function bindEvents() {
+    document.getElementById("crawlSeedsInput")?.addEventListener("input", syncActivePresetPills);
+
     document.getElementById("btnClearCrawlSeeds")?.addEventListener("click", () => {
       const box = document.getElementById("crawlSeedsInput");
       if (box) box.value = "";
@@ -3033,8 +3267,55 @@
       if (fileInput) fileInput.value = "";
       const metaEl = document.getElementById("fileImportMeta");
       if (metaEl) metaEl.textContent = "";
+      syncActivePresetPills();
       setStatus("Cleared target input.");
     });
+
+    document.getElementById("presetGroupSelect")?.addEventListener("change", renderPresetFileSelect);
+    document.getElementById("presetSearchInput")?.addEventListener("input", renderPresetFileSelect);
+    document.getElementById("presetSearchInput")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        const sel = document.getElementById("presetFileSelect");
+        const p = sel ? presetById[sel.value] : null;
+        if (p) addPresetToCrawlInput(p);
+      }
+    });
+    document.getElementById("presetFileSelect")?.addEventListener("change", renderSelectedPresetMeta);
+    document.getElementById("presetFileSelect")?.addEventListener("dblclick", () => {
+      const sel = document.getElementById("presetFileSelect");
+      const p = sel ? presetById[sel.value] : null;
+      if (p) addPresetToCrawlInput(p);
+    });
+    document.getElementById("btnAddSelectedPreset")?.addEventListener("click", () => {
+      const sel = document.getElementById("presetFileSelect");
+      const p = sel ? presetById[sel.value] : null;
+      if (p) addPresetToCrawlInput(p);
+    });
+    document.getElementById("btnAddGroupPresets")?.addEventListener("click", () => {
+      const groupVal = document.getElementById("presetGroupSelect")?.value || "all";
+      if (groupVal === "all") {
+        appendPresetTokenToSeeds(
+          "preset:all",
+          `Added preset:all across all ${availablePresets.length.toLocaleString()} preset file(s).`
+        );
+      } else if (groupVal === "__root__") {
+        appendPresetTokenToSeeds("preset:root/*", "Added preset:root/* for all root preset files.");
+      } else {
+        appendPresetTokenToSeeds(
+          `preset:${groupVal}/*`,
+          `Added preset:${groupVal}/* for all presets in ${groupVal}/.`
+        );
+      }
+    });
+    document.getElementById("btnAddAllPresets")?.addEventListener("click", () => {
+      appendPresetTokenToSeeds(
+        "preset:all",
+        `Added preset:all across all ${availablePresets.length.toLocaleString()} preset file(s).`,
+        { toggle: true }
+      );
+    });
+    document.getElementById("btnReloadPresets")?.addEventListener("click", () => loadPresets(true));
 
     document.getElementById("fileImportPass1Targets")?.addEventListener("change", (e) => {
       const file = e.target?.files?.[0];
@@ -3391,6 +3672,7 @@
   initPageNav();
   bindEvents();
   connectTelemetryWs();
+  loadPresets();
   refreshDashboard();
   loadRuleCatalog();
   if (activePage === "review") {

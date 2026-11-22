@@ -176,6 +176,8 @@ class Pass2JobConfig:
     wiki_target_ids: list[int] = field(default_factory=list)
     seed_urls: list[str] = field(default_factory=list)
     handoff_targets: list[DiscoveredWikiTargetRecord] = field(default_factory=list)
+    preset_ids: list[str] = field(default_factory=list)
+    presets_dir: Path | None = None
     concurrency: int = field(default_factory=lambda: settings.pass2_concurrency)
     max_pages_per_wiki: int = field(default_factory=lambda: settings.pass2_max_pages_per_wiki)
     max_depth: int = field(default_factory=lambda: settings.pass2_max_depth)
@@ -2826,7 +2828,46 @@ async def execute_pass2_crawl_async(
                     seen_target_ids.add(tid)
                     targets.append(t_row)
 
+    preset_specs_to_load: list[str] = list(config.preset_ids or [])
+    direct_seed_urls: list[str] = []
     for raw_seed in config.seed_urls:
+        trimmed_seed = str(raw_seed or "").strip()
+        if trimmed_seed.lower().startswith("preset:"):
+            preset_specs_to_load.append(trimmed_seed)
+        elif trimmed_seed:
+            direct_seed_urls.append(trimmed_seed)
+
+    if preset_specs_to_load:
+        from sentinal_wiki_spider.forensics.target_ingestor import ingest_discovered_targets
+        from sentinal_wiki_spider.presets import load_preset_target_records_many
+
+        preset_records = load_preset_target_records_many(
+            preset_specs_to_load,
+            presets_dir=config.presets_dir,
+            raise_on_unknown=True,
+        )
+        if config.source_pass1_job_id is not None:
+            preset_records = [
+                rec.model_copy(update={"source_pass1_job_id": config.source_pass1_job_id})
+                if rec.source_pass1_job_id is None
+                else rec
+                for rec in preset_records
+            ]
+        if preset_records:
+            preset_ingest = ingest_discovered_targets(session, preset_records)
+            preset_ids_out = [
+                int(wid)
+                for wid in (preset_ingest.get("crawlable_wiki_ids") or [])
+                if int(wid) not in seen_target_ids
+            ]
+            if preset_ids_out:
+                for t_row in repo.get_wiki_targets_by_ids(preset_ids_out):
+                    tid = int(t_row.id)
+                    if tid not in seen_target_ids:
+                        seen_target_ids.add(tid)
+                        targets.append(t_row)
+
+    for raw_seed in direct_seed_urls:
         clean_seed = canonicalize_url(raw_seed) or raw_seed.strip()
         if not clean_seed:
             continue

@@ -1,5 +1,0 @@
-# label: Aggregation Subnet (178.105.23.0/24)
-# description: Community aggregation /24 subnet on ports 8090, 80, 443
-# ports: 8090, 80, 443
-# category: subnet
-178.105.23.0/24

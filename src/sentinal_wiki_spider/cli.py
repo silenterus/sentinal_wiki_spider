@@ -41,6 +41,14 @@ from sentinal_wiki_spider.forensics.vault_compiler import (
     validate_and_compile_vault_from_exports,
 )
 from sentinal_wiki_spider.handoff_models import DiscoveredWikiTargetRecord
+from sentinal_wiki_spider.presets import (
+    get_wiki_presets,
+    is_preset_spec,
+    load_preset_target_records,
+    load_preset_target_records_many,
+    resolve_matching_presets,
+    validate_preset_spec_syntax,
+)
 
 app = typer.Typer(
     name="sentinal-wiki-spider",
@@ -150,6 +158,7 @@ def _execute_cli_crawl(
     input_targets: Path | None,
     from_pass1_db: Path | None,
     from_pass1_api: str | None,
+    preset: list[str] | None,
     wiki_id: list[int] | None,
     all_confirmed: bool,
     only_unverified: bool,
@@ -176,6 +185,20 @@ def _execute_cli_crawl(
     )
     norm_engine = engine.strip().lower() if engine and engine.strip() else None
 
+    preset_specs: list[str] = []
+    for raw_preset in preset or []:
+        raw_str = str(raw_preset or "")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_str):
+            console.print(f"[red]Invalid --preset:[/red] contains ASCII control characters: {raw_preset!r}")
+            raise typer.Exit(code=2)
+        try:
+            clean_spec = validate_preset_spec_syntax(raw_str)
+        except ValueError as exc:
+            console.print(f"[red]Invalid --preset:[/red] {exc}")
+            raise typer.Exit(code=2)
+        if clean_spec not in preset_specs:
+            preset_specs.append(clean_spec)
+
     clean_urls: list[str] = []
     for raw_url in urls or []:
         raw_str = str(raw_url or "")
@@ -185,6 +208,15 @@ def _execute_cli_crawl(
         trimmed = raw_str.strip()
         if not trimmed:
             continue
+        if is_preset_spec(trimmed):
+            try:
+                clean_spec = validate_preset_spec_syntax(trimmed)
+            except ValueError as exc:
+                console.print(f"[red]Invalid preset spec:[/red] {exc}")
+                raise typer.Exit(code=2)
+            if clean_spec not in preset_specs:
+                preset_specs.append(clean_spec)
+            continue
         try:
             norm_url = validate_and_normalize_http_url(raw_str, canonicalize=True)
         except ValueError as exc:
@@ -193,11 +225,18 @@ def _execute_cli_crawl(
         if norm_url not in clean_urls:
             clean_urls.append(norm_url)
 
-    has_explicit_source = any(x is not None for x in (input_targets, from_pass1_db, from_pass1_api))
+    has_explicit_source = any(x is not None for x in (input_targets, from_pass1_db, from_pass1_api)) or bool(preset_specs)
     has_explicit_targets = has_explicit_source or bool(wiki_id) or bool(clean_urls)
     imported_records: list[DiscoveredWikiTargetRecord] = []
 
     try:
+        if preset_specs:
+            preset_records = load_preset_target_records_many(preset_specs, raise_on_unknown=True)
+            console.print(
+                f"[cyan]Loaded preset targets[/cyan]: {len(preset_records)} unique wiki URL(s) "
+                f"from {len(preset_specs)} preset spec(s)"
+            )
+            imported_records.extend(preset_records)
         if input_targets is not None:
             if not input_targets.is_file():
                 raise FileNotFoundError(f"Target handoff file not found: {input_targets}")
@@ -295,7 +334,8 @@ def _execute_cli_crawl(
         if not target_ids and not clean_urls:
             console.print(
                 "[yellow]No crawlable wikis found. Import targets with `import-targets`, "
-                "pass `--input-targets` / `--from-pass1-db` / `--from-pass1-api`, or pass explicit URLs.[/yellow]"
+                "pass `--preset` / `--input-targets` / `--from-pass1-db` / `--from-pass1-api`, "
+                "or pass explicit URLs or `preset:*` specs.[/yellow]"
             )
             raise typer.Exit(code=1)
 
@@ -352,6 +392,14 @@ def cmd_crawl(
     from_pass1_api: Annotated[
         str | None,
         typer.Option("--from-pass1-api", help="Running Pass 1 Discovery API base URL (e.g. http://127.0.0.1:8765)."),
+    ] = None,
+    preset: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--preset",
+            "-p",
+            help="Wiki preset ID(s) from presets/ (repeatable, e.g. prowiki-wikiservice, preset:german_untested_wikis, or preset:all).",
+        ),
     ] = None,
     wiki_id: Annotated[
         list[int] | None,
@@ -410,14 +458,15 @@ def cmd_crawl(
     ] = None,
     urls: Annotated[
         list[str] | None,
-        typer.Argument(help="Optional explicit wiki URLs to crawl directly."),
+        typer.Argument(help="Optional explicit wiki URLs or preset:* specs to crawl directly."),
     ] = None,
 ) -> None:
-    """Optionally import Pass 1 targets, then execute Pass 2 deep wiki crawling & 39-rule AI forensics."""
+    """Optionally import Pass 1 targets or presets, then execute Pass 2 deep wiki crawling & 39-rule AI forensics."""
     _execute_cli_crawl(
         input_targets=input_targets,
         from_pass1_db=from_pass1_db,
         from_pass1_api=from_pass1_api,
+        preset=preset,
         wiki_id=wiki_id,
         all_confirmed=all_confirmed,
         only_unverified=only_unverified,
@@ -442,7 +491,9 @@ def cmd_crawl(
 def cmd_import_targets(
     source: Annotated[
         str,
-        typer.Argument(help="Pass 1 JSONL/JSON/CSV/URL file path, Pass 1 SQLite .db path, or Pass 1 API URL."),
+        typer.Argument(
+            help="Pass 1 JSONL/JSON/CSV/URL file path, Pass 1 SQLite .db path, Pass 1 API URL, or preset:* spec (e.g. preset:prowiki-wikiservice, preset:all)."
+        ),
     ],
     min_wiki_score: Annotated[
         float,
@@ -476,7 +527,10 @@ def cmd_import_targets(
         raise typer.Exit(code=1)
     clean_source = raw_source.strip()
     try:
-        if clean_source.lower().startswith(("http://", "https://")):
+        if is_preset_spec(clean_source):
+            records = load_preset_target_records(raw_source, raise_on_unknown=True)
+            source_kind = f"Preset ({clean_source})"
+        elif clean_source.lower().startswith(("http://", "https://")):
             records = fetch_targets_from_pass1_api(
                 raw_source,
                 only_wikis=only_wikis,
@@ -546,6 +600,96 @@ def cmd_import_targets(
 
     if imported_rows:
         _print_pass2_verdict_table(imported_rows, title=f"Imported Targets ({len(imported_rows)})")
+
+
+@app.command("presets")
+def cmd_presets(
+    preset_id: Annotated[
+        str | None,
+        typer.Argument(
+            help="Optional preset ID or wildcard (e.g. preset:prowiki-wikiservice or preset:all) to inspect details and URLs."
+        ),
+    ] = None,
+    group: Annotated[
+        str | None,
+        typer.Option("--group", "-g", help="Filter by preset folder/group (e.g. root or subfolder name)."),
+    ] = None,
+    search: Annotated[
+        str | None,
+        typer.Option("--search", "-s", help="Filter presets by ID, label, description, category, or file path."),
+    ] = None,
+    limit: Annotated[
+        int,
+        typer.Option("--limit", "-n", min=1, help="Max preset rows or URLs to display."),
+    ] = 50,
+) -> None:
+    """List or inspect Pass 2 wiki preset files discovered in the configured presets/ directory."""
+    if preset_id is not None:
+        try:
+            clean_id = validate_preset_spec_syntax(preset_id)
+        except ValueError as exc:
+            console.print(f"[red]Invalid preset specification:[/red] {exc}")
+            raise typer.Exit(code=2)
+        matched = resolve_matching_presets(clean_id, include_targets=True)
+        if not matched:
+            console.print(f"[red]Preset not found:[/red] {preset_id} (searched in {settings.presets_dir})")
+            raise typer.Exit(code=1)
+        if len(matched) == 1:
+            p = matched[0]
+            ports_txt = ", ".join(str(x) for x in p.ports) if p.ports else "-"
+            console.print(
+                Panel.fit(
+                    f"[bold cyan]{p.label}[/bold cyan] ([yellow]{p.preset_id}[/yellow])\n"
+                    f"File: [green]presets/{p.relative_path}[/green] · Category: {p.category} · Ports: {ports_txt}\n"
+                    f"Targets: [bold]{p.target_count:,}[/bold] unique wiki URL(s)\n"
+                    f"{p.description}",
+                    border_style="cyan",
+                )
+            )
+            url_table = Table(title=f"Target URLs ({min(len(p.urls), limit)} of {len(p.urls)})", show_header=True)
+            url_table.add_column("#", justify="right")
+            url_table.add_column("Wiki URL", overflow="fold")
+            for idx, url in enumerate(p.urls[:limit], 1):
+                url_table.add_row(str(idx), url)
+            console.print(url_table)
+            if len(p.urls) > limit:
+                console.print(f"[dim]Showing {limit} of {len(p.urls)} URLs. Pass --limit to see more.[/dim]")
+            return
+        presets = matched
+    else:
+        presets = get_wiki_presets(include_targets=False, group=group, query=search)
+
+    table = Table(
+        title=f"Discovered Wiki Presets ({len(presets)} matching in {settings.presets_dir})",
+        show_header=True,
+        header_style="bold cyan",
+    )
+    table.add_column("Preset ID", style="bold yellow", overflow="fold")
+    table.add_column("Folder", style="cyan")
+    table.add_column("Label", overflow="fold")
+    table.add_column("Category")
+    table.add_column("Targets", justify="right")
+    table.add_column("File", overflow="fold")
+    for p in presets[:limit]:
+        table.add_row(
+            p.preset_id,
+            p.group or "root",
+            p.label,
+            p.category,
+            f"{p.target_count:,}",
+            p.relative_path,
+        )
+    console.print(table)
+    if len(presets) > limit:
+        console.print(
+            f"[dim]Showing {limit} of {len(presets)} presets. Use --limit or --group/--search to narrow.[/dim]"
+        )
+    elif presets:
+        total_entries = sum(p.target_count for p in presets)
+        console.print(
+            f"[dim]Total entries across shown presets: {total_entries:,}. "
+            f"Run `sentinal-wiki-spider crawl --preset <preset_id>` or `sentinal-wiki-spider import-targets preset:all`.[/dim]"
+        )
 
 
 @app.command("wikis")
@@ -710,11 +854,13 @@ def cmd_status() -> None:
         repo = WikiSpiderRepository(session)
         overview = repo.get_overview()
 
+    preset_count = len(get_wiki_presets(include_targets=False))
     console.print(
         Panel.fit(
             f"[bold cyan]SentinalWikiSpider Pass 2 Status (v{__version__})[/bold cyan]\n"
             f"Database URL: [yellow]{settings.db_url}[/yellow]\n"
-            f"Pass 1 API URL: [yellow]{settings.pass1_api_url}[/yellow]",
+            f"Pass 1 API URL: [yellow]{settings.pass1_api_url}[/yellow]\n"
+            f"Presets Dir: [yellow]{settings.presets_dir}[/yellow] ({preset_count} preset(s))",
             border_style="cyan",
         )
     )

@@ -288,8 +288,11 @@ textarea:focus, input:focus, select:focus {
   color: var(--accent);
 }
 
-.btn-accent-outline:hover {
+.btn-accent-outline:hover,
+.btn-accent-outline.active {
   background: var(--accent-bg);
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .preset-caption {
@@ -321,6 +324,17 @@ textarea:focus, input:focus, select:focus {
 
 .preset-pill.active {
   background: var(--accent-bg);
+}
+
+.preset-pill-count {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--muted);
+  margin-left: 4px;
+}
+
+.preset-pill.active .preset-pill-count {
+  color: var(--accent);
 }
 
 .preset-browser-bar {

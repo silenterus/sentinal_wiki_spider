@@ -86,7 +86,7 @@
         <div class="card-header">
           <div>
             <h1 class="card-title">Pass 2 Target Ingestion &amp; Deep Wiki AI Crawler</h1>
-            <p class="card-sub">Import confirmed wikis from Pass 1 (<code>sentinal-wiki-crawler</code> JSONL/JSON/CSV or REST API) or paste wiki seed URLs, then run Selenium 4 + CDP crawling &amp; 39-rule AI forensics.</p>
+            <p class="card-sub">Select a wiki preset from <code>presets/</code>, import confirmed wikis from Pass 1 (<code>sentinal-wiki-crawler</code> JSONL/JSON/CSV or REST API), or paste wiki seed URLs, then run Selenium 4 + CDP crawling &amp; 39-rule AI forensics.</p>
           </div>
           <div class="job-control-bar" id="activeJobControls">
             <button type="button" class="btn btn-sm" id="btnPauseJob" disabled>Pause</button>
@@ -99,11 +99,39 @@
           <!-- LEFT COLUMN: WIKI TARGETS INPUT & PASS 1 HANDOFF IMPORT -->
           <div>
             <div class="field-label-row">
-              <label class="field-label" for="crawlSeedsInput">Wiki Seed URLs (one per line) or Pass 1 Handoff JSONL / JSON / CSV</label>
+              <label class="field-label" for="crawlSeedsInput">Wiki Seed URLs, <code>preset:*</code> tokens (one per line), or Pass 1 Handoff JSONL / JSON / CSV</label>
               <button type="button" class="btn-link" id="btnClearCrawlSeeds">Clear</button>
             </div>
             <textarea id="crawlSeedsInput" rows="4"
-              placeholder="Paste wiki URLs (e.g. https://wiki.example.org/wiki.cgi) or Pass 1 exported JSONL / JSON / CSV…"></textarea>
+              placeholder="Paste wiki URLs (e.g. https://wiki.example.org/wiki.cgi), click a preset below (e.g. preset:prowiki-wikiservice), or paste Pass 1 JSONL / JSON / CSV…"></textarea>
+
+            <div class="preset-row">
+              <div class="preset-header-row">
+                <span class="preset-caption">Wiki Presets (<span id="presetDirSummary">loading…</span>):</span>
+                <div class="preset-header-actions">
+                  <button type="button" class="btn btn-xs btn-accent-outline" id="btnAddAllPresets"
+                    title="Add all preset files in presets/ (preset:all)">+ All Presets</button>
+                  <button type="button" class="btn btn-xs" id="btnReloadPresets"
+                    title="Reload preset files from presets/ directory">Reload Presets</button>
+                </div>
+              </div>
+              <div class="preset-pills" id="wikiPresetPills"></div>
+
+              <div class="preset-browser-bar" id="presetBrowserBar">
+                <select id="presetGroupSelect" aria-label="Preset folder">
+                  <option value="all">All Folders</option>
+                </select>
+                <input type="text" id="presetSearchInput" placeholder="Filter presets (e.g. german, prowiki, mediawiki)…"
+                  aria-label="Filter presets">
+                <select id="presetFileSelect" aria-label="Select preset file">
+                  <option value="">Loading presets…</option>
+                </select>
+                <button type="button" class="btn btn-sm" id="btnAddSelectedPreset">+ Add Preset</button>
+                <button type="button" class="btn btn-sm" id="btnAddGroupPresets"
+                  title="Add preset:all or preset:&lt;folder&gt;/* for batch crawling">+ Add Folder</button>
+              </div>
+              <div class="preset-selected-meta muted-small" id="presetSelectedMeta"></div>
+            </div>
 
             <div class="file-import-row">
               <label class="file-import-label" for="fileImportPass1Targets">
@@ -157,7 +185,7 @@
               <button type="button" class="btn btn-primary" id="btnImportAndCrawl">Import &amp; Start Pass 2 Deep Crawl</button>
               <button type="button" class="btn" id="btnCrawlUnverifiedTop">Crawl All Unverified Wikis</button>
             </div>
-            <div class="status-line" id="scanActionStatus">Ready. Paste wiki URLs, upload a Pass 1 handoff file, or pull from the Pass 1 Discovery API.</div>
+            <div class="status-line" id="scanActionStatus">Ready. Select a wiki preset, paste wiki URLs, upload a Pass 1 handoff file, or pull from the Pass 1 Discovery API.</div>
           </div>
         </div>
 
