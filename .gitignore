@@ -1,11 +1,27 @@
-.venv
-.ruff_cache
-.pytest_cache
+# Python bytecode & build outputs
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual environments & caches
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local runtime state, SQLite databases, screenshots, exports, vaults & corpus
+/data/
+/sources/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
 uv.lock
-/data
-/data_backup
-__pycache__
-*/__pycache__
-*.pyc
-.idea
-/scratch

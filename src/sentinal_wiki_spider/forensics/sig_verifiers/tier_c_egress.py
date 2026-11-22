@@ -5,8 +5,9 @@ from __future__ import annotations
 import re
 from datetime import datetime
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl
 
+from sentinal_wiki_spider.crawler.frontier import safe_urlsplit as urlsplit
 from sentinal_wiki_spider.forensics.noise_gates import (
     LOGIN_AUTH_PATH_RE,
     REDIRECT_PARAM_KEYS,

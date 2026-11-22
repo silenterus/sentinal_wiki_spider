@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "sentinal-wiki-spider"
 version = "0.2.0"
-description = "Standalone Two-Pass IP-Range Wiki Discovery, Selenium 4 + CDP Deep DOM Verification & Autonomous AI Activity Forensic Detector"
+description = "Standalone Pass 2 Deep Wiki Crawler, Selenium 4 + CDP DOM/Carrier Verifier & 39-Rule Autonomous AI Forensic Detector"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

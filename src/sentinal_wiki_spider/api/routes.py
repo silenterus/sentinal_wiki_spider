@@ -1,16 +1,20 @@
-"""REST API Routes for SentinalWikiSpider (Two-Pass Wiki Discovery, Crawl, Diffs, Forensics & Exports)."""
+"""REST API Routes for SentinalWikiSpider (Pass 2 Target Ingestion, Deep Crawl, Diffs, Forensics & Exports)."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import queue
 import re
+import sqlite3
 import threading
 from dataclasses import asdict
 from datetime import UTC, datetime
-from pathlib import Path
-from typing import Any, Literal
+from pathlib import Path, PureWindowsPath
+from typing import Annotated, Any, Literal
+from urllib.parse import quote
 
+import httpx
 from fastapi import APIRouter, Body, HTTPException, Query
 from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
@@ -30,9 +34,12 @@ from sentinal_wiki_spider.crawler.selenium_browser import verify_page_offline_do
 from sentinal_wiki_spider.db.engine import export_sqlite_snapshot_bytes, get_session
 from sentinal_wiki_spider.db.repositories import (
     WikiSpiderRepository,
-    serialize_pass1_job,
     serialize_pass2_job,
     serialize_wiki_target,
+)
+from sentinal_wiki_spider.forensics.app_fingerprints import (
+    fingerprint_html_surface,
+    has_authentic_wiki_markers,
 )
 from sentinal_wiki_spider.forensics.classifier import score_and_classify_population
 from sentinal_wiki_spider.forensics.corpus_correlator import get_cached_correlator
@@ -76,32 +83,16 @@ from sentinal_wiki_spider.forensics.signatures import (
     detect_clock_drift,
     evaluate_signatures,
 )
+from sentinal_wiki_spider.forensics.target_ingestor import (
+    _coerce_dict_to_handoff_record,
+    fetch_targets_from_pass1_api_async,
+    ingest_discovered_targets,
+    load_targets_from_pass1_sqlite,
+    parse_handoff_payload,
+    validate_and_normalize_http_url,
+)
 from sentinal_wiki_spider.forensics.vault_compiler import compile_vault_from_db
-from sentinal_wiki_spider.spider.app_fingerprints import (
-    fingerprint_html_surface,
-    has_authentic_wiki_markers,
-)
-from sentinal_wiki_spider.spider.pass1_scanner import (
-    Pass1JobConfig,
-    build_pass1_config_from_job,
-    clear_pass1_job_scheduled,
-    execute_pass1_scan,
-    mark_pass1_job_scheduled,
-    pause_pass1_job,
-    resume_pass1_job,
-    stop_pass1_job,
-)
-from sentinal_wiki_spider.spider.presets import (
-    get_wiki_preset,
-    get_wiki_presets,
-    is_wildcard_preset_spec,
-    serialize_wiki_preset,
-    summarize_preset_groups,
-)
-from sentinal_wiki_spider.spider.ranges import (
-    normalize_ports,
-    plan_target_specifications,
-)
+from sentinal_wiki_spider.handoff_models import DiscoveredWikiTargetRecord
 from sentinal_wiki_spider.validation_models import (
     BrowserDOMVerdict,
     DecodedPayloadRecord,
@@ -118,6 +109,7 @@ router = APIRouter(prefix="/api", tags=["wiki-spider"])
 TELEMETRY_EVENTS: list[dict[str, Any]] = []
 TELEMETRY_SUBSCRIBERS: list[queue.Queue[dict[str, Any]]] = []
 _TELEMETRY_LOCK = threading.Lock()
+_SQLITE_MAGIC = b"SQLite format 3\x00"
 
 
 def broadcast_telemetry_event(event: dict[str, Any]) -> None:
@@ -132,58 +124,12 @@ def broadcast_telemetry_event(event: dict[str, Any]) -> None:
                 pass
 
 
-class Pass1ScanRequest(BaseModel):
-    name: str = "Pass 1 Wiki Discovery Scan"
-    ranges: list[str] = Field(default_factory=list)
-    ports: list[int] | None = None
-    concurrency: int = Field(default=64, ge=1, le=4096)
-    pass1_workers: int | None = Field(default=None, ge=1, le=4096)
-    connect_timeout_sec: float = Field(default=2.0, ge=0.2, le=30.0)
-    read_timeout_sec: float = Field(default=4.0, ge=0.2, le=60.0)
-    probe_wiki_paths: bool = True
-    resolve_tls_and_rdns: bool = True
-    allow_private_ips: bool = False
-    max_hosts: int = Field(default=4096, ge=0)
-    store_non_wikis: bool = True
-    min_wiki_score: float = Field(default=0.35, ge=0.0, le=1.0)
-    verify_protocol_canary: bool = Field(default_factory=lambda: settings.pass1_verify_protocol_canary)
-    reject_non_wiki_apps: bool = Field(default_factory=lambda: settings.pass1_reject_non_wiki_apps)
-    deduplicate_host_clusters: bool = Field(default_factory=lambda: settings.deduplicate_host_clusters)
-    auto_pass2: bool = True
-    crawl_concurrency: int = Field(default=16, ge=1, le=512)
-    pass2_workers: int | None = Field(default=None, ge=1, le=512)
-    max_pages_per_wiki: int = Field(default=30, ge=1, le=500)
-    max_depth: int = Field(default=2, ge=0, le=6)
-    follow_revision_history: bool = True
-    fetch_raw_wikitext: bool = True
-    browser_engine: Literal["selenium", "hybrid", "playwright", "httpx"] = Field(
-        default_factory=lambda: settings.pass2_browser_engine  # type: ignore[arg-type]
-    )
-    browser_pool_size: int = Field(default_factory=lambda: settings.pass2_browser_pool_size, ge=1, le=8)
-    headless: bool = Field(default_factory=lambda: settings.pass2_headless)
-    capture_screenshots: bool = Field(default_factory=lambda: settings.pass2_capture_screenshots)
-    capture_cdp_har: bool = Field(default_factory=lambda: settings.pass2_capture_cdp_har)
-    skip_processed: bool = Field(default_factory=lambda: settings.pass1_skip_processed)
-    nat_safe_mode: bool = Field(default_factory=lambda: settings.pass1_nat_safe_mode)
-    resume_job_id: int | None = Field(default=None, ge=1)
-    sync: bool = False
-
-
-class Pass1ResumeRequest(BaseModel):
-    concurrency: int | None = Field(default=None, ge=1, le=4096)
-    pass1_workers: int | None = Field(default=None, ge=1, le=4096)
-    crawl_concurrency: int | None = Field(default=None, ge=1, le=512)
-    pass2_workers: int | None = Field(default=None, ge=1, le=512)
-    skip_processed: bool | None = None
-    nat_safe_mode: bool | None = None
-
-
 class Pass2CrawlRequest(BaseModel):
     name: str = "Pass 2 Deep Wiki AI Crawl"
-    wiki_target_ids: list[int] = Field(default_factory=list)
+    wiki_target_ids: list[Annotated[int, Field(ge=1)]] = Field(default_factory=list)
     seed_urls: list[str] = Field(default_factory=list)
     only_unverified: bool = False
-    min_wiki_score: float = Field(default=0.35, ge=0.0, le=1.0)
+    min_wiki_score: float = Field(default=0.35, ge=0.0, le=1.0, allow_inf_nan=False)
     concurrency: int = Field(default=16, ge=1, le=512)
     pass2_workers: int | None = Field(default=None, ge=1, le=512)
     workers: int | None = Field(default=None, ge=1, le=512)
@@ -199,12 +145,27 @@ class Pass2CrawlRequest(BaseModel):
     capture_screenshots: bool = Field(default_factory=lambda: settings.pass2_capture_screenshots)
     capture_cdp_har: bool = Field(default_factory=lambda: settings.pass2_capture_cdp_har)
     deduplicate_host_clusters: bool = Field(default_factory=lambda: settings.deduplicate_host_clusters)
+    source_pass1_job_id: int | None = None
     sync: bool = False
+
+
+class ImportTargetsRequest(BaseModel):
+    targets: list[DiscoveredWikiTargetRecord] = Field(default_factory=list)
+    raw_content: str | None = None
+    format_hint: str = "auto"
+    pass1_sqlite_path: str | None = None
+    pass1_api_url: str | None = None
+    pass1_job_id: int | None = None
+    only_wikis: bool = True
+    min_wiki_score: float = Field(default=0.35, ge=0.0, le=1.0, allow_inf_nan=False)
+    exclude_restricted: bool = False
+    auto_crawl: bool = False
+    crawl_config: Pass2CrawlRequest | None = None
 
 
 class CompileVaultRequest(BaseModel):
     output_subdir: str | None = None
-    wiki_ids: list[int] | None = None
+    wiki_ids: list[Annotated[int, Field(ge=1)]] | None = None
     curated_only: bool = False
 
 
@@ -268,348 +229,69 @@ class SavePerWikiExportRequest(BaseModel):
     report_notes: str = ""
     sort_by: Literal["added_desc", "added_asc", "severity", "confidence", "rule_id", "wiki_url"] = "added_desc"
     snippet_max_chars: int = Field(default=0, ge=0, le=500000)
-    wiki_ids: list[int] | None = None
+    wiki_ids: list[Annotated[int, Field(ge=1)]] | None = None
     directory_prefix: str = ""
     include_rejected: bool = False
 
 
-@router.get("/overview")
-def api_overview() -> dict[str, Any]:
-    with get_session() as session:
-        repo = WikiSpiderRepository(session)
-        return repo.get_overview()
+def _validate_sqlite_import_path(raw_path: str) -> Path:
+    raw = str(raw_path or "")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise HTTPException(status_code=400, detail="Invalid Pass 1 SQLite path.")
+    cleaned = raw.strip()
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="Invalid Pass 1 SQLite path.")
+    candidate = Path(cleaned)
+    for part in candidate.parts:
+        if part in (candidate.anchor, candidate.drive):
+            continue
+        if any(ch in '<>:"|?*' for ch in part):
+            raise HTTPException(status_code=400, detail="Invalid Pass 1 SQLite path.")
+    try:
+        path = candidate.resolve()
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail="Invalid Pass 1 SQLite path.") from exc
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail=f"Pass 1 SQLite database not found: {cleaned}")
+    try:
+        with path.open("rb") as fh:
+            header = fh.read(len(_SQLITE_MAGIC))
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"Cannot read Pass 1 SQLite database: {exc}") from exc
+    if header != _SQLITE_MAGIC:
+        raise HTTPException(status_code=400, detail="Provided pass1_sqlite_path is not a valid SQLite 3 database.")
+    return path
 
 
-@router.get("/presets")
-def api_presets(
-    group: str | None = Query(default=None),
-    q: str | None = Query(default=None),
-    include_ranges: bool = Query(default=False),
-) -> dict[str, Any]:
-    all_presets = get_wiki_presets(include_ranges=False)
-    groups = summarize_preset_groups(all_presets)
-    if group is None and not (q or "").strip() and not include_ranges:
-        filtered = all_presets
-    else:
-        filtered = get_wiki_presets(
-            include_ranges=include_ranges,
-            group=group,
-            query=q,
-        )
-    return {
-        "presets_dir": str(Path(settings.presets_dir).resolve()),
-        "total": len(filtered),
-        "total_all": len(all_presets),
-        "groups": groups,
-        "presets": [serialize_wiki_preset(p, include_ranges=include_ranges) for p in filtered],
-    }
-
-
-@router.get("/presets/detail")
-def api_preset_detail(preset_id: str = Query(..., min_length=1)) -> dict[str, Any]:
-    preset = get_wiki_preset(preset_id, include_ranges=True)
-    if preset is None:
-        raise HTTPException(status_code=404, detail=f"Preset not found: {preset_id}")
-    return serialize_wiki_preset(preset, include_ranges=True)
-
-
-@router.post("/pass1/scan")
-def api_pass1_scan(req: Pass1ScanRequest) -> dict[str, Any]:
-    p1_workers = req.pass1_workers if req.pass1_workers is not None else req.concurrency
-    p2_workers = req.pass2_workers if req.pass2_workers is not None else req.crawl_concurrency
-
-    if req.resume_job_id is not None:
-        with get_session() as session:
-            repo = WikiSpiderRepository(session)
-            existing = repo.get_pass1_job(req.resume_job_id)
-            if not existing:
-                raise HTTPException(status_code=404, detail=f"Pass 1 job #{req.resume_job_id} not found")
-            if req.sync:
-                cfg_resume = build_pass1_config_from_job(
-                    existing,
-                    concurrency_override=p1_workers,
-                    pass2_concurrency_override=p2_workers,
-                    skip_processed_override=req.skip_processed,
-                    nat_safe_mode_override=req.nat_safe_mode,
-                )
-                cfg_resume.presets_dir = settings.presets_dir
-                return execute_pass1_scan(
-                    session,
-                    cfg_resume,
-                    job_id=existing.id,
-                    event_callback=broadcast_telemetry_event,
-                )
-            res = resume_pass1_job(
-                session,
-                existing.id,
-                concurrency=p1_workers,
-                pass2_concurrency=p2_workers,
-                skip_processed=req.skip_processed,
-                nat_safe_mode=req.nat_safe_mode,
-                event_callback=broadcast_telemetry_event,
-            )
-            if res is None:
-                raise HTTPException(status_code=404, detail=f"Pass 1 job #{req.resume_job_id} not found")
-            broadcast_telemetry_event({"event": "pass1_resume", **res})
-            return {
-                "pass1_job_id": existing.id,
-                "status": res["status"],
-                "total_endpoints_planned": existing.total_endpoints_planned,
-                "auto_pass2": existing.auto_pass2,
-                "concurrency": p1_workers,
-                "pass2_concurrency": p2_workers,
-                "skip_processed": req.skip_processed,
-                "resumed": True,
-            }
-
-    if not req.ranges:
-        raise HTTPException(status_code=400, detail="Provide at least one IP range, CIDR, hostname, URL, or preset.")
-
-    ports = normalize_ports(req.ports) if req.ports is not None else None
-    cfg = Pass1JobConfig(
-        name=req.name,
-        ranges=list(req.ranges),
-        ports=ports,
-        concurrency=p1_workers,
-        connect_timeout_sec=req.connect_timeout_sec,
-        read_timeout_sec=req.read_timeout_sec,
-        probe_wiki_paths=req.probe_wiki_paths,
-        resolve_tls_and_rdns=req.resolve_tls_and_rdns,
-        allow_private_ips=req.allow_private_ips,
-        max_hosts=req.max_hosts,
-        store_non_wikis=req.store_non_wikis,
-        min_wiki_confidence=req.min_wiki_score,
-        verify_protocol_canary=req.verify_protocol_canary,
-        reject_non_wiki_apps=req.reject_non_wiki_apps,
-        deduplicate_host_clusters=req.deduplicate_host_clusters,
-        auto_pass2=req.auto_pass2,
-        pass2_concurrency=p2_workers,
-        pass2_max_pages_per_wiki=req.max_pages_per_wiki,
-        pass2_max_depth=req.max_depth,
-        follow_revision_history=req.follow_revision_history,
-        fetch_raw_wikitext=req.fetch_raw_wikitext,
-        pass2_browser_engine=req.browser_engine,
-        pass2_browser_pool_size=req.browser_pool_size,
-        pass2_headless=req.headless,
-        pass2_capture_screenshots=req.capture_screenshots,
-        pass2_capture_cdp_har=req.capture_cdp_har,
-        skip_processed=req.skip_processed,
-        nat_safe_mode=req.nat_safe_mode,
-        presets_dir=settings.presets_dir,
-    )
-
-    if req.sync:
-        with get_session() as session:
-            return execute_pass1_scan(session, cfg, event_callback=broadcast_telemetry_event)
-
-    is_heavy_batch = len(req.ranges) > 25 or any(
-        is_wildcard_preset_spec(tok) or tok.strip().endswith("/0") for tok in req.ranges
-    )
-    if is_heavy_batch:
-        planned_ranges = list(req.ranges)
-        planned_ports = normalize_ports(req.ports)
-        planned_total = 0
-        rejected_targets: list[dict[str, str]] = []
-    else:
-        plan = plan_target_specifications(
-            req.ranges,
-            ports=ports,
-            allow_private_ips=req.allow_private_ips,
-            max_hosts=req.max_hosts,
-            presets_dir=settings.presets_dir,
-        )
-        planned_ranges = list(dict.fromkeys(plan.normalized_ranges)) or list(req.ranges)
-        pool_ports: set[int] = set()
-        for p in plan.v4_pools:
-            pool_ports.update(p.ports)
-        for p in plan.v6_pools:
-            pool_ports.update(p.ports)
-        planned_ports = sorted(pool_ports) or normalize_ports(req.ports)
-        planned_total = int(plan.planned_endpoints_count)
-        rejected_targets = plan.rejected_targets
-
-    with get_session() as session:
-        repo = WikiSpiderRepository(session)
-        job = repo.create_pass1_job(
-            name=req.name,
-            target_ranges=planned_ranges,
-            ports=planned_ports,
-            config={
-                "concurrency": p1_workers,
-                "connect_timeout_sec": req.connect_timeout_sec,
-                "read_timeout_sec": req.read_timeout_sec,
-                "probe_wiki_paths": req.probe_wiki_paths,
-                "resolve_tls_and_rdns": req.resolve_tls_and_rdns,
-                "allow_private_ips": req.allow_private_ips,
-                "max_hosts": req.max_hosts,
-                "store_non_wikis": req.store_non_wikis,
-                "min_wiki_confidence": req.min_wiki_score,
-                "verify_protocol_canary": req.verify_protocol_canary,
-                "reject_non_wiki_apps": req.reject_non_wiki_apps,
-                "deduplicate_host_clusters": req.deduplicate_host_clusters,
-                "auto_pass2": req.auto_pass2,
-                "pass2_concurrency": p2_workers,
-                "pass2_max_pages_per_wiki": req.max_pages_per_wiki,
-                "pass2_max_depth": req.max_depth,
-                "follow_revision_history": req.follow_revision_history,
-                "fetch_raw_wikitext": req.fetch_raw_wikitext,
-                "pass2_browser_engine": req.browser_engine,
-                "pass2_browser_pool_size": req.browser_pool_size,
-                "pass2_headless": req.headless,
-                "pass2_capture_screenshots": req.capture_screenshots,
-                "pass2_capture_cdp_har": req.capture_cdp_har,
-                "skip_processed": req.skip_processed,
-                "nat_safe_mode": req.nat_safe_mode,
-                "rejected_targets": rejected_targets[:100],
-            },
-            total_endpoints_planned=planned_total,
-            auto_pass2=req.auto_pass2,
-        )
-        job.status = "queued"
-        session.commit()
-        job_id = job.id
-        mark_pass1_job_scheduled(session, job_id)
-
-    def _run_bg() -> None:
+def _validate_seed_urls_list(seed_urls: list[str] | None) -> list[str]:
+    validated: list[str] = []
+    for raw in seed_urls or []:
+        raw_str = str(raw or "")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_str):
+            raise HTTPException(status_code=400, detail=f"Invalid seed URL (contains control characters): {raw!r}")
+        trimmed = raw_str.strip()
+        if not trimmed:
+            continue
         try:
-            with get_session() as bg_session:
-                execute_pass1_scan(
-                    bg_session,
-                    cfg,
-                    event_callback=broadcast_telemetry_event,
-                    job_id=job_id,
-                )
-        except Exception as exc:
-            with get_session() as err_session:
-                clear_pass1_job_scheduled(err_session, job_id)
-                err_repo = WikiSpiderRepository(err_session)
-                err_repo.update_pass1_job(job_id, status="failed", finished=True)
-                err_session.commit()
-            broadcast_telemetry_event(
-                {"event": "pass1_failed", "pass1_job_id": job_id, "error": str(exc)[:300]}
-            )
-
-    threading.Thread(target=_run_bg, daemon=True, name=f"pass1-job-{job_id}").start()
-    return {
-        "pass1_job_id": job_id,
-        "status": "queued",
-        "concurrency": p1_workers,
-        "pass2_concurrency": p2_workers,
-        "skip_processed": req.skip_processed,
-        "total_endpoints_planned": planned_total,
-        "rejected_targets": rejected_targets[:50],
-        "auto_pass2": req.auto_pass2,
-    }
+            clean = validate_and_normalize_http_url(trimmed, canonicalize=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if clean not in validated:
+            validated.append(clean)
+    return validated
 
 
-@router.get("/pass1/jobs")
-def api_pass1_jobs(limit: int = Query(default=30, ge=1, le=200)) -> dict[str, Any]:
-    with get_session() as session:
-        repo = WikiSpiderRepository(session)
-        jobs = repo.list_pass1_jobs(limit=limit)
-        return {"jobs": [serialize_pass1_job(j) for j in jobs]}
-
-
-@router.get("/pass1/processed")
-def api_pass1_processed_summary() -> dict[str, Any]:
-    with get_session() as session:
-        return WikiSpiderRepository(session).get_processed_endpoints_summary()
-
-
-@router.delete("/pass1/processed")
-def api_clear_pass1_processed() -> dict[str, Any]:
-    with get_session() as session:
-        repo = WikiSpiderRepository(session)
-        cleared = repo.clear_processed_endpoints()
-        session.commit()
-        summary = repo.get_processed_endpoints_summary()
-        broadcast_telemetry_event({"event": "pass1_processed_cleared", "cleared_count": cleared})
-        return {"cleared_count": cleared, **summary}
-
-
-@router.post("/pass1/jobs/{job_id}/{action}")
-def api_pass1_job_control(
-    job_id: int,
-    action: Literal["pause", "resume", "stop"],
-    req: Pass1ResumeRequest | None = Body(default=None),
-) -> dict[str, Any]:
-    with get_session() as session:
-        if action == "pause":
-            res = pause_pass1_job(session, job_id)
-        elif action == "resume":
-            p1_override = (
-                req.pass1_workers
-                if req and req.pass1_workers is not None
-                else (req.concurrency if req else None)
-            )
-            p2_override = (
-                req.pass2_workers
-                if req and req.pass2_workers is not None
-                else (req.crawl_concurrency if req else None)
-            )
-            skip_override = req.skip_processed if req else None
-            nat_override = req.nat_safe_mode if req else None
-            res = resume_pass1_job(
-                session,
-                job_id,
-                concurrency=p1_override,
-                pass2_concurrency=p2_override,
-                skip_processed=skip_override,
-                nat_safe_mode=nat_override,
-                event_callback=broadcast_telemetry_event,
-            )
-        else:
-            res = stop_pass1_job(session, job_id)
-        if res is None:
-            raise HTTPException(status_code=404, detail=f"Pass 1 job #{job_id} not found")
-        broadcast_telemetry_event({"event": f"pass1_{action}", **res})
-        return res
-
-
-@router.get("/wikis")
-def api_list_wikis(
-    only_wikis: bool = Query(default=True),
-    ai_verdict: str | None = Query(default=None),
-    wiki_engine: str | None = Query(default=None),
-    min_wiki_score: float | None = Query(default=None, ge=0.0, le=1.0),
-    min_ai_score: float | None = Query(default=None, ge=0.0, le=1.0),
-    pass1_job_id: int | None = Query(default=None),
-    pass2_status: str | None = Query(default=None),
-    q: str | None = Query(default=None),
-    limit: int = Query(default=500, ge=1, le=5000),
-) -> dict[str, Any]:
-    with get_session() as session:
-        repo = WikiSpiderRepository(session)
-        rows = repo.list_wiki_targets(
-            only_wikis=only_wikis,
-            ai_verdict=ai_verdict,
-            wiki_engine=wiki_engine,
-            min_wiki_score=min_wiki_score,
-            min_ai_score=min_ai_score,
-            pass1_job_id=pass1_job_id,
-            pass2_status=pass2_status,
-            q=q,
-            limit=limit,
+def _launch_pass2_crawl(req: Pass2CrawlRequest) -> dict[str, Any]:
+    clean_seeds = _validate_seed_urls_list(req.seed_urls)
+    if any(int(x) <= 0 for x in req.wiki_target_ids):
+        raise HTTPException(
+            status_code=400,
+            detail="wiki_target_ids must contain only positive integer IDs (>= 1).",
         )
-        return {"wikis": [serialize_wiki_target(w) for w in rows]}
-
-
-@router.get("/wikis/{wiki_id}")
-def api_wiki_detail(wiki_id: int) -> dict[str, Any]:
     with get_session() as session:
         repo = WikiSpiderRepository(session)
-        detail = repo.get_wiki_detail(wiki_id)
-        if detail is None:
-            raise HTTPException(status_code=404, detail=f"WikiTarget #{wiki_id} not found")
-        return detail
-
-
-@router.post("/pass2/crawl")
-def api_pass2_crawl(req: Pass2CrawlRequest) -> dict[str, Any]:
-    with get_session() as session:
-        repo = WikiSpiderRepository(session)
-        target_ids = list(dict.fromkeys(int(x) for x in req.wiki_target_ids if int(x) > 0))
-        if not target_ids and not req.seed_urls:
+        target_ids = list(dict.fromkeys(int(x) for x in req.wiki_target_ids))
+        if not target_ids and not clean_seeds:
             confirmed = repo.list_wiki_targets(
                 only_wikis=True,
                 min_wiki_score=req.min_wiki_score,
@@ -620,11 +302,12 @@ def api_pass2_crawl(req: Pass2CrawlRequest) -> dict[str, Any]:
                 w.id
                 for w in confirmed
                 if not (req.only_unverified and w.pass2_status in ("running", "queued"))
-                and w.pass1_status not in ("wiki_requires_login", "bot_challenged")
-                and w.ai_verdict not in ("requires_login", "bot_challenged")
+                and w.pass1_status not in ("wiki_requires_login", "bot_challenged", "non_wiki_app_shell", "false_wiki_catchall", "false_wiki_non_wiki_app")
+                and w.pass2_status not in ("requires_login", "bot_challenged", "rejected_catchall")
+                and w.ai_verdict not in ("requires_login", "bot_challenged", "rejected_non_wiki")
             ]
 
-        if not target_ids and not req.seed_urls:
+        if not target_ids and not clean_seeds:
             return {
                 "pass2_job_id": None,
                 "status": "no_qualifying_wikis",
@@ -639,7 +322,7 @@ def api_pass2_crawl(req: Pass2CrawlRequest) -> dict[str, Any]:
         cfg = Pass2JobConfig(
             name=req.name,
             wiki_target_ids=target_ids,
-            seed_urls=list(req.seed_urls),
+            seed_urls=clean_seeds,
             concurrency=p2_workers,
             max_pages_per_wiki=req.max_pages_per_wiki,
             max_depth=req.max_depth,
@@ -651,6 +334,7 @@ def api_pass2_crawl(req: Pass2CrawlRequest) -> dict[str, Any]:
             capture_screenshots=req.capture_screenshots,
             capture_cdp_har=req.capture_cdp_har,
             deduplicate_host_clusters=req.deduplicate_host_clusters,
+            source_pass1_job_id=req.source_pass1_job_id,
         )
 
         if req.sync:
@@ -659,7 +343,9 @@ def api_pass2_crawl(req: Pass2CrawlRequest) -> dict[str, Any]:
         job = repo.create_pass2_job(
             name=req.name,
             wiki_target_ids=target_ids,
-            seed_urls=list(req.seed_urls),
+            seed_urls=clean_seeds,
+            source_pass1_job_id=req.source_pass1_job_id,
+            browser_engine=req.browser_engine,
             crawl_config={
                 "concurrency": p2_workers,
                 "max_pages_per_wiki": req.max_pages_per_wiki,
@@ -701,11 +387,192 @@ def api_pass2_crawl(req: Pass2CrawlRequest) -> dict[str, Any]:
         "status": "queued",
         "concurrency": p2_workers,
         "wiki_target_ids": target_ids,
-        "seed_urls": req.seed_urls,
+        "seed_urls": clean_seeds,
     }
 
 
+@router.get("/overview")
+def api_overview() -> dict[str, Any]:
+    with get_session() as session:
+        repo = WikiSpiderRepository(session)
+        return repo.get_overview()
+
+
+@router.post("/targets/import")
+async def api_import_targets(req: ImportTargetsRequest) -> dict[str, Any]:
+    """Import discovered wiki targets from Pass 1 JSONL/JSON/CSV/URLs, Pass 1 SQLite, or Pass 1 API."""
+    if not (
+        req.targets
+        or (req.raw_content and req.raw_content.strip())
+        or (req.pass1_sqlite_path and req.pass1_sqlite_path.strip())
+        or (req.pass1_api_url and req.pass1_api_url.strip())
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Provide at least one of targets, raw_content, pass1_sqlite_path, or pass1_api_url.",
+        )
+
+    # Validate crawl_config.seed_urls upfront before committing imported rows
+    if req.auto_crawl and req.crawl_config and req.crawl_config.seed_urls:
+        _validate_seed_urls_list(req.crawl_config.seed_urls)
+
+    collected: list[DiscoveredWikiTargetRecord] = []
+
+    try:
+        for item in req.targets:
+            item_dict = item.model_dump(mode="python", exclude_unset=True)
+            if req.pass1_job_id is not None and item_dict.get("source_pass1_job_id") is None:
+                item_dict["source_pass1_job_id"] = req.pass1_job_id
+            collected.append(_coerce_dict_to_handoff_record(item_dict))
+
+        if req.raw_content and req.raw_content.strip():
+            raw_records = parse_handoff_payload(req.raw_content, format_hint=req.format_hint)
+            if req.pass1_job_id is not None:
+                raw_records = [
+                    rec.model_copy(update={"source_pass1_job_id": req.pass1_job_id})
+                    if rec.source_pass1_job_id is None
+                    else rec
+                    for rec in raw_records
+                ]
+            collected.extend(raw_records)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if req.pass1_sqlite_path and req.pass1_sqlite_path.strip():
+        sqlite_path = _validate_sqlite_import_path(req.pass1_sqlite_path)
+        try:
+            sqlite_records = await asyncio.to_thread(
+                load_targets_from_pass1_sqlite,
+                sqlite_path,
+                only_wikis=req.only_wikis,
+                min_wiki_score=req.min_wiki_score,
+                pass1_job_id=req.pass1_job_id,
+                exclude_restricted=req.exclude_restricted,
+            )
+        except (ValueError, sqlite3.Error) as exc:
+            raise HTTPException(status_code=400, detail=f"Failed reading Pass 1 SQLite DB: {exc}") from exc
+        collected.extend(sqlite_records)
+
+    if req.pass1_api_url and req.pass1_api_url.strip():
+        try:
+            api_records = await fetch_targets_from_pass1_api_async(
+                req.pass1_api_url,
+                only_wikis=req.only_wikis,
+                min_wiki_score=req.min_wiki_score,
+                pass1_job_id=req.pass1_job_id,
+                exclude_restricted=req.exclude_restricted,
+            )
+        except (ValueError, httpx.InvalidURL) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Failed to fetch targets from Pass 1 API ({req.pass1_api_url}): {exc}",
+            ) from exc
+        collected.extend(api_records)
+
+    def _ingest_sync() -> dict[str, Any]:
+        with get_session() as session:
+            res = ingest_discovered_targets(
+                session,
+                collected,
+                only_wikis=req.only_wikis,
+                min_wiki_score=req.min_wiki_score,
+                exclude_restricted=req.exclude_restricted,
+            )
+            session.commit()
+            return res
+
+    ingest_res = await asyncio.to_thread(_ingest_sync)
+    broadcast_telemetry_event(
+        {
+            "event": "targets_imported",
+            "ts": datetime.now(UTC).isoformat(),
+            "imported_count": ingest_res["imported_count"],
+            "crawlable_count": len(ingest_res["crawlable_wiki_ids"]),
+            "skipped_restricted_count": ingest_res["skipped_restricted_count"],
+            "auto_crawl": bool(req.auto_crawl),
+        }
+    )
+
+    response_payload: dict[str, Any] = {
+        "ok": True,
+        **ingest_res,
+        "pass2_job_id": None,
+        "crawl": None,
+    }
+
+    if req.auto_crawl:
+        crawlable = ingest_res["crawlable_wiki_ids"]
+        if crawlable:
+            base_cfg = req.crawl_config or Pass2CrawlRequest()
+            merged_cfg = base_cfg.model_copy(
+                update={
+                    "wiki_target_ids": list(
+                        dict.fromkeys([*(base_cfg.wiki_target_ids or []), *crawlable])
+                    ),
+                    "source_pass1_job_id": base_cfg.source_pass1_job_id or req.pass1_job_id,
+                }
+            )
+            crawl_res = await asyncio.to_thread(_launch_pass2_crawl, merged_cfg)
+            response_payload["crawl"] = crawl_res
+            response_payload["pass2_job_id"] = crawl_res.get("pass2_job_id")
+        else:
+            response_payload["crawl"] = {
+                "pass2_job_id": None,
+                "status": "no_qualifying_wikis",
+                "wikis_planned": 0,
+            }
+
+    return response_payload
+
+
+@router.get("/wikis")
+def api_list_wikis(
+    only_wikis: bool = Query(default=True),
+    ai_verdict: str | None = Query(default=None),
+    wiki_engine: str | None = Query(default=None),
+    min_wiki_score: float | None = Query(default=None, ge=0.0, le=1.0),
+    min_ai_score: float | None = Query(default=None, ge=0.0, le=1.0),
+    pass1_job_id: int | None = Query(default=None),
+    pass2_status: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    limit: int = Query(default=500, ge=1, le=5000),
+) -> dict[str, Any]:
+    with get_session() as session:
+        repo = WikiSpiderRepository(session)
+        rows = repo.list_wiki_targets(
+            only_wikis=only_wikis,
+            ai_verdict=ai_verdict,
+            wiki_engine=wiki_engine,
+            min_wiki_score=min_wiki_score,
+            min_ai_score=min_ai_score,
+            pass1_job_id=pass1_job_id,
+            pass2_status=pass2_status,
+            q=q,
+            limit=limit,
+        )
+        return {"wikis": [serialize_wiki_target(w) for w in rows]}
+
+
+@router.get("/wikis/{wiki_id}")
+def api_wiki_detail(wiki_id: int) -> dict[str, Any]:
+    with get_session() as session:
+        repo = WikiSpiderRepository(session)
+        detail = repo.get_wiki_detail(wiki_id)
+        if detail is None:
+            raise HTTPException(status_code=404, detail=f"WikiTarget #{wiki_id} not found")
+        return detail
+
+
+@router.post("/pass2/crawl")
+@router.post("/crawl")
+def api_pass2_crawl(req: Pass2CrawlRequest) -> dict[str, Any]:
+    return _launch_pass2_crawl(req)
+
+
 @router.get("/pass2/jobs")
+@router.get("/jobs")
 def api_pass2_jobs(limit: int = Query(default=30, ge=1, le=200)) -> dict[str, Any]:
     with get_session() as session:
         repo = WikiSpiderRepository(session)
@@ -714,6 +581,7 @@ def api_pass2_jobs(limit: int = Query(default=30, ge=1, le=200)) -> dict[str, An
 
 
 @router.post("/pass2/jobs/{job_id}/{action}")
+@router.post("/jobs/{job_id}/{action}")
 def api_pass2_job_control(
     job_id: int,
     action: Literal["pause", "resume", "stop"],
@@ -912,7 +780,9 @@ def api_rules() -> dict[str, Any]:
 
 @router.post("/inspect-payload")
 def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
-    from urllib.parse import parse_qsl, unquote, urlsplit
+    from urllib.parse import parse_qsl, unquote
+
+    from sentinal_wiki_spider.crawler.frontier import safe_urlsplit
 
     effective_text = req.text if req.text else (req.body_text or "")
     norm_text, repaired, raw_sha = normalize_encoding(effective_text)
@@ -927,7 +797,7 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
     m_title = re.search(r"<title[^>]*>([\s\S]{0,200}?)</title>", norm_text[:8192], re.I) if is_html_doc else None
     page_title = m_title.group(1).strip() if m_title else ""
 
-    parsed_probe_url = urlsplit(req.url or "")
+    parsed_probe_url = safe_urlsplit(req.url or "")
     probe_q = {k.lower(): v for k, v in parse_qsl(parsed_probe_url.query, keep_blank_values=True)}
     probe_slug = ""
     for _qk in ("id", "title", "n", "page"):
@@ -1201,7 +1071,6 @@ def api_inspect_payload(req: InspectPayloadRequest) -> dict[str, Any]:
             }
         )
 
-    # Pass A2: Fixed-point re-verification so transitive corroboration chains collapse cleanly
     prev_probe_rules = set(all_rule_ids)
     while passing_probe_rules and passing_probe_rules != prev_probe_rules:
         prev_probe_rules = set(passing_probe_rules)
@@ -1339,7 +1208,10 @@ def api_export(
     fmt = format.lower().strip()
     with get_session() as session:
         if fmt == "sqlite":
-            db_bytes = export_sqlite_snapshot_bytes(session)
+            try:
+                db_bytes = export_sqlite_snapshot_bytes(session)
+            except RuntimeError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
             return Response(
                 content=db_bytes,
                 media_type="application/x-sqlite3",
@@ -1402,34 +1274,96 @@ def api_export(
 
 
 # ==================== CURATED RESULTS & CUSTOM DISK EXPORTS ====================
+_WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
+def _has_unsafe_path_segment(seg: str) -> bool:
+    """Reject segments with whitespace/trailing-dot quirks, overlong names, invalid chars, traversal, or Windows device names."""
+    if not seg or seg != seg.strip() or seg.endswith("."):
+        return True
+    if len(seg) > 255 or len(seg.encode("utf-8")) > 255:
+        return True
+    if any(ch in '<>:"|?*' for ch in seg):
+        return True
+    if seg.strip().rstrip(".") in ("", ".", ".."):
+        return True
+    if seg.split(".", 1)[0].rstrip(" ").upper() in _WINDOWS_RESERVED_DEVICE_NAMES:
+        return True
+    if PureWindowsPath(seg).is_reserved():
+        return True
+    return False
+
+
+def _build_content_disposition(filename: str) -> str:
+    """Build a strictly ASCII RFC 6266 / RFC 5987 Content-Disposition attachment header."""
+    raw = str(filename or "export")
+    if all(32 <= ord(ch) < 127 and ch not in {'"', "\\", ";"} for ch in raw):
+        return f'attachment; filename="{raw}"'
+    p = Path(raw)
+    suffix = "".join(ch for ch in p.suffix if 32 < ord(ch) < 127 and ch not in {'"', "\\", ";"})
+    stem_raw = p.stem if suffix else raw
+    ascii_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem_raw).strip("._-") or "export"
+    ascii_fallback = f"{ascii_stem}{suffix}"
+    encoded = quote(raw, safe="")
+    return f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}"
+
+
 def _resolve_safe_export_path(
     raw_rel_path: str | None,
     *,
     default_ext: str | None = None,
+    for_write: bool = False,
 ) -> tuple[Path, Path]:
     base_dir = Path(settings.exports_dir).resolve()
-    raw = (raw_rel_path or "").strip().replace("\\", "/")
+    raw_orig = "" if raw_rel_path is None else str(raw_rel_path)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_orig):
+        raise HTTPException(
+            status_code=400,
+            detail="Export path must not contain ASCII control characters.",
+        )
+    raw = raw_orig.strip().replace("\\", "/")
     if not raw:
         ext = default_ext or "json"
         raw = f"sentinal_wiki_results_{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}.{ext}"
-    if "\x00" in raw or raw.startswith("/") or ":" in raw:
-        raise HTTPException(status_code=400, detail="Export path must be a relative filename inside the exports directory.")
+    if raw.startswith("/") or ":" in raw:
+        raise HTTPException(
+            status_code=400,
+            detail="Export path must be a relative filename inside the exports directory.",
+        )
 
-    parts = [p for p in raw.split("/") if p and p != "."]
-    if not parts or any(p == ".." for p in parts):
-        raise HTTPException(status_code=400, detail="Invalid export path traversal segment.")
+    parts = [p for p in raw.split("/") if p]
+    if not parts or any(_has_unsafe_path_segment(p) for p in parts):
+        raise HTTPException(status_code=400, detail="Invalid or unsafe export path segment.")
 
-    sanitized_parts = [re.sub(r'[<>:"|?*]', "_", p).strip() for p in parts]
-    if any(not p or p in (".", "..") for p in sanitized_parts):
-        raise HTTPException(status_code=400, detail="Invalid export filename.")
-
-    rel = Path(*sanitized_parts)
+    rel = Path(*parts)
     if default_ext and not rel.suffix:
         rel = rel.with_suffix(f".{default_ext}")
+    if _has_unsafe_path_segment(rel.name):
+        raise HTTPException(status_code=400, detail="Invalid or unsafe export path segment.")
 
-    target = (base_dir / rel).resolve()
+    try:
+        target = (base_dir / rel).resolve()
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail="Invalid export filename.") from exc
     if not target.is_relative_to(base_dir) or target == base_dir:
         raise HTTPException(status_code=400, detail="Export path escapes the configured exports directory.")
+    if for_write:
+        if target.exists() and target.is_dir():
+            raise HTTPException(status_code=400, detail="Export path cannot overwrite an existing directory.")
+        anc = target.parent
+        while anc != base_dir and anc.is_relative_to(base_dir):
+            if anc.exists() and not anc.is_dir():
+                raise HTTPException(status_code=400, detail="Export path traverses through an existing file.")
+            anc = anc.parent
     return base_dir, target
 
 
@@ -1604,7 +1538,7 @@ def api_download_results_export(req: CustomResultsExportRequest) -> Response:
         content=data["content"],
         media_type=data["media_type"],
         headers={
-            "Content-Disposition": f'attachment; filename="{safe_target.name}"',
+            "Content-Disposition": _build_content_disposition(safe_target.name),
         },
     )
 
@@ -1613,7 +1547,7 @@ def api_download_results_export(req: CustomResultsExportRequest) -> Response:
 def api_save_results_to_disk(req: CustomResultsExportRequest) -> dict[str, Any]:
     data = _build_results_export_payload(req)
     eff_name = req.filename or data.get("default_filename")
-    base_dir, target = _resolve_safe_export_path(eff_name, default_ext=data["extension"])
+    base_dir, target = _resolve_safe_export_path(eff_name, default_ext=data["extension"], for_write=True)
     target.parent.mkdir(parents=True, exist_ok=True)
     raw_bytes = data["content"].encode("utf-8")
     target.write_bytes(raw_bytes)
@@ -1631,6 +1565,22 @@ def api_save_results_to_disk(req: CustomResultsExportRequest) -> dict[str, Any]:
 
 @router.post("/results/save-per-wiki")
 def api_save_results_per_wiki(req: SavePerWikiExportRequest) -> dict[str, Any]:
+    raw_prefix = str(req.directory_prefix or "")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_prefix):
+        raise HTTPException(status_code=400, detail="Invalid directory_prefix.")
+    prefix_norm = raw_prefix.strip().replace("\\", "/")
+    if prefix_norm:
+        if prefix_norm.startswith("/") or ":" in prefix_norm:
+            raise HTTPException(
+                status_code=400,
+                detail="directory_prefix must be a relative subdirectory inside the exports directory.",
+            )
+        prefix_parts = [seg for seg in prefix_norm.split("/") if seg]
+        if not prefix_parts or any(_has_unsafe_path_segment(seg) for seg in prefix_parts):
+            raise HTTPException(status_code=400, detail="Invalid or unsafe directory_prefix segment.")
+        prefix = "/".join(prefix_parts)
+    else:
+        prefix = ""
     with get_session() as session:
         repo = WikiSpiderRepository(session)
         records = repo.list_curated_results(limit=5000)
@@ -1642,7 +1592,6 @@ def api_save_results_per_wiki(req: SavePerWikiExportRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="No curated findings available to save per wiki.")
 
     selected_fields = normalize_export_fields(req.fields)
-    prefix = (req.directory_prefix or "").strip().strip("/\\")
     saved_files: list[dict[str, Any]] = []
     used_rel_paths: set[str] = set()
     total_findings = 0
@@ -1673,7 +1622,7 @@ def api_save_results_per_wiki(req: SavePerWikiExportRequest) -> dict[str, Any]:
             candidate_rel = f"{prefix}/{slug}_{wid}.{ext}" if prefix else f"{slug}_{wid}.{ext}"
         used_rel_paths.add(candidate_rel)
 
-        base_dir, target = _resolve_safe_export_path(candidate_rel, default_ext=ext)
+        base_dir, target = _resolve_safe_export_path(candidate_rel, default_ext=ext, for_write=True)
         target.parent.mkdir(parents=True, exist_ok=True)
         raw_bytes = content.encode("utf-8")
         target.write_bytes(raw_bytes)
@@ -1700,6 +1649,7 @@ def api_save_results_per_wiki(req: SavePerWikiExportRequest) -> dict[str, Any]:
 
 
 @router.get("/results/saved-files")
+@router.get("/results/files")
 def api_list_saved_export_files() -> dict[str, Any]:
     return {
         "exports_dir": str(Path(settings.exports_dir).resolve()),
@@ -1724,7 +1674,7 @@ def api_download_saved_export_file(path: str = Query(..., min_length=1)) -> Resp
     return Response(
         content=target.read_bytes(),
         media_type=media_map.get(ext, "application/octet-stream"),
-        headers={"Content-Disposition": f'attachment; filename="{target.name}"'},
+        headers={"Content-Disposition": _build_content_disposition(target.name)},
     )
 
 
@@ -1733,14 +1683,30 @@ def api_export_evidence_vault(req: CompileVaultRequest | None = Body(default=Non
     """Compile a progressive-disclosure zero-noise LLM Evidence Vault directly from the database."""
     body = req or CompileVaultRequest()
     vault_root = Path(settings.evidence_vault_dir).resolve()
-    raw_sub = (body.output_subdir or "").strip().replace("\\", "/")
+    raw_orig = "" if body.output_subdir is None else str(body.output_subdir)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_orig):
+        raise HTTPException(status_code=400, detail="Invalid vault subdirectory path.")
+    raw_sub = raw_orig.strip().replace("\\", "/")
     if raw_sub:
-        if "\x00" in raw_sub or raw_sub.startswith("/") or ":" in raw_sub or ".." in raw_sub.split("/"):
+        if raw_sub.startswith("/") or ":" in raw_sub:
             raise HTTPException(status_code=400, detail="Invalid vault subdirectory path.")
-        safe_sub = re.sub(r'[<>:"|?*]', "_", raw_sub).strip("/")
-        out_dir = (vault_root / safe_sub).resolve()
-        if not out_dir.is_relative_to(vault_root):
+        parts = [seg for seg in raw_sub.split("/") if seg]
+        if not parts or any(_has_unsafe_path_segment(seg) for seg in parts):
+            raise HTTPException(status_code=400, detail="Invalid vault subdirectory path.")
+        try:
+            out_dir = (vault_root / Path(*parts)).resolve()
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail="Invalid vault subdirectory path.") from exc
+        if not out_dir.is_relative_to(vault_root) or out_dir == vault_root:
             raise HTTPException(status_code=400, detail="Vault subdirectory escapes configured vault_output_dir.")
+        anc = out_dir
+        while anc != vault_root and anc.is_relative_to(vault_root):
+            if anc.exists() and not anc.is_dir():
+                raise HTTPException(
+                    status_code=400,
+                    detail="Vault output_subdir conflicts with an existing file.",
+                )
+            anc = anc.parent
     else:
         ts_slug = datetime.now(UTC).strftime("vault_%Y%m%d_%H%M%S")
         out_dir = (vault_root / ts_slug).resolve()

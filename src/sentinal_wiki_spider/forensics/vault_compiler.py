@@ -10,7 +10,7 @@ import shutil
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from sqlalchemy import select
@@ -94,9 +94,25 @@ _POSITIVE_VERDICTS = {
 _ACTIVE_VERDICTS = _POSITIVE_VERDICTS | {ValidationVerdict.NEEDS_LLM_REVIEW}
 
 
+_WINDOWS_RESERVED_SLUGS = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
 def _safe_slug(raw: str, fallback: str = "item", max_len: int = 64) -> str:
     s = re.sub(r"[^A-Za-z0-9._-]+", "_", (raw or "").strip()).strip("_.")
-    return s[:max_len] or fallback
+    s = s[:max_len].rstrip("_.") or fallback
+    stem = s.split(".", 1)[0].rstrip(" ").upper()
+    if stem in _WINDOWS_RESERVED_SLUGS or PureWindowsPath(s).is_reserved():
+        s = f"{fallback}_{s}"[:max_len].rstrip("_.") or fallback
+    return s
 
 
 def _rel_posix(from_dir: Path, target_path: Path) -> str:
@@ -1030,8 +1046,8 @@ async def validate_exports_async(
     verify_all_live: bool = False,
 ) -> ValidationRunResult:
     """Ingest exported SentinalWikiSpider files and run the full 5-stage validation pipeline."""
-    from sentinal_wiki_spider.spider.app_fingerprints import has_authentic_wiki_markers
-    from sentinal_wiki_spider.spider.protocol_verifier import AsyncWikiProtocolVerifier
+    from sentinal_wiki_spider.forensics.app_fingerprints import has_authentic_wiki_markers
+    from sentinal_wiki_spider.forensics.protocol_verifier import AsyncWikiProtocolVerifier
 
     records, stats = load_exports_with_stats(input_path, sqlite_curated_only=sqlite_curated_only)
     return await validate_records_async(
@@ -1061,11 +1077,11 @@ async def validate_records_async(
 ) -> ValidationRunResult:
     """Run Stages 1..5 across normalized ExportedFindingRecord lists."""
     if has_authentic_wiki_fn is None:
-        from sentinal_wiki_spider.spider.app_fingerprints import has_authentic_wiki_markers
+        from sentinal_wiki_spider.forensics.app_fingerprints import has_authentic_wiki_markers
 
         has_authentic_wiki_fn = has_authentic_wiki_markers
     if protocol_verifier_cls is None:
-        from sentinal_wiki_spider.spider.protocol_verifier import AsyncWikiProtocolVerifier
+        from sentinal_wiki_spider.forensics.protocol_verifier import AsyncWikiProtocolVerifier
 
         protocol_verifier_cls = AsyncWikiProtocolVerifier
 
@@ -1455,10 +1471,15 @@ def compile_vault_from_db(
         )
         .order_by(WikiTarget.id.asc())
     )
-    if wiki_target_ids:
-        stmt = stmt.where(WikiTarget.id.in_(list(wiki_target_ids)))
-
-    db_targets = list(session.scalars(stmt).all())
+    if wiki_target_ids is not None:
+        id_list = list(wiki_target_ids)
+        if not id_list:
+            db_targets = []
+        else:
+            stmt = stmt.where(WikiTarget.id.in_(id_list))
+            db_targets = list(session.scalars(stmt).all())
+    else:
+        db_targets = list(session.scalars(stmt).all())
     norm_targets: list[NormalizedTarget] = []
     clusters_by_id: dict[str, list[str]] = {}
     gate_totals: dict[str, int] = {}

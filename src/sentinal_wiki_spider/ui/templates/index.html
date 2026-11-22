@@ -4,7 +4,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>SentinalWikiSpider — Two-Pass AI Wiki Hunter</title>
+  <title>SentinalWikiSpider — Pass 2 Deep Wiki AI Forensics</title>
   <link rel="stylesheet" href="/static/styles.css?v={{ asset_version | default('1') }}">
 </head>
 
@@ -16,13 +16,13 @@
       <div class="brand-logo">WS</div>
       <div>
         <div class="brand-title">SentinalWikiSpider</div>
-        <div class="brand-sub">Two-Pass AI Wiki Hunter · v{{ version | default('0.2.0') }}</div>
+        <div class="brand-sub">Pass 2 Deep Wiki Crawler &amp; 39-Rule AI Forensics · v{{ version | default('0.2.0') }}</div>
       </div>
     </div>
 
     <nav class="page-nav" id="dashboardPageNav" aria-label="Dashboard Pages">
       <button type="button" class="page-nav-btn" data-page="search" id="navPageSearch">
-        1. Search
+        1. Crawl &amp; Targets
       </button>
       <button type="button" class="page-nav-btn" data-page="review" id="navPageReview">
         2. Review <span class="nav-count" id="navReviewCount">0</span>
@@ -43,13 +43,13 @@
   </header>
 
   <main class="container">
-    <!-- ==================== PAGE 1: SEARCH (UNCHANGED CORE WORKFLOW) ==================== -->
+    <!-- ==================== PAGE 1: CRAWL & TARGETS (PASS 2 INGESTION & DEEP CRAWL) ==================== -->
     <section class="dashboard-page" id="page-search" data-page="search">
       <!-- DETAILED MODE: 8-TILE FORENSIC KPI STRIP -->
       <section class="kpi-strip detailed-only" id="detailedKpiStrip">
         <div class="kpi-tile">
-          <div class="kpi-val" id="kpiIpsProbed">0</div>
-          <div class="kpi-label">IPs Probed (Pass 1)</div>
+          <div class="kpi-val" id="kpiTargetsImported">0</div>
+          <div class="kpi-label">Targets Imported</div>
         </div>
         <div class="kpi-tile">
           <div class="kpi-val" id="kpiWikisConfirmed">0</div>
@@ -81,200 +81,115 @@
         </div>
       </section>
 
-      <!-- COMPONENT 1: TWO-PASS SCAN BAR (TOP CARD) -->
+      <!-- COMPONENT 1: PASS 2 TARGET INGESTION & DEEP WIKI CRAWL CARD -->
       <section class="card scan-card">
         <div class="card-header">
           <div>
-            <h1 class="card-title">Two-Pass Wiki Discovery &amp; AI Activity Scanner</h1>
-            <p class="card-sub">Pass 1 fingerprints IP ranges &amp; hostnames for wiki engines; Pass 2 crawls
-              RecentChanges &amp; revision histories for autonomous AI signatures.</p>
+            <h1 class="card-title">Pass 2 Target Ingestion &amp; Deep Wiki AI Crawler</h1>
+            <p class="card-sub">Import confirmed wikis from Pass 1 (<code>sentinal-wiki-crawler</code> JSONL/JSON/CSV or REST API) or paste wiki seed URLs, then run Selenium 4 + CDP crawling &amp; 39-rule AI forensics.</p>
           </div>
           <div class="job-control-bar" id="activeJobControls">
-            <button type="button" class="btn btn-sm detailed-only" id="btnPauseJob" disabled>Pause</button>
+            <button type="button" class="btn btn-sm" id="btnPauseJob" disabled>Pause</button>
             <button type="button" class="btn btn-sm" id="btnResumeJob" disabled>Resume</button>
             <button type="button" class="btn btn-sm btn-danger" id="btnStopJob" disabled>Stop</button>
           </div>
         </div>
 
         <div class="scan-form-grid">
+          <!-- LEFT COLUMN: WIKI TARGETS INPUT & PASS 1 HANDOFF IMPORT -->
           <div>
             <div class="field-label-row">
-              <label class="field-label" for="scanRangesInput">IP Ranges / CIDRs / Hostnames / URLs / <code>preset:*</code>
-                (one per line or comma-separated)</label>
-              <button type="button" class="btn-link" id="btnClearScanRanges">Clear</button>
+              <label class="field-label" for="crawlSeedsInput">Wiki Seed URLs (one per line) or Pass 1 Handoff JSONL / JSON / CSV</label>
+              <button type="button" class="btn-link" id="btnClearCrawlSeeds">Clear</button>
             </div>
-            <textarea id="scanRangesInput" rows="3"
-              placeholder="e.g. 178.105.23.0/24, wikiservice.at, or preset:ipv4/de"></textarea>
+            <textarea id="crawlSeedsInput" rows="4"
+              placeholder="Paste wiki URLs (e.g. https://wiki.example.org/wiki.cgi) or Pass 1 exported JSONL / JSON / CSV…"></textarea>
 
-            <div class="preset-row">
-              <div class="preset-header-row">
-                <span class="preset-caption">Presets (<span id="presetDirSummary">loading…</span>):</span>
-                <div class="preset-header-actions">
-                  <button type="button" class="btn btn-xs btn-accent-outline" id="btnAddAllPresets"
-                    title="Scan through ALL preset files in presets/ (preset:all)">+ All Presets</button>
-                  <button type="button" class="btn btn-xs" id="btnAddWholeInternet"
-                    title="Probe whole public IPv4 internet (0.0.0.0/0)">+ Whole Internet (0.0.0.0/0)</button>
-                  <button type="button" class="btn btn-xs" id="btnReloadPresets"
-                    title="Reload preset files from presets/ directory">Reload Presets</button>
-                </div>
-              </div>
-              <div class="preset-pills" id="wikiPresetPills"></div>
+            <div class="file-import-row">
+              <label class="file-import-label" for="fileImportPass1Targets">
+                <span>Upload Pass 1 Handoff File (.jsonl / .json / .csv / .urls):</span>
+                <input type="file" id="fileImportPass1Targets" accept=".jsonl,.ndjson,.json,.csv,.txt,.urls">
+              </label>
+              <span class="muted-small" id="fileImportMeta"></span>
+            </div>
 
-              <div class="preset-browser-bar" id="presetBrowserBar">
-                <select id="presetGroupSelect" aria-label="Preset folder">
-                  <option value="all">All Folders</option>
-                </select>
-                <input type="text" id="presetSearchInput" placeholder="Filter presets (e.g. de, custom, prowiki)…"
-                  aria-label="Filter presets">
-                <select id="presetFileSelect" aria-label="Select preset file">
-                  <option value="">Loading presets…</option>
-                </select>
-                <button type="button" class="btn btn-sm" id="btnAddSelectedPreset">+ Add Preset</button>
-                <button type="button" class="btn btn-sm" id="btnAddGroupPresets"
-                  title="Add preset:all or preset:&lt;folder&gt;/* for batch scanning">+ Add Folder</button>
+            <div class="pass1-api-box">
+              <label class="field-label" for="pass1ApiUrlInput">Pull from Pass 1 Discovery API (<code>sentinal-wiki-crawler</code>)</label>
+              <div class="pass1-api-row">
+                <input type="text" id="pass1ApiUrlInput" value="{{ pass1_api_url | default('http://127.0.0.1:8765') }}"
+                  placeholder="http://127.0.0.1:8765" aria-label="Pass 1 Discovery API URL">
+                <button type="button" class="btn btn-sm btn-accent-outline" id="btnImportFromPass1Api">Import Confirmed Wikis from Pass 1 API</button>
+                <button type="button" class="btn btn-sm" id="btnImportOnly">Import Only</button>
               </div>
-              <div class="preset-selected-meta muted-small" id="presetSelectedMeta"></div>
             </div>
           </div>
 
+          <!-- RIGHT COLUMN: PASS 2 CRAWL EXECUTION & CONTROLS -->
           <div class="scan-actions-col">
-            <div class="workers-quick-row">
-              <label class="worker-input-field" title="Concurrent IP:port discovery workers in Pass 1 (1–4096)">
-                <span>Pass 1 Workers (1–4096)</span>
-                <input type="number" id="scanPass1Workers" value="64" min="1" max="4096">
-              </label>
+            <div class="pass2-controls-grid">
               <label class="worker-input-field" title="Concurrent deep wiki crawl workers in Pass 2 (1–512)">
                 <span>Pass 2 Workers (1–512)</span>
                 <input type="number" id="scanPass2Workers" value="16" min="1" max="512">
               </label>
-            </div>
-            <label class="checkbox-inline">
-              <input type="checkbox" id="chkAutoPass2" checked>
-              <span>Automatically run Pass 2 (AI Activity Crawl) on all discovered wikis</span>
-            </label>
-            <label class="checkbox-inline"
-              title="0 = stream all targets without a host cap (recommended for preset:all or 0.0.0.0/0)">
-              <input type="checkbox" id="chkUnlimitedHosts">
-              <span>Probe all targets without host cap (whole-internet / all-presets mode)</span>
-            </label>
-            <div class="processed-tracking-row">
-              <label class="checkbox-inline"
-                title="Track probed IP:port / URL endpoints across runs so stopped scans resume cleanly and already-probed targets are skipped">
-                <input type="checkbox" id="chkSkipProcessed" checked>
-                <span>Skip already-processed IP:ports</span>
+              <label class="worker-input-field" title="Pass 2 browser/extraction backend">
+                <span>Browser Engine</span>
+                <select id="cfgPass2BrowserEngine">
+                  <option value="selenium" selected>Selenium 4 + CDP (Deep DOM &amp; Sandbox)</option>
+                  <option value="hybrid">Hybrid (httpx API + Selenium HTML)</option>
+                  <option value="playwright">Playwright (Chromium Fallback)</option>
+                  <option value="httpx">httpx Only (Fast Offline DOM)</option>
+                </select>
               </label>
-              <span class="processed-badge muted-small" id="processedEndpointsBadge">0 tracked</span>
-              <button type="button" class="btn-link" id="btnClearProcessedEndpoints"
-                title="Clear tracked Pass 1 processed IP:port history to allow re-probing everything">Reset</button>
-            </div>
-            <div class="nat-safe-row">
-              <label class="checkbox-inline"
-                title="Smoothly paces public outbound TCP SYN handshakes (max 128 half-open, 64 SYNs/sec) so home/Windows router NAT tables do not overflow and drop live hosts at high worker counts">
-                <input type="checkbox" id="chkNatSafeSyn" checked>
-                <span>NAT-safe TCP SYN pacing (prevents router SYN drops)</span>
+              <label class="worker-input-field" title="Concurrent Selenium/Playwright browser instances (1–8)">
+                <span>Selenium Pool Size (1–8)</span>
+                <input type="number" id="cfgPass2BrowserPoolSize" value="2" min="1" max="8">
               </label>
-              <div class="muted-small worker-hint" id="pass1WorkerHint"></div>
             </div>
+
+            <div class="pass2-checks-grid">
+              <label class="checkbox-inline"><input type="checkbox" id="chkPass2CaptureScreenshots" checked> <span>Capture PNG Screenshots</span></label>
+              <label class="checkbox-inline"><input type="checkbox" id="chkPass2CaptureCdp" checked> <span>Capture CDP Runtime &amp; Network Telemetry</span></label>
+              <label class="checkbox-inline"><input type="checkbox" id="chkFollowRevHistory" checked> <span>Follow Full Revision History &amp; api.php</span></label>
+              <label class="checkbox-inline"><input type="checkbox" id="chkFetchRawWikitext" checked> <span>Fetch Raw Wikitext (raw=1 / action=raw)</span></label>
+            </div>
+
             <div class="btn-row">
-              <button type="button" class="btn btn-primary" id="btnStartTwoPass">Start Two-Pass Scan (Pass 1 → Pass
-                2)</button>
-              <button type="button" class="btn" id="btnStartPass1Only">Pass 1 Only (Fingerprint IPs)</button>
+              <button type="button" class="btn btn-primary" id="btnImportAndCrawl">Import &amp; Start Pass 2 Deep Crawl</button>
+              <button type="button" class="btn" id="btnCrawlUnverifiedTop">Crawl All Unverified Wikis</button>
             </div>
-            <div class="status-line" id="scanActionStatus">Ready. Enter an IP range, CIDR, hostname, or select a wiki
-              preset.</div>
+            <div class="status-line" id="scanActionStatus">Ready. Paste wiki URLs, upload a Pass 1 handoff file, or pull from the Pass 1 Discovery API.</div>
           </div>
         </div>
 
-        <!-- DETAILED MODE: ADVANCED PASS 1 & PASS 2 CONFIGURATION -->
+        <!-- DETAILED MODE: ADVANCED PASS 2 TUNING -->
         <div class="detailed-tuning detailed-only" id="detailedTuningPanel">
-          <div class="tuning-grid">
-            <div class="tuning-box">
-              <div class="tuning-title">Pass 1 Tuning (IP-Range Wiki Discovery)</div>
-              <div class="tuning-fields">
-                <label>TCP Ports
-                  <input type="text" id="cfgPass1Ports" value="80,443,8080,8090,8443">
-                </label>
-                <label>Pass 1 Workers / Concurrency (1–4096)
-                  <input type="number" id="cfgPass1Concurrency" value="64" min="1" max="4096">
-                </label>
-                <label>Connect Timeout (s)
-                  <input type="number" id="cfgPass1ConnectTimeout" value="2.0" min="0.2" max="30" step="0.2">
-                </label>
-                <label>Read Timeout (s)
-                  <input type="number" id="cfgPass1ReadTimeout" value="4.0" min="0.2" max="60" step="0.5">
-                </label>
-                <label>Max Hosts (0 = Unlimited)
-                  <input type="number" id="cfgPass1MaxHosts" value="4096" min="0">
-                </label>
-              </div>
-              <div class="checkbox-wrap">
-                <label><input type="checkbox" id="chkProbeWikiPaths" checked> Probe Wiki Discovery Paths</label>
-                <label><input type="checkbox" id="chkTlsRdns" checked> Extract TLS SAN &amp; rDNS</label>
-                <label><input type="checkbox" id="chkVerifyProtocolCanary" checked> Stage 2 Differential Canary Check</label>
-                <label><input type="checkbox" id="chkRejectNonWikiApps" checked> Gate G5 Reject Non-Wiki Apps</label>
-                <label><input type="checkbox" id="chkDedupHostClusters" checked> Deduplicate Host Clusters</label>
-                <label><input type="checkbox" id="chkAllowPrivate"> Allow Private/Loopback IPs (Lab Mode)</label>
-                <label><input type="checkbox" id="chkShowNonWiki"> Show Non-Wiki Alive Hosts</label>
-                <label><input type="checkbox" id="chkStoreNonWikis" checked> Store Non-Wiki Probed Hosts</label>
-              </div>
+          <div class="tuning-box">
+            <div class="tuning-title">Advanced Pass 2 Crawl &amp; Ingestion Tuning</div>
+            <div class="tuning-fields">
+              <label>Pass 2 Workers / Concurrency (1–512)
+                <input type="number" id="cfgPass2Concurrency" value="16" min="1" max="512">
+              </label>
+              <label>Max Pages / Wiki (1–500)
+                <input type="number" id="cfgPass2MaxPages" value="30" min="1" max="500">
+              </label>
+              <label>Max Hop Depth (0–6)
+                <input type="number" id="cfgPass2MaxDepth" value="2" min="0" max="6">
+              </label>
+              <label>Min Wiki Confidence (0–1)
+                <input type="number" id="cfgMinWikiScore" value="0.35" min="0" max="1" step="0.05">
+              </label>
             </div>
-
-            <div class="tuning-box">
-              <div class="tuning-title">Pass 2 Tuning (Selenium 4 + CDP Deep Wiki Crawl)</div>
-              <div class="tuning-fields">
-                <label>Pass 2 Browser Engine
-                  <select id="cfgPass2BrowserEngine">
-                    <option value="selenium" selected>Selenium 4 + CDP (Deep DOM &amp; Carrier Sandbox)</option>
-                    <option value="hybrid">Hybrid (httpx API + Selenium HTML/Sandbox)</option>
-                    <option value="playwright">Playwright (Chromium Fallback)</option>
-                    <option value="httpx">httpx Only (Fast Offline DOM)</option>
-                  </select>
-                </label>
-                <label>Selenium Pool Size (1–8)
-                  <input type="number" id="cfgPass2BrowserPoolSize" value="2" min="1" max="8">
-                </label>
-                <label>Pass 2 Workers / Concurrency (1–512)
-                  <input type="number" id="cfgPass2Concurrency" value="16" min="1" max="512">
-                </label>
-                <label>Max Pages / Wiki (1–500)
-                  <input type="number" id="cfgPass2MaxPages" value="30" min="1" max="500">
-                </label>
-                <label>Max Hop Depth (0–6)
-                  <input type="number" id="cfgPass2MaxDepth" value="2" min="0" max="6">
-                </label>
-                <label>Min Wiki Confidence
-                  <input type="number" id="cfgMinWikiScore" value="0.35" min="0" max="1" step="0.05">
-                </label>
-              </div>
-              <div class="checkbox-wrap">
-                <label><input type="checkbox" id="chkPass2CaptureScreenshots" checked> Capture Screenshots</label>
-                <label><input type="checkbox" id="chkPass2CaptureCdp" checked> Capture CDP Runtime &amp; Network Telemetry</label>
-                <label><input type="checkbox" id="chkFollowRevHistory" checked> Follow Full Revision History &amp;
-                  api.php</label>
-                <label><input type="checkbox" id="chkFetchRawWikitext" checked> Fetch Raw Wikitext (raw=1 /
-                  action=raw)</label>
-              </div>
+            <div class="checkbox-wrap">
+              <label><input type="checkbox" id="chkDedupHostClusters" checked> Deduplicate Host Clusters</label>
+              <label><input type="checkbox" id="chkShowNonWiki"> Show Non-Wiki / Rejected Imported Hosts</label>
             </div>
           </div>
         </div>
 
-        <!-- CLEAN 2-STAGE PROGRESS INDICATOR -->
-        <div class="progress-stages">
+        <!-- SINGLE PASS 2 PROGRESS INDICATOR -->
+        <div class="progress-stages progress-stages-single">
           <div class="stage-box">
-            <div class="stage-label" id="pass1ProgressText">Pass 1 (IP Fingerprinting): Idle — 0 / 0 endpoints probed ·
-              0 Wikis Found</div>
-            <div class="progress-track">
-              <div class="progress-fill pass1" id="pass1ProgressBar" style="width:0%"></div>
-            </div>
-            <div class="resume-bar" id="pass1ResumeBar" hidden>
-              <span class="muted-small">Stopped Pass 1 checkpoint:</span>
-              <select id="resumablePass1Select" aria-label="Resumable Pass 1 job"></select>
-              <button type="button" class="btn btn-xs btn-accent-outline" id="btnResumeSelectedPass1">Resume Checkpoint</button>
-            </div>
-          </div>
-          <div class="stage-box">
-            <div class="stage-label" id="pass2ProgressText">Pass 2 (Wiki AI Crawl): Idle — 0 Wikis Crawled · 0 Confirmed
-              AI Activity</div>
+            <div class="stage-label" id="pass2ProgressText">Pass 2 (Deep Wiki AI Crawl): Idle — 0 Wikis Crawled · 0 Confirmed AI Activity</div>
             <div class="progress-track">
               <div class="progress-fill pass2" id="pass2ProgressBar" style="width:0%"></div>
             </div>
@@ -285,18 +200,18 @@
       <!-- DETAILED MODE: LIVE WEBSOCKET TELEMETRY STREAM -->
       <section class="card detailed-only" id="telemetryCard">
         <div class="card-header">
-          <h2 class="card-title">Live Pass 1 &amp; Pass 2 Telemetry Stream (<code>/ws/telemetry</code>)</h2>
+          <h2 class="card-title">Live Pass 2 Telemetry Stream (<code>/ws/telemetry</code>)</h2>
           <button type="button" class="btn btn-sm" id="btnClearTelemetry">Clear</button>
         </div>
         <div class="telemetry-feed" id="telemetryFeed"></div>
       </section>
 
-      <!-- COMPONENT 2: DISCOVERED WIKIS & AI VERDICT TABLE (MAIN CARD) -->
+      <!-- COMPONENT 2: DISCOVERED / IMPORTED WIKIS & AI VERDICT TABLE (MAIN CARD) -->
       <section class="card">
         <div class="card-header">
           <div>
-            <h2 class="card-title">Discovered Wikis &amp; AI Activity Verdicts</h2>
-            <p class="card-sub">Every confirmed wiki discovered in Pass 1 and its Pass 2 forensic verdict.</p>
+            <h2 class="card-title">Imported &amp; Crawled Wikis — AI Activity Verdicts</h2>
+            <p class="card-sub">Every wiki target imported from Pass 1 or seeded directly, with its Pass 2 39-rule forensic verdict.</p>
           </div>
           <div class="table-actions">
             <label class="table-worker-control" title="Concurrent deep wiki crawl workers in Pass 2 (1–512)">
@@ -373,7 +288,7 @@
             </thead>
             <tbody id="wikisTableBody">
               <tr>
-                <td colspan="7" class="empty-cell">No wikis discovered yet. Launch a Two-Pass scan above.</td>
+                <td colspan="7" class="empty-cell">No wikis imported yet. Paste URLs, upload a Pass 1 handoff file, or pull from the Pass 1 Discovery API above.</td>
               </tr>
             </tbody>
           </table>

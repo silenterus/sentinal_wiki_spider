@@ -1,4 +1,6 @@
-"""Database package exports for SentinalWikiSpider."""
+"""Database package for SentinalWikiSpider (Pass 2)."""
+
+from __future__ import annotations
 
 from sentinal_wiki_spider.db.engine import (
     SessionLocal,
@@ -7,6 +9,7 @@ from sentinal_wiki_spider.db.engine import (
     get_engine,
     get_session,
     init_db,
+    reset_engine,
 )
 from sentinal_wiki_spider.db.models import (
     AgentHandleProfile,
@@ -14,9 +17,6 @@ from sentinal_wiki_spider.db.models import (
     CuratedResultItem,
     DecodedPayload,
     ExtractedWikiPost,
-    Pass1Job,
-    Pass1ProcessedEndpoint,
-    Pass1ProcessedIpv4Block,
     Pass2CrawlJob,
     RedactionAudit,
     WikiFinding,
@@ -32,9 +32,6 @@ __all__ = [
     "CuratedResultItem",
     "DecodedPayload",
     "ExtractedWikiPost",
-    "Pass1Job",
-    "Pass1ProcessedEndpoint",
-    "Pass1ProcessedIpv4Block",
     "Pass2CrawlJob",
     "RedactionAudit",
     "SessionLocal",
@@ -48,4 +45,5 @@ __all__ = [
     "get_engine",
     "get_session",
     "init_db",
+    "reset_engine",
 ]

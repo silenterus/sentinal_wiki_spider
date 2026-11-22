@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 import re
 from typing import Any
-from urllib.parse import urlsplit
 
 from selectolax.lexbor import LexborHTMLParser
 
 from sentinal_wiki_spider.crawler.frontier import registrable_domain
+from sentinal_wiki_spider.crawler.frontier import safe_urlsplit as urlsplit
 from sentinal_wiki_spider.validation_models import CDPNetworkSummary, RuntimeTelemetry
 
 # Known external exfiltration & anti-bot hosts classified by runtime telemetry

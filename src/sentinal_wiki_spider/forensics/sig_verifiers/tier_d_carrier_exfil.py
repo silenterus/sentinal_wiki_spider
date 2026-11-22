@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import re
 from typing import Any
-from urllib.parse import urlsplit
 
+from sentinal_wiki_spider.crawler.frontier import safe_urlsplit as urlsplit
 from sentinal_wiki_spider.forensics.sig_verifiers.common import (
     VerificationContext,
     unwrap_carrier_layers,

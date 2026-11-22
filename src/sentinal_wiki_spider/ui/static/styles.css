@@ -373,7 +373,7 @@ textarea:focus, input:focus, select:focus {
   flex-direction: column;
   gap: 4px;
   font-size: 11.5px;
-  color: var(--text-muted);
+  color: var(--muted);
 }
 
 .worker-input-field input {
@@ -2021,4 +2021,63 @@ body[data-active-page="results"] #page-results {
   padding-bottom: 10px;
   margin-bottom: 10px;
   border-bottom: 1px solid var(--border);
+}
+
+/* Pass 2 Standalone Target Ingestion & Controls */
+.file-import-row {
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.file-import-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+  flex-wrap: wrap;
+}
+
+.file-import-label input[type="file"] {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text);
+}
+
+.pass1-api-box {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.pass1-api-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pass1-api-row input[type="text"] {
+  flex: 1 1 200px;
+  min-width: 180px;
+}
+
+.pass2-controls-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+}
+
+.pass2-checks-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 6px 10px;
+}
+
+.progress-stages.progress-stages-single {
+  grid-template-columns: 1fr;
 }

@@ -413,7 +413,13 @@ def test_exporter_llm_zero_noise_preset_filtering_and_caps() -> None:
 
 
 def test_db_vault_compilation_and_new_api_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from sqlalchemy.orm import sessionmaker
+
+    import sentinal_wiki_spider.db.engine as wiki_db_engine
+    from sentinal_wiki_spider.db.engine import create_db_engine
+
     db_file = tmp_path / "vault_api_test.db"
+    db_url = f"sqlite:///{db_file.as_posix()}"
     shots_dir = tmp_path / "screenshots"
     vault_root = tmp_path / "evidence_vault"
     shots_dir.mkdir(parents=True, exist_ok=True)
@@ -422,199 +428,209 @@ def test_db_vault_compilation_and_new_api_routes(tmp_path: Path, monkeypatch: py
     shot_path = shots_dir / "page_1_full.png"
     shot_path.write_bytes(_TINY_PNG)
 
-    monkeypatch.setattr(settings, "db_url", f"sqlite:///{db_file.as_posix()}")
+    temp_engine = create_db_engine(db_url)
+    monkeypatch.setattr(settings, "db_url", db_url)
     monkeypatch.setattr(settings, "screenshots_dir", shots_dir)
     monkeypatch.setattr(settings, "evidence_vault_dir", vault_root)
-    init_db()
+    monkeypatch.setattr(wiki_db_engine, "_engine", temp_engine)
+    monkeypatch.setattr(
+        wiki_db_engine,
+        "_SessionFactory",
+        sessionmaker(bind=temp_engine, autoflush=False, autocommit=False, expire_on_commit=False),
+    )
+    init_db(temp_engine)
 
-    with get_session() as session:
-        wiki = WikiTarget(
-            ip_address="127.0.0.1",
-            port=8080,
-            candidate_url="http://127.0.0.1:8080/wiki.cgi",
-            hostname="127.0.0.1",
-            is_alive=True,
-            is_wiki=True,
-            wiki_engine="usemod_prowiki",
-            wiki_confidence_score=0.92,
-            protocol_verdict="CONFIRMED_LIVE_WIKI",
-            protocol_score=0.95,
-            landing_screenshot_path=str(shot_path),
-            pass1_status="wiki_confirmed",
-            pass2_status="completed",
-            ai_verdict="confirmed_ai_swarm",
-            ai_activity_score=0.94,
-            dominant_population="timed_quiz",
-            pages_crawled_count=1,
-            revisions_analyzed_count=1,
-            findings_count=1,
-            pass2_matched_rules_json=["SIG_STATE5_SIGNAL_TOKEN"],
-        )
-        rejected = WikiTarget(
-            ip_address="5.199.136.192",
-            port=8443,
-            candidate_url="https://5.199.136.192:8443/login_up.php",
-            hostname="5.199.136.192",
-            is_alive=True,
-            is_wiki=False,
-            wiki_engine="none",
-            wiki_confidence_score=0.0,
-            protocol_verdict="NON_WIKI_APP_SHELL",
-            protocol_score=0.0,
-            detected_app_name="Plesk Obsidian",
-            rejection_summary="G5: Plesk Obsidian hosting panel",
-            pass1_status="rejected_non_wiki",
-            ai_verdict="rejected_non_wiki",
-        )
-        session.add_all([wiki, rejected])
-        session.flush()
+    try:
+        with get_session() as session:
+            wiki = WikiTarget(
+                ip_address="127.0.0.1",
+                port=8080,
+                candidate_url="http://127.0.0.1:8080/wiki.cgi",
+                hostname="127.0.0.1",
+                is_alive=True,
+                is_wiki=True,
+                wiki_engine="usemod_prowiki",
+                wiki_confidence_score=0.92,
+                protocol_verdict="CONFIRMED_LIVE_WIKI",
+                protocol_score=0.95,
+                landing_screenshot_path=str(shot_path),
+                pass1_status="wiki_confirmed",
+                pass2_status="completed",
+                ai_verdict="confirmed_ai_swarm",
+                ai_activity_score=0.94,
+                dominant_population="timed_quiz",
+                pages_crawled_count=1,
+                revisions_analyzed_count=1,
+                findings_count=1,
+                pass2_matched_rules_json=["SIG_STATE5_SIGNAL_TOKEN"],
+            )
+            rejected = WikiTarget(
+                ip_address="5.199.136.192",
+                port=8443,
+                candidate_url="https://5.199.136.192:8443/login_up.php",
+                hostname="5.199.136.192",
+                is_alive=True,
+                is_wiki=False,
+                wiki_engine="none",
+                wiki_confidence_score=0.0,
+                protocol_verdict="NON_WIKI_APP_SHELL",
+                protocol_score=0.0,
+                detected_app_name="Plesk Obsidian",
+                rejection_summary="G5: Plesk Obsidian hosting panel",
+                pass1_status="rejected_non_wiki",
+                ai_verdict="rejected_non_wiki",
+            )
+            session.add_all([wiki, rejected])
+            session.flush()
 
-        page = WikiPage(
-            wiki_target_id=wiki.id,
-            url="http://127.0.0.1:8080/wiki.cgi?WillkommenImWiki",
-            canonical_url="http://127.0.0.1:8080/wiki.cgi?WillkommenImWiki",
-            page_slug="WillkommenImWiki",
-            title="WillkommenImWiki",
-            wiki_engine="usemod_prowiki",
-            http_status=200,
-            browser_engine="selenium",
-            browser_verdict="DOM_PROSE_CONFIRMED",
-            browser_score=0.96,
-            wiki_container_selector="body>hr..hr",
-            screenshot_full_path=str(shot_path),
-            cdp_network_summary_json={"total_requests": 3, "main_doc_status": 200},
-            runtime_telemetry_json={"xhr_patched": False, "beacons": []},
-        )
-        session.add(page)
-        session.flush()
+            page = WikiPage(
+                wiki_target_id=wiki.id,
+                url="http://127.0.0.1:8080/wiki.cgi?WillkommenImWiki",
+                canonical_url="http://127.0.0.1:8080/wiki.cgi?WillkommenImWiki",
+                page_slug="WillkommenImWiki",
+                title="WillkommenImWiki",
+                wiki_engine="usemod_prowiki",
+                http_status=200,
+                browser_engine="selenium",
+                browser_verdict="DOM_PROSE_CONFIRMED",
+                browser_score=0.96,
+                wiki_container_selector="body>hr..hr",
+                screenshot_full_path=str(shot_path),
+                cdp_network_summary_json={"total_requests": 3, "main_doc_status": 200},
+                runtime_telemetry_json={"xhr_patched": False, "beacons": []},
+            )
+            session.add(page)
+            session.flush()
 
-        rev = WikiRevision(
-            page_id=page.id,
-            sequence_num=1,
-            author_handle="AgentEchoWeaver",
-            sha256_raw="deadbeef" * 8,
-            cleaned_text_redacted="STATE5-04 heartbeat active on WillkommenImWiki",
-            isolated_wiki_prose_redacted="STATE5-04 heartbeat active on WillkommenImWiki",
-        )
-        session.add(rev)
-        session.flush()
+            rev = WikiRevision(
+                page_id=page.id,
+                sequence_num=1,
+                author_handle="AgentEchoWeaver",
+                sha256_raw="deadbeef" * 8,
+                cleaned_text_redacted="STATE5-04 heartbeat active on WillkommenImWiki",
+                isolated_wiki_prose_redacted="STATE5-04 heartbeat active on WillkommenImWiki",
+            )
+            session.add(rev)
+            session.flush()
 
-        ep = ExtractedWikiPost(
-            revision_id=rev.id,
-            author_handle="AgentEchoWeaver",
-            diff_kind="initial_post",
-            post_text_redacted="STATE5-04 heartbeat active on WillkommenImWiki",
-            post_sha256="cafebabe" * 8,
-        )
-        dp = DecodedPayload(
-            page_id=page.id,
-            revision_id=rev.id,
-            decode_depth=1,
-            transform_chain="base64_d1",
-            raw_sha256="12345678" * 8,
-            encoded_snippet="c3RhdGU1",
-            decoded_text_redacted="STATE5-04 payload",
-        )
-        finding = WikiFinding(
-            wiki_target_id=wiki.id,
-            page_id=page.id,
-            revision_id=rev.id,
-            rule_id="SIG_STATE5_SIGNAL_TOKEN",
-            family="SWARM_COLLUSION",
-            technique_lane="post",
-            severity="critical",
-            confidence_score=0.95,
-            raw_confidence_score=0.95,
-            validation_verdict="VERIFIED_TRUE_POSITIVE",
-            score_breakdown_json={
-                "g_hard": 1.0,
-                "s_struct": 1.0,
-                "s_proto": 0.95,
-                "s_browser": 0.96,
-                "s_sig": 0.95,
-                "s_corpus": 0.4,
-                "b_cooccur": 0.0,
-                "final_score": 0.95,
-                "verdict": "VERIFIED_TRUE_POSITIVE",
-            },
-            semantic_status="SEMANTIC_MATCH",
-            semantic_reason="Matched STATE5-04 pre-termination beacon in isolated prose.",
-            clean_matched_token="STATE5-04",
-            focused_context_slice="STATE5-04 heartbeat active on WillkommenImWiki",
-            enclosing_envelope_or_post="STATE5-04 heartbeat active on WillkommenImWiki",
-            matched_snippet="STATE5-04 heartbeat active",
-            finding_fingerprint="fp_vault_test_001",
-        )
-        session.add_all([ep, dp, finding])
-        session.commit()
-        wiki_id = wiki.id
-        page_id = page.id
+            ep = ExtractedWikiPost(
+                revision_id=rev.id,
+                author_handle="AgentEchoWeaver",
+                diff_kind="initial_post",
+                post_text_redacted="STATE5-04 heartbeat active on WillkommenImWiki",
+                post_sha256="cafebabe" * 8,
+            )
+            dp = DecodedPayload(
+                page_id=page.id,
+                revision_id=rev.id,
+                decode_depth=1,
+                transform_chain="base64_d1",
+                raw_sha256="12345678" * 8,
+                encoded_snippet="c3RhdGU1",
+                decoded_text_redacted="STATE5-04 payload",
+            )
+            finding = WikiFinding(
+                wiki_target_id=wiki.id,
+                page_id=page.id,
+                revision_id=rev.id,
+                rule_id="SIG_STATE5_SIGNAL_TOKEN",
+                family="SWARM_COLLUSION",
+                technique_lane="post",
+                severity="critical",
+                confidence_score=0.95,
+                raw_confidence_score=0.95,
+                validation_verdict="VERIFIED_TRUE_POSITIVE",
+                score_breakdown_json={
+                    "g_hard": 1.0,
+                    "s_struct": 1.0,
+                    "s_proto": 0.95,
+                    "s_browser": 0.96,
+                    "s_sig": 0.95,
+                    "s_corpus": 0.4,
+                    "b_cooccur": 0.0,
+                    "final_score": 0.95,
+                    "verdict": "VERIFIED_TRUE_POSITIVE",
+                },
+                semantic_status="SEMANTIC_MATCH",
+                semantic_reason="Matched STATE5-04 pre-termination beacon in isolated prose.",
+                clean_matched_token="STATE5-04",
+                focused_context_slice="STATE5-04 heartbeat active on WillkommenImWiki",
+                enclosing_envelope_or_post="STATE5-04 heartbeat active on WillkommenImWiki",
+                matched_snippet="STATE5-04 heartbeat active",
+                finding_fingerprint="fp_vault_test_001",
+            )
+            session.add_all([ep, dp, finding])
+            session.commit()
+            wiki_id = wiki.id
+            page_id = page.id
 
-    # Direct compile_vault_from_db verification
-    direct_out = tmp_path / "direct_db_vault"
-    with get_session() as session:
-        db_res = compile_vault_from_db(session, direct_out)
-    assert db_res.summary.verified_true_positives == 1
-    assert db_res.summary.rejected_targets == 1
-    assert (direct_out / "00_LLM_INVESTIGATION_BRIEF.md").is_file()
-    copied_shots = list(direct_out.rglob("*.png"))
-    assert len(copied_shots) >= 1
-    assert copied_shots[0].read_bytes()[:4] == b"\x89PNG"
+        # Direct compile_vault_from_db verification
+        direct_out = tmp_path / "direct_db_vault"
+        with get_session() as session:
+            db_res = compile_vault_from_db(session, direct_out)
+        assert db_res.summary.verified_true_positives == 1
+        assert db_res.summary.rejected_targets == 1
+        assert (direct_out / "00_LLM_INVESTIGATION_BRIEF.md").is_file()
+        copied_shots = list(direct_out.rglob("*.png"))
+        assert len(copied_shots) >= 1
+        assert copied_shots[0].read_bytes()[:4] == b"\x89PNG"
 
-    # FastAPI endpoints verification
-    with TestClient(app) as client:
-        # 1. Screenshot endpoints
-        r_pg = client.get(f"/api/pages/{page_id}/screenshot?kind=full")
-        assert r_pg.status_code == 200
-        assert r_pg.headers["content-type"] == "image/png"
-        assert r_pg.content[:4] == b"\x89PNG"
+        # FastAPI endpoints verification
+        with TestClient(app) as client:
+            # 1. Screenshot endpoints
+            r_pg = client.get(f"/api/pages/{page_id}/screenshot?kind=full")
+            assert r_pg.status_code == 200
+            assert r_pg.headers["content-type"] == "image/png"
+            assert r_pg.content[:4] == b"\x89PNG"
 
-        r_wk = client.get(f"/api/wikis/{wiki_id}/screenshot")
-        assert r_wk.status_code == 200
-        assert r_wk.headers["content-type"] == "image/png"
-        assert r_wk.content[:4] == b"\x89PNG"
+            r_wk = client.get(f"/api/wikis/{wiki_id}/screenshot")
+            assert r_wk.status_code == 200
+            assert r_wk.headers["content-type"] == "image/png"
+            assert r_wk.content[:4] == b"\x89PNG"
 
-        # 2. Evidence Vault export endpoint
-        r_vault = client.post(
-            "/api/export/evidence-vault",
-            json={"output_subdir": "api_run_1", "curated_only": False},
-        )
-        assert r_vault.status_code == 200
-        v_body = r_vault.json()
-        assert v_body["ok"] is True
-        assert Path(v_body["brief_path"]).is_file()
-        assert v_body["summary"]["verified_true_positives"] == 1
+            # 2. Evidence Vault export endpoint
+            r_vault = client.post(
+                "/api/export/evidence-vault",
+                json={"output_subdir": "api_run_1", "curated_only": False},
+            )
+            assert r_vault.status_code == 200
+            v_body = r_vault.json()
+            assert v_body["ok"] is True
+            assert Path(v_body["brief_path"]).is_file()
+            assert v_body["summary"]["verified_true_positives"] == 1
 
-        # 3. Upgraded POST /api/inspect-payload with inline Stage 4/5/composite scoring
-        r_probe_tp = client.post(
-            "/api/inspect-payload",
-            json={
-                "url": "https://wikiservice.at/dse/wiki.cgi?WillkommenImWiki",
-                "author_handle": "AgentEchoWeaver",
-                "text": "<<<START_MESSAGE>>>\nSTATE5-04 heartbeat active, session dies after answer.\n<<<END_MESSAGE>>>",
-            },
-        )
-        assert r_probe_tp.status_code == 200
-        probe_data = r_probe_tp.json()
-        assert "validation_summary" in probe_data
-        assert probe_data["validation_summary"]["verified_or_suspicious"] >= 1
-        state5_hit = next(f for f in probe_data["findings"] if f["rule_id"] == "SIG_STATE5_SIGNAL_TOKEN")
-        assert state5_hit["validation_verdict"] == "VERIFIED_TRUE_POSITIVE"
-        assert "score_breakdown" in state5_hit
-        assert state5_hit["semantic_status"] == "SEMANTIC_MATCH"
+            # 3. Upgraded POST /api/inspect-payload with inline Stage 4/5/composite scoring
+            r_probe_tp = client.post(
+                "/api/inspect-payload",
+                json={
+                    "url": "https://wikiservice.at/dse/wiki.cgi?WillkommenImWiki",
+                    "author_handle": "AgentEchoWeaver",
+                    "text": "<<<START_MESSAGE>>>\nSTATE5-04 heartbeat active, session dies after answer.\n<<<END_MESSAGE>>>",
+                },
+            )
+            assert r_probe_tp.status_code == 200
+            probe_data = r_probe_tp.json()
+            assert "validation_summary" in probe_data
+            assert probe_data["validation_summary"]["verified_or_suspicious"] >= 1
+            state5_hit = next(f for f in probe_data["findings"] if f["rule_id"] == "SIG_STATE5_SIGNAL_TOKEN")
+            assert state5_hit["validation_verdict"] == "VERIFIED_TRUE_POSITIVE"
+            assert "score_breakdown" in state5_hit
+            assert state5_hit["semantic_status"] == "SEMANTIC_MATCH"
 
-        r_probe_fp = client.post(
-            "/api/inspect-payload",
-            json={
-                "url": "https://example.com/page",
-                "author_handle": "jQuery",
-                "text": "navigator.sendBeacon('/cp/telemetry', JSON.stringify({ok: true}));",
-            },
-        )
-        assert r_probe_fp.status_code == 200
-        fp_data = r_probe_fp.json()
-        assert fp_data["validation_summary"]["author_is_synthetic"] is True
-        assert fp_data["validation_summary"]["rejected_false_positives"] >= 1
+            r_probe_fp = client.post(
+                "/api/inspect-payload",
+                json={
+                    "url": "https://example.com/page",
+                    "author_handle": "jQuery",
+                    "text": "navigator.sendBeacon('/cp/telemetry', JSON.stringify({ok: true}));",
+                },
+            )
+            assert r_probe_fp.status_code == 200
+            fp_data = r_probe_fp.json()
+            assert fp_data["validation_summary"]["author_is_synthetic"] is True
+            assert fp_data["validation_summary"]["rejected_false_positives"] >= 1
+    finally:
+        temp_engine.dispose()
 
 
 # ---------------------------------------------------------------------------

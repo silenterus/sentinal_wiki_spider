@@ -102,6 +102,7 @@ from sentinal_wiki_spider.forensics.structural_signals import (
     StructuralEditEvent,
     parse_recent_changes_events,
 )
+from sentinal_wiki_spider.handoff_models import DiscoveredWikiTargetRecord
 from sentinal_wiki_spider.validation_models import (
     BrowserDOMVerdict,
     BrowserVerificationResult,
@@ -174,6 +175,7 @@ class Pass2JobConfig:
     name: str = "Pass 2 Deep Wiki AI Crawl"
     wiki_target_ids: list[int] = field(default_factory=list)
     seed_urls: list[str] = field(default_factory=list)
+    handoff_targets: list[DiscoveredWikiTargetRecord] = field(default_factory=list)
     concurrency: int = field(default_factory=lambda: settings.pass2_concurrency)
     max_pages_per_wiki: int = field(default_factory=lambda: settings.pass2_max_pages_per_wiki)
     max_depth: int = field(default_factory=lambda: settings.pass2_max_depth)
@@ -1174,7 +1176,7 @@ async def _crawl_single_wiki_async(
     progress_totals: dict[str, int] | None = None,
 ) -> tuple[int, int, int, int, dict[str, int], bool]:
     """Crawl one confirmed `WikiTarget` using Selenium 4 + CDP (or httpx fallback) + 5-stage inline verification."""
-    from sentinal_wiki_spider.spider.app_fingerprints import (
+    from sentinal_wiki_spider.forensics.app_fingerprints import (
         fingerprint_html_surface,
         has_authentic_wiki_markers,
     )
@@ -2802,8 +2804,27 @@ async def execute_pass2_crawl_async(
                 pass
 
     targets: list[WikiTarget] = []
+    seen_target_ids: set[int] = set()
     if config.wiki_target_ids:
-        targets = repo.get_wiki_targets_by_ids(config.wiki_target_ids)
+        for t_row in repo.get_wiki_targets_by_ids(config.wiki_target_ids):
+            tid = int(t_row.id)
+            if tid not in seen_target_ids:
+                seen_target_ids.add(tid)
+                targets.append(t_row)
+
+    if config.handoff_targets:
+        from sentinal_wiki_spider.forensics.target_ingestor import ingest_discovered_targets
+
+        ingest_res = ingest_discovered_targets(session, config.handoff_targets)
+        ingested_ids = [
+            int(wid) for wid in (ingest_res.get("crawlable_wiki_ids") or []) if int(wid) not in seen_target_ids
+        ]
+        if ingested_ids:
+            for t_row in repo.get_wiki_targets_by_ids(ingested_ids):
+                tid = int(t_row.id)
+                if tid not in seen_target_ids:
+                    seen_target_ids.add(tid)
+                    targets.append(t_row)
 
     for raw_seed in config.seed_urls:
         clean_seed = canonicalize_url(raw_seed) or raw_seed.strip()
@@ -2818,7 +2839,10 @@ async def execute_pass2_crawl_async(
             .limit(1)
         )
         if existing_target is not None:
-            targets.append(existing_target)
+            tid = int(existing_target.id)
+            if tid not in seen_target_ids:
+                seen_target_ids.add(tid)
+                targets.append(existing_target)
             continue
         sp = safe_urlsplit(clean_seed)
         host = (sp.hostname or "").lower().strip("[]")
@@ -2832,7 +2856,7 @@ async def execute_pass2_crawl_async(
         seed_hostname = host
         if host:
             try:
-                from sentinal_wiki_spider.spider.ranges import ip_to_cidr_subnet
+                from sentinal_wiki_spider.crawler.frontier import ip_to_cidr_subnet
 
                 ip_obj = ipaddress.ip_address(host)
                 seed_ip = str(ip_obj)
@@ -2854,6 +2878,7 @@ async def execute_pass2_crawl_async(
             wiki_engine=_infer_engine_from_url(clean_seed),
             wiki_confidence_score=0.80,
         )
+        seen_target_ids.add(int(t_row.id))
         targets.append(t_row)
 
     # Deduplicate by host_cluster_id if enabled (preferring HTTPS + hostname over HTTP/bare IP) & link alias targets
@@ -2924,8 +2949,6 @@ async def execute_pass2_crawl_async(
         if job.started_at is None:
             job.started_at = datetime.now(UTC)
     job.browser_engine = requested_engine[:64]
-    if config.source_pass1_job_id is not None:
-        repo.update_pass1_job(config.source_pass1_job_id, promoted_pass2_job_id=job.id)
     session.commit()
 
     ctrl_key = _pass2_ctrl_key(session, job.id)
@@ -3320,10 +3343,12 @@ async def promote_wikis_to_pass2_async(
 ) -> dict[str, Any]:
     """Promote Pass 1-confirmed `WikiTarget` rows into Pass 2 deep crawling."""
     repo = WikiSpiderRepository(session)
-    if wiki_target_ids:
-        candidates = [
-            w for w in repo.get_wiki_targets_by_ids(wiki_target_ids) if w.is_wiki
-        ]
+    if wiki_target_ids is not None:
+        candidates = (
+            [w for w in repo.get_wiki_targets_by_ids(wiki_target_ids) if w.is_wiki]
+            if wiki_target_ids
+            else []
+        )
     else:
         candidates = [
             w

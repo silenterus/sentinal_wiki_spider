@@ -9,13 +9,13 @@ import re
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
-from urllib.parse import urlsplit
 
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
 from sentinal_wiki_spider.crawler.adapters.base import infer_wiki_page_kind
+from sentinal_wiki_spider.crawler.frontier import safe_urlsplit as urlsplit
 from sentinal_wiki_spider.validation_models import (
     DecodedPayloadRecord,
     ExportedFindingRecord,
@@ -203,8 +203,12 @@ def _record_from_dict(
     port = _coerce_int(row.get("port"))
     if port is None and wiki_url:
         sp = urlsplit(wiki_url)
-        if sp.port:
-            port = sp.port
+        try:
+            sp_port = sp.port
+        except ValueError:
+            sp_port = None
+        if sp_port:
+            port = sp_port
         elif sp.scheme == "https":
             port = 443
         elif sp.scheme == "http":
@@ -537,9 +541,16 @@ def _load_html_file(path: Path) -> list[ExportedFindingRecord]:
 
 
 def _load_sqlite_file(path: Path, *, curated_only: bool = False) -> list[ExportedFindingRecord]:
-    uri = f"file:{path.as_posix()}?mode=ro"
+    resolved = path.resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"SQLite database not found: {resolved}")
+    wal_path = Path(f"{resolved}-wal")
+    has_active_wal = wal_path.is_file() and wal_path.stat().st_size > 0
+    query_mode = "mode=ro" if has_active_wal else "mode=ro&immutable=1"
+    uri = f"{resolved.as_uri()}?{query_mode}"
     con = sqlite3.connect(uri, uri=True)
     con.row_factory = sqlite3.Row
+    con.execute("PRAGMA query_only = ON;")
     try:
         cur = con.cursor()
         tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
@@ -650,11 +661,27 @@ def load_exports_with_stats(
     return all_records, stats
 
 
+_WINDOWS_RESERVED_SLUGS = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
 def make_target_slug(wiki_url: str, fallback_id: int | None = None) -> str:
     sp = urlsplit(str(wiki_url or "").strip())
     raw = f"{sp.netloc}{sp.path}" if sp.netloc else str(wiki_url or "target")
     slug = re.sub(r"[^A-Za-z0-9]+", "_", raw).strip("_").lower()
-    return (slug or f"target_{fallback_id or 'unknown'}")[:80]
+    slug = (slug or f"target_{fallback_id or 'unknown'}")[:80].rstrip("_.")
+    stem = slug.split(".", 1)[0].rstrip(" ").upper()
+    if not slug or stem in _WINDOWS_RESERVED_SLUGS or PureWindowsPath(slug).is_reserved():
+        slug = f"target_{slug or (fallback_id or 'unknown')}"[:80].rstrip("_.")
+    return slug or "target"
 
 
 def _normalize_host(host: str) -> str:

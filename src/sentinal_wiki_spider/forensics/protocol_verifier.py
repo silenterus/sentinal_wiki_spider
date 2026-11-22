@@ -6,13 +6,14 @@ import hashlib
 import re
 import uuid
 from collections.abc import Awaitable, Callable
-from urllib.parse import urljoin, urlsplit
 
 import httpx
 from selectolax.lexbor import LexborHTMLParser
 
 from sentinal_wiki_spider.config import settings
-from sentinal_wiki_spider.spider.app_fingerprints import (
+from sentinal_wiki_spider.crawler.frontier import safe_urljoin as urljoin
+from sentinal_wiki_spider.crawler.frontier import safe_urlsplit as urlsplit
+from sentinal_wiki_spider.forensics.app_fingerprints import (
     fingerprint_html_surface,
     has_authentic_wiki_markers,
 )
@@ -143,7 +144,7 @@ class AsyncWikiProtocolVerifier:
             else float(canary_jaccard_threshold)
         )
         self.http_timeout_seconds = (
-            float(settings.pass1_read_timeout_sec) + float(settings.pass1_connect_timeout_sec)
+            min(float(settings.pass2_request_timeout_sec), 10.0)
             if http_timeout_seconds is None
             else float(http_timeout_seconds)
         )

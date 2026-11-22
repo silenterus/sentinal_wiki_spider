@@ -1,4 +1,4 @@
-"""Declarative SQLAlchemy 2.0 ORM Models for SentinalWikiSpider (Two-Pass Wiki Schema)."""
+"""Declarative SQLAlchemy 2.0 ORM Models for SentinalWikiSpider (Pass 2 Deep Crawl & Forensics Schema)."""
 
 from __future__ import annotations
 
@@ -8,14 +8,12 @@ from typing import Any
 
 from sqlalchemy import (
     JSON,
-    BigInteger,
     Boolean,
     DateTime,
     Float,
     ForeignKey,
     Index,
     Integer,
-    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -44,41 +42,6 @@ def compute_finding_fingerprint(
     return hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()
 
 
-class Pass1Job(Base):
-    __tablename__ = "pass1_jobs"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    name: Mapped[str] = mapped_column(String(255), nullable=False)
-    status: Mapped[str] = mapped_column(
-        String(32), default="queued", index=True
-    )  # queued | running | paused | completed | stopped | failed
-    target_ranges_json: Mapped[list[str]] = mapped_column(JSON, default=list)
-    ports_json: Mapped[list[int]] = mapped_column(JSON, default=list)
-    config_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
-    total_endpoints_planned: Mapped[int] = mapped_column(BigInteger, default=0)
-    endpoints_probed: Mapped[int] = mapped_column(BigInteger, default=0)
-    endpoints_skipped: Mapped[int] = mapped_column(BigInteger, default=0)
-    resume_cursor: Mapped[int] = mapped_column(BigInteger, default=0)
-    completed_ahead_json: Mapped[list[int]] = mapped_column(JSON, default=list)
-    last_checkpoint_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    live_hosts_found: Mapped[int] = mapped_column(Integer, default=0)
-    wikis_confirmed: Mapped[int] = mapped_column(Integer, default=0)
-    auto_pass2: Mapped[bool] = mapped_column(Boolean, default=True)
-    promoted_pass2_job_id: Mapped[int | None] = mapped_column(
-        ForeignKey("pass2_crawl_jobs.id", ondelete="SET NULL", use_alter=True, name="fk_pass1_promoted_pass2"),
-        nullable=True,
-        index=True,
-    )
-    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-
-    targets: Mapped[list[WikiTarget]] = relationship(
-        back_populates="pass1_job",
-        foreign_keys="WikiTarget.pass1_job_id",
-        cascade="all, delete-orphan",
-    )
-
-
 class Pass2CrawlJob(Base):
     __tablename__ = "pass2_crawl_jobs"
 
@@ -87,11 +50,7 @@ class Pass2CrawlJob(Base):
     status: Mapped[str] = mapped_column(
         String(32), default="queued", index=True
     )  # queued | running | paused | completed | stopped | failed
-    source_pass1_job_id: Mapped[int | None] = mapped_column(
-        ForeignKey("pass1_jobs.id", ondelete="SET NULL"),
-        nullable=True,
-        index=True,
-    )
+    source_pass1_job_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     wiki_target_ids_json: Mapped[list[int]] = mapped_column(JSON, default=list)
     seed_urls_json: Mapped[list[str]] = mapped_column(JSON, default=list)
     crawl_config_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
@@ -119,11 +78,8 @@ class WikiTarget(Base):
 
     # Identity & Network
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    pass1_job_id: Mapped[int | None] = mapped_column(
-        ForeignKey("pass1_jobs.id", ondelete="SET NULL"),
-        nullable=True,
-        index=True,
-    )
+    pass1_job_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    source_pass1_target_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     ip_address: Mapped[str] = mapped_column(String(64), index=True, nullable=False, default="")
     cidr_subnet: Mapped[str] = mapped_column(String(64), index=True, default="")
     port: Mapped[int] = mapped_column(Integer, default=80, index=True)
@@ -139,11 +95,11 @@ class WikiTarget(Base):
     is_alive: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     error_reason: Mapped[str | None] = mapped_column(String(512))
 
-    # Pass 1 Fingerprint & Early Rejection (Gate G5 + Stage 2 Protocol Canary)
+    # Pass 1 Fingerprint & Early Rejection (imported from Pass 1 or synthesized for direct seed URLs)
     is_wiki: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     pass1_status: Mapped[str] = mapped_column(
         String(32), default="non_wiki_http", index=True
-    )  # wiki_confirmed | non_wiki_http | non_wiki_app_shell | false_wiki_catchall | false_wiki_non_wiki_app | unreachable
+    )  # wiki_confirmed | wiki_requires_login | bot_challenged | non_wiki_http | non_wiki_app_shell | false_wiki_catchall | false_wiki_non_wiki_app | unreachable
     wiki_engine: Mapped[str] = mapped_column(
         String(32), default="none", index=True
     )  # usemod_prowiki | oddmuse | mediawiki | dokuwiki | pmwiki | moinmoin | generic_wiki | none
@@ -170,34 +126,34 @@ class WikiTarget(Base):
     response_snippet_redacted: Mapped[str] = mapped_column(Text, default="")
     last_probed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
-    # Pass 2 Crawl & AI Verdict Rollup
+    # Pass 2 Crawl & AI Verdict Rollup (server_defaults support shared-DB co-location with Pass 1)
     pass2_job_id: Mapped[int | None] = mapped_column(
         ForeignKey("pass2_crawl_jobs.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
     )
     pass2_status: Mapped[str] = mapped_column(
-        String(32), default="not_started", index=True
-    )  # not_started | queued | running | completed | failed
+        String(32), default="not_started", server_default="not_started", index=True
+    )  # not_started | queued | running | completed | failed | requires_login | bot_challenged | rejected_catchall
     ai_verdict: Mapped[str] = mapped_column(
-        String(32), default="unverified", index=True
-    )  # unverified | confirmed_ai_swarm | suspected_ai_activity | clean_wiki
-    ai_activity_score: Mapped[float] = mapped_column(Float, default=0.0, index=True)
+        String(32), default="unverified", server_default="unverified", index=True
+    )  # unverified | confirmed_ai_swarm | suspected_ai_activity | post_disclosure_probe | clean_wiki | requires_login | bot_challenged | rejected_non_wiki
+    ai_activity_score: Mapped[float] = mapped_column(
+        Float, default=0.0, server_default="0.0", index=True
+    )
     dominant_population: Mapped[str] = mapped_column(
-        String(32), default="benign", index=True
-    )  # timed_quiz | retrieval_cache | carrier_exfil | mixed | benign
-    pages_crawled_count: Mapped[int] = mapped_column(Integer, default=0)
-    revisions_analyzed_count: Mapped[int] = mapped_column(Integer, default=0)
-    findings_count: Mapped[int] = mapped_column(Integer, default=0)
-    agent_handles_count: Mapped[int] = mapped_column(Integer, default=0)
-    pass2_matched_rules_json: Mapped[list[str]] = mapped_column(JSON, default=list)
+        String(32), default="benign", server_default="benign", index=True
+    )  # timed_quiz | retrieval_cache | carrier_exfil | mixed | post_disclosure_probe | benign
+    pages_crawled_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    revisions_analyzed_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    findings_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    agent_handles_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    pass2_matched_rules_json: Mapped[list[str]] = mapped_column(
+        JSON, default=list, server_default="[]"
+    )
     last_crawled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
-    pass1_job: Mapped[Pass1Job | None] = relationship(
-        back_populates="targets",
-        foreign_keys=[pass1_job_id],
-    )
     pages: Mapped[list[WikiPage]] = relationship(
         back_populates="wiki_target",
         cascade="all, delete-orphan",
@@ -472,45 +428,3 @@ class CuratedResultItem(Base):
 
     finding: Mapped[WikiFinding] = relationship()
 
-
-class Pass1ProcessedIpv4Block(Base):
-    """Compact `/16` per-port bitset/u16 block tracking processed IPv4 endpoints in Pass 1."""
-
-    __tablename__ = "pass1_processed_ipv4_blocks"
-    __table_args__ = (
-        UniqueConstraint("port", "prefix16", name="uq_p1_proc_v4_port_prefix16"),
-    )
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    port: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
-    prefix16: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
-    endpoint_count: Mapped[int] = mapped_column(Integer, default=0)
-    encoding: Mapped[str] = mapped_column(String(16), default="u16")  # u16 | bitset_zlib
-    payload: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now()
-    )
-
-
-class Pass1ProcessedEndpoint(Base):
-    """Tracks processed IPv6, hostname, and explicit URL endpoints in Pass 1."""
-
-    __tablename__ = "pass1_processed_endpoints"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    endpoint_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
-    endpoint_key: Mapped[str] = mapped_column(String(2048), nullable=False)
-    ip_address: Mapped[str] = mapped_column(String(64), index=True, default="")
-    port: Mapped[int] = mapped_column(Integer, index=True, default=80)
-    hostname: Mapped[str] = mapped_column(String(255), index=True, default="")
-    seed_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
-    last_pass1_job_id: Mapped[int | None] = mapped_column(
-        ForeignKey("pass1_jobs.id", ondelete="SET NULL"),
-        nullable=True,
-        index=True,
-    )
-    was_alive: Mapped[bool] = mapped_column(Boolean, default=False)
-    is_wiki: Mapped[bool] = mapped_column(Boolean, default=False)
-    processed_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), index=True
-    )

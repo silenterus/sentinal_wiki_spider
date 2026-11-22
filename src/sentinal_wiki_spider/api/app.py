@@ -1,16 +1,19 @@
-"""FastAPI Application Server for SentinalWikiSpider with CSP Headers, Dual-Mode UI & /ws/telemetry."""
+"""FastAPI Application Server for SentinalWikiSpider (Pass 2) with CSP Headers, 3-Page UI & /ws/telemetry."""
 
 from __future__ import annotations
 
 import asyncio
+import math
 import mimetypes
 import queue
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -23,10 +26,10 @@ from sentinal_wiki_spider.api.routes import (
 from sentinal_wiki_spider.api.routes import (
     router as api_router,
 )
+from sentinal_wiki_spider.config import settings
 from sentinal_wiki_spider.crawler.pass2_orchestrator import list_active_pass2_job_ids
 from sentinal_wiki_spider.db.engine import get_session, init_db
 from sentinal_wiki_spider.db.repositories import WikiSpiderRepository
-from sentinal_wiki_spider.spider.pass1_scanner import list_active_pass1_job_ids
 
 UI_DIR = Path(__file__).resolve().parent.parent / "ui"
 TEMPLATES_DIR = UI_DIR / "templates"
@@ -39,10 +42,9 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     with get_session() as session:
         repo = WikiSpiderRepository(session)
         cleaned = repo.mark_interrupted_jobs_stopped(
-            active_pass1_ids=list_active_pass1_job_ids(),
             active_pass2_ids=list_active_pass2_job_ids(),
         )
-        if cleaned["pass1_stopped"] or cleaned["pass2_stopped"]:
+        if cleaned.get("pass2_stopped"):
             session.commit()
     yield
 
@@ -65,13 +67,38 @@ _FAVICON_SVG = (
 )
 
 
+def _sanitize_validation_errors(obj: Any) -> Any:
+    """Ensure FastAPI 422 payloads never crash JSONResponse(allow_nan=False) on bare NaN/Infinity."""
+    if isinstance(obj, float):
+        return str(obj) if not math.isfinite(obj) else obj
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_validation_errors(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_validation_errors(item) for item in obj]
+    if isinstance(obj, bytes):
+        return obj.decode("utf-8", errors="replace")
+    if obj is None or isinstance(obj, (str, int, bool)):
+        return obj
+    return str(obj)
+
+
 def create_app() -> FastAPI:
     _register_static_mimetypes()
     application = FastAPI(
-        title="SentinalWikiSpider — Two-Pass AI Wiki Hunter",
+        title="SentinalWikiSpider — Pass 2 Deep Wiki AI Forensics",
         version=__version__,
         lifespan=lifespan,
     )
+
+    @application.exception_handler(RequestValidationError)
+    async def validation_exception_handler(
+        _request: Request,
+        exc: RequestValidationError,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content={"detail": _sanitize_validation_errors(exc.errors())},
+        )
 
     STATIC_DIR.mkdir(parents=True, exist_ok=True)
     TEMPLATES_DIR.mkdir(parents=True, exist_ok=True)
@@ -110,6 +137,8 @@ def create_app() -> FastAPI:
     ):
         ui_mode = "detailed" if mode.lower() == "detailed" else "simple"
         page_norm = page.lower().strip()
+        if page_norm == "crawl":
+            page_norm = "search"
         active_page = page_norm if page_norm in ("search", "review", "results") else "search"
         asset_version = "1"
         try:
@@ -130,6 +159,7 @@ def create_app() -> FastAPI:
                 "ui_mode": ui_mode,
                 "active_page": active_page,
                 "asset_version": asset_version,
+                "pass1_api_url": settings.pass1_api_url,
             },
         )
 

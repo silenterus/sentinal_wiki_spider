@@ -9,9 +9,10 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl
 
 from sentinal_wiki_spider.config import settings
+from sentinal_wiki_spider.crawler.frontier import safe_urlsplit as urlsplit
 from sentinal_wiki_spider.forensics.decoder import unwrap_percent_encoding
 from sentinal_wiki_spider.forensics.swarm_patterns import (
     CAMELCASE_SWARM_RE,

@@ -172,7 +172,7 @@ def canonicalize_url(url: str, base_url: str | None = None) -> str:
             raw = urljoin(base_url, raw)
         except ValueError:
             return ""
-    if not raw.startswith(("http://", "https://")):
+    if not raw.lower().startswith(("http://", "https://")):
         return ""
     try:
         split = urlsplit(raw)
@@ -214,6 +214,17 @@ def _effective_netloc(split: SplitResult) -> str:
     if port is None or (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
         return formatted_host
     return f"{formatted_host}:{port}"
+
+
+def ip_to_cidr_subnet(ip_str: str) -> str:
+    """Return the enclosing /24 (IPv4) or /64 (IPv6) CIDR string for grouping."""
+    try:
+        ip_obj = ipaddress.ip_address(ip_str.strip("[]"))
+    except ValueError:
+        return ""
+    if isinstance(ip_obj, ipaddress.IPv4Address):
+        return str(ipaddress.ip_network(f"{ip_obj}/24", strict=False))
+    return str(ipaddress.ip_network(f"{ip_obj}/64", strict=False))
 
 
 def registrable_domain(hostname: str) -> str:

@@ -4,23 +4,17 @@
   const UI_MODE_STORAGE_KEY = "wikiSpiderUiMode";
   const EXPORT_CFG_STORAGE_KEY = "wikiSpiderExportConfig";
   const WORKERS_STORAGE_KEY = "wikiSpiderWorkerCounts";
-  const DEFAULT_PASS1_PORTS = "80,443,8080,8090,8443";
   let currentVerdictFilter = "all";
   let selectedWikiId = null;
   let currentWikiDetail = null;
   let currentPageDetail = null;
-  let activePass1JobId = null;
   let activePass2JobId = null;
   let pollTimer = null;
-  let portsCustomizedByUser = false;
-  let maxHostsCustomizedByUser = false;
-  let availablePresets = [];
-  let availablePresetGroups = [];
-  let presetById = {};
   const selectedWikiIdsForPass2 = new Set();
   const collapsedWikiGroups = new Set();
   let lastLoadedWikis = [];
   let wikiSearchDebounce = null;
+  let wikiTableReqSeq = 0;
 
   // 3-Page Dashboard State
   let activePage = "search";
@@ -148,10 +142,10 @@
     const urlPage = (params.get("page") || "").toLowerCase();
     const hashPage = (window.location.hash || "").replace(/^#/, "").toLowerCase();
     let initial = document.body.dataset.activePage || "search";
-    if (urlPage === "review" || urlPage === "results" || urlPage === "search") {
-      initial = urlPage;
-    } else if (hashPage === "review" || hashPage === "results" || hashPage === "search") {
-      initial = hashPage;
+    if (urlPage === "review" || urlPage === "results" || urlPage === "search" || urlPage === "crawl") {
+      initial = urlPage === "crawl" ? "search" : urlPage;
+    } else if (hashPage === "review" || hashPage === "results" || hashPage === "search" || hashPage === "crawl") {
+      initial = hashPage === "crawl" ? "search" : hashPage;
     }
 
     document.querySelectorAll("#dashboardPageNav .page-nav-btn").forEach((btn) => {
@@ -190,7 +184,7 @@
 
   function initUiMode() {
     const params = new URLSearchParams(window.location.search);
-    const urlMode = params.get("mode");
+    const urlMode = (params.get("mode") || "").trim().toLowerCase();
     let chosen = document.body.dataset.initialMode || "simple";
     if (urlMode === "detailed" || urlMode === "simple") {
       chosen = urlMode;
@@ -225,23 +219,8 @@
     div.className = "telemetry-line";
     const ts = (ev.ts || new Date().toISOString()).slice(11, 19);
     let summary = JSON.stringify(ev);
-    if (ev.event === "pass1_started") {
-      summary = `Pass 1 #${ev.pass1_job_id} started (${ev.total_endpoints_planned} endpoint(s), workers=${ev.concurrency}${ev.nat_safe_active ? `, nat_safe=on(${ev.effective_workers})` : ""})`;
-      if (!ev.replay) refreshDashboard();
-    } else if (ev.event === "pass1_congestion_warning") {
-      summary = `[NAT WARNING] ${ev.message || "Possible TCP/NAT SYN saturation detected."}`;
-      if (!ev.replay) setStatus(ev.message || summary, true);
-    } else if (ev.event === "pass1_host_probed") {
-      summary = `[Pass 1] ${ev.candidate_url || ev.ip_address} -> http=${ev.http_status || 0} wiki=${ev.is_wiki} (${ev.wiki_engine}) [${ev.endpoints_probed} probed${ev.endpoints_skipped ? `, ${ev.endpoints_skipped} skipped` : ""}/${ev.total_endpoints_planned}]`;
-    } else if (ev.event === "pass1_checkpoint") {
-      summary = `[Pass 1 Checkpoint #${ev.pass1_job_id}] status=${ev.status} · probed=${ev.endpoints_probed} · skipped=${ev.endpoints_skipped || 0} · cursor=${ev.resume_cursor}/${ev.total_endpoints_planned} · wikis=${ev.wikis_confirmed}`;
-    } else if (ev.event === "pass1_wiki_found") {
-      summary = `[WIKI FOUND] ${ev.candidate_url} (${ev.wiki_engine}, score=${Number(ev.wiki_confidence_score || 0).toFixed(2)})`;
-    } else if (ev.event === "pass1_completed") {
-      summary = `Pass 1 #${ev.pass1_job_id} ${ev.status}: ${ev.wikis_confirmed} wiki(s) confirmed out of ${ev.endpoints_probed} probed${ev.endpoints_skipped ? ` (${ev.endpoints_skipped} skipped)` : ""}.`;
-      if (!ev.replay) refreshDashboard();
-    } else if (ev.event === "pass1_processed_cleared") {
-      summary = `Pass 1 processed IP:port tracking cleared (${ev.cleared_count || 0} entries removed).`;
+    if (ev.event === "targets_imported") {
+      summary = `Imported ${Number(ev.imported_count || 0)} target(s) (${Number(ev.crawlable_count || 0)} crawlable, ${Number(ev.skipped_restricted_count || 0)} restricted skipped${ev.auto_crawl ? ", auto-crawl enabled" : ""}).`;
       if (!ev.replay) refreshDashboard();
     } else if (ev.event === "pass2_started") {
       summary = `Pass 2 #${ev.pass2_job_id} started (${ev.wikis_planned} wiki(s), max_pages=${ev.max_pages_per_wiki})`;
@@ -256,14 +235,11 @@
     } else if (ev.event === "pass2_completed") {
       summary = `Pass 2 #${ev.pass2_job_id} ${ev.status}: ${ev.pages_crawled} pages, ${ev.revisions_extracted} revs, ${ev.findings_count} findings.`;
       if (!ev.replay) refreshDashboard();
-    } else if (ev.event === "pass1_pause" || ev.event === "pass1_resume" || ev.event === "pass1_stop") {
-      summary = `Pass 1 #${ev.job_id} -> status=${ev.status}`;
-      if (!ev.replay) refreshDashboard();
     } else if (ev.event === "pass2_pause" || ev.event === "pass2_resume" || ev.event === "pass2_stop" || ev.event === "pass2_paused") {
       summary = `Pass 2 #${ev.job_id || ev.pass2_job_id} -> ${ev.status || "paused"}`;
       if (!ev.replay) refreshDashboard();
-    } else if (ev.event === "pass1_failed" || ev.event === "pass2_failed") {
-      summary = `[ERROR] ${ev.event} #${ev.pass1_job_id || ev.pass2_job_id}: ${ev.error || "failed"}`;
+    } else if (ev.event === "pass2_failed") {
+      summary = `[ERROR] ${ev.event} #${ev.pass2_job_id}: ${ev.error || "failed"}`;
       if (!ev.replay) refreshDashboard();
     } else if (ev.event === "pass2_page_error") {
       summary = `[Page Error] ${ev.url}: ${ev.error || "request failed"}`;
@@ -302,93 +278,33 @@
 
   // ==================== DATA LOADING & RENDERING ====================
   function updateJobProgressUi(overview) {
-    const p1Jobs = overview.pass1_jobs || [];
     const p2Jobs = overview.pass2_jobs || [];
-    const latestP1 = p1Jobs[0];
-    const latestP2 = p2Jobs[0];
-
-    const p1Running = p1Jobs.find((j) => j.status === "running" || j.status === "queued" || j.status === "paused");
     const p2Running = p2Jobs.find((j) => j.status === "running" || j.status === "queued" || j.status === "paused");
-    activePass1JobId = p1Running ? p1Running.id : null;
+    const displayP2 = p2Running || p2Jobs[0] || null;
     activePass2JobId = p2Running ? p2Running.id : null;
 
-    const resumableP1 = p1Jobs.filter(
-      (j) => j.status === "stopped" || j.status === "failed" || (!activePass1JobId && j.status === "paused")
-    );
-    const hasActive = Boolean(activePass1JobId || activePass2JobId);
-    const activeJob = p2Running || p1Running;
-    document.getElementById("btnStopJob").disabled = !hasActive;
-    document.getElementById("btnPauseJob").disabled = !hasActive || activeJob?.status === "paused";
-    document.getElementById("btnResumeJob").disabled = !(
-      activeJob?.status === "paused" || (!hasActive && resumableP1.length > 0)
-    );
-
-    const resumeBar = document.getElementById("pass1ResumeBar");
-    const resumeSel = document.getElementById("resumablePass1Select");
-    const resumeBtn = document.getElementById("btnResumeSelectedPass1");
-    if (resumeBar && resumeSel && resumeBtn) {
-      if (resumableP1.length > 0 && !activePass1JobId) {
-        const prevVal = resumeSel.value;
-        resumeSel.innerHTML = resumableP1
-          .map((j) => {
-            const p = Number(j.endpoints_probed || 0).toLocaleString();
-            const s = Number(j.endpoints_skipped || 0).toLocaleString();
-            const pl = Number(j.total_endpoints_planned || 0).toLocaleString();
-            const cur = Number(j.resume_cursor || 0).toLocaleString();
-            return `<option value="${Number(j.id)}">#${Number(j.id)} [${escapeHtml(j.status)}] ${escapeHtml(j.name || "Pass 1")} — ${p} probed${j.endpoints_skipped ? `, ${s} skipped` : ""} (cursor ${cur} / ${pl})</option>`;
-          })
-          .join("");
-        if (prevVal && resumableP1.some((j) => String(j.id) === String(prevVal))) {
-          resumeSel.value = prevVal;
-        }
-        resumeBar.hidden = false;
-        resumeBtn.disabled = false;
-      } else {
-        resumeBar.hidden = true;
-        resumeBtn.disabled = true;
-      }
-    }
-
-    const proc = overview.pass1_processed || {};
-    const procBadge = document.getElementById("processedEndpointsBadge");
-    if (procBadge) {
-      const totalProc = Number(proc.total_processed || 0);
-      procBadge.textContent = `${totalProc.toLocaleString()} tracked`;
-      procBadge.title = `IPv4: ${Number(proc.ipv4_endpoints || 0).toLocaleString()} across ${Number(proc.ipv4_blocks || 0).toLocaleString()} /16 block(s); Hosts/URLs: ${Number(proc.other_endpoints || 0).toLocaleString()}`;
-    }
-
-    const p1El = document.getElementById("pass1ProgressText");
-    const p1Bar = document.getElementById("pass1ProgressBar");
-    if (latestP1) {
-      const planned = Number(latestP1.total_endpoints_planned || 0);
-      const probed = Number(latestP1.endpoints_probed || 0);
-      const skipped = Number(latestP1.endpoints_skipped || 0);
-      const live = Number(latestP1.live_hosts_found || 0);
-      const touched = Math.max(probed + skipped, Number(latestP1.resume_cursor || 0));
-      const confirmed = Number(latestP1.wikis_confirmed || 0);
-      const livePct = probed > 0 ? ((live / probed) * 100).toFixed(2) : "0.00";
-      const skippedLabel = skipped > 0 ? ` · ${skipped.toLocaleString()} skipped` : "";
-      if (planned <= 0 && (latestP1.status === "running" || latestP1.status === "queued" || latestP1.status === "paused")) {
-        p1El.textContent = `Pass 1 (IP Fingerprinting) [${latestP1.status}]: ${probed.toLocaleString()} probed${skippedLabel} (planning/streaming…) — ${live.toLocaleString()} Live (${livePct}%) · ${confirmed.toLocaleString()} Wikis Found`;
-        p1Bar.style.width = touched > 0 ? "5%" : "0%";
-      } else {
-        const pct = planned > 0
-          ? Math.min(100, Math.round((Math.min(planned, touched) / planned) * 100))
-          : (latestP1.status === "completed" ? 100 : 0);
-        p1El.textContent = `Pass 1 (IP Fingerprinting) [${latestP1.status}]: ${probed.toLocaleString()} probed${skippedLabel} / ${planned.toLocaleString()} IPs — ${live.toLocaleString()} Live (${livePct}%) · ${confirmed.toLocaleString()} Wikis Found`;
-        p1Bar.style.width = `${pct}%`;
-      }
-    }
+    const hasActive = Boolean(activePass2JobId);
+    const stopBtn = document.getElementById("btnStopJob");
+    const pauseBtn = document.getElementById("btnPauseJob");
+    const resumeBtn = document.getElementById("btnResumeJob");
+    if (stopBtn) stopBtn.disabled = !hasActive;
+    if (pauseBtn) pauseBtn.disabled = !hasActive || p2Running?.status === "paused";
+    if (resumeBtn) resumeBtn.disabled = !hasActive || p2Running?.status !== "paused";
 
     const p2El = document.getElementById("pass2ProgressText");
     const p2Bar = document.getElementById("pass2ProgressBar");
-    if (latestP2) {
-      const totalTargets = Math.max(1, (latestP2.wiki_target_ids || []).length);
-      const isTerminal = latestP2.status === "completed" || latestP2.status === "failed" || latestP2.status === "stopped";
-      const pct = isTerminal ? 100 : Math.min(95, Math.round((latestP2.pages_crawled / Math.max(1, totalTargets * 5)) * 100));
-      const rejCnt = Number(latestP2.rejected_findings_count || 0);
+    if (displayP2 && p2El && p2Bar) {
+      const totalTargets = Math.max(1, (displayP2.wiki_target_ids || []).length);
+      const isTerminal =
+        displayP2.status === "completed" ||
+        displayP2.status === "failed" ||
+        displayP2.status === "stopped";
+      const pct = isTerminal
+        ? 100
+        : Math.min(95, Math.round((Number(displayP2.pages_crawled || 0) / Math.max(1, totalTargets * 5)) * 100));
+      const rejCnt = Number(displayP2.rejected_findings_count || 0);
       const rejLabel = rejCnt > 0 ? ` · ${rejCnt} FPs Filtered` : "";
-      p2El.textContent = `Pass 2 (Wiki AI Crawl) [${latestP2.status}]: ${totalTargets} Wiki(s) · ${latestP2.pages_crawled} Pages · ${latestP2.revisions_extracted} Revs${rejLabel} — ${latestP2.wikis_with_ai_count} w/ AI Activity`;
+      p2El.textContent = `Pass 2 (Deep Wiki AI Crawl) [${displayP2.status}]: ${totalTargets} Wiki(s) · ${displayP2.pages_crawled} Pages · ${displayP2.revisions_extracted} Revs${rejLabel} — ${displayP2.wikis_with_ai_count} w/ AI Activity`;
       p2Bar.style.width = `${pct}%`;
     }
 
@@ -402,7 +318,8 @@
 
   function renderKpis(overview) {
     const c = overview.counts || {};
-    document.getElementById("kpiIpsProbed").textContent = c.ips_probed_pass1 ?? 0;
+    const kpiImp = document.getElementById("kpiTargetsImported");
+    if (kpiImp) kpiImp.textContent = c.targets_imported_total ?? c.targets_recorded ?? 0;
     document.getElementById("kpiWikisConfirmed").textContent = c.wikis_confirmed ?? 0;
     document.getElementById("kpiOpenWriteWikis").textContent = c.open_write_wikis ?? 0;
     document.getElementById("kpiWikisWithAi").textContent = c.wikis_with_ai ?? 0;
@@ -896,6 +813,7 @@
   }
 
   async function loadWikisTable() {
+    const reqSeq = ++wikiTableReqSeq;
     const isDetailed = (document.body.dataset.uiMode || "simple") === "detailed";
     const showNonWiki =
       currentVerdictFilter === "rejected_non_wiki" ||
@@ -912,6 +830,7 @@
     qs.set("limit", "500");
 
     const data = await apiGet(`/api/wikis?${qs.toString()}`);
+    if (reqSeq !== wikiTableReqSeq) return;
     lastLoadedWikis = data.wikis || [];
     renderWikisTableRows(lastLoadedWikis);
   }
@@ -1343,10 +1262,11 @@
     return Math.max(minVal, Math.min(maxVal, Math.round(n)));
   }
 
-  function getPass1WorkerCount() {
-    const quick = document.getElementById("scanPass1Workers")?.value;
-    const cfg = document.getElementById("cfgPass1Concurrency")?.value;
-    return clampWorkerCount(quick ?? cfg, 1, 4096, 64);
+  function parseFiniteFloat(raw, minVal, maxVal, fallback) {
+    if (raw === "" || raw === null || raw === undefined) return fallback;
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(minVal, Math.min(maxVal, n));
   }
 
   function getPass2WorkerCount() {
@@ -1356,51 +1276,15 @@
     return clampWorkerCount(quick ?? tbl ?? cfg, 1, 512, 16);
   }
 
-  function persistWorkerPrefs(p1Val, p2Val) {
+  function persistWorkerPrefs(p2Val) {
     try {
-      const skipEl = document.getElementById("chkSkipProcessed");
-      const natEl = document.getElementById("chkNatSafeSyn");
       localStorage.setItem(
         WORKERS_STORAGE_KEY,
         JSON.stringify({
-          pass1: clampWorkerCount(p1Val, 1, 4096, 64),
           pass2: clampWorkerCount(p2Val, 1, 512, 16),
-          skipProcessed: skipEl ? Boolean(skipEl.checked) : true,
-          natSafeMode: natEl ? Boolean(natEl.checked) : true,
         })
       );
     } catch (_ignored) {}
-  }
-
-  function updateWorkerHint() {
-    const hint = document.getElementById("pass1WorkerHint");
-    if (!hint) return;
-    const p1 = getPass1WorkerCount();
-    const natSafe = Boolean(document.getElementById("chkNatSafeSyn")?.checked ?? true);
-    if (!natSafe && p1 > 256) {
-      hint.textContent = `⚠ Unthrottled ${p1} workers can overflow home/Windows NAT tables and drop live hosts (recommended on NAT: 64–192 or enable NAT-safe pacing).`;
-      hint.classList.add("warn");
-    } else if (natSafe && p1 > 128) {
-      hint.textContent = `NAT-safe SYN pacing active (≤128 concurrent SYNs, 64/s) so router conntrack won't drop live hosts.`;
-      hint.classList.remove("warn");
-    } else {
-      hint.textContent = `Recommended on home NAT/Windows: 64–192 workers (~100% live-host recall).`;
-      hint.classList.remove("warn");
-    }
-  }
-
-  function syncPass1WorkerInputs(val, { sourceId = null, clampSource = true, save = true } = {}) {
-    if (val === "" && !clampSource) return;
-    const parsed = Number(val);
-    if (!clampSource && (!Number.isFinite(parsed) || parsed < 1)) return;
-    const clamped = clampWorkerCount(val, 1, 4096, 64);
-    ["scanPass1Workers", "cfgPass1Concurrency"].forEach((id) => {
-      if (!clampSource && id === sourceId) return;
-      const el = document.getElementById(id);
-      if (el && String(el.value) !== String(clamped)) el.value = String(clamped);
-    });
-    updateWorkerHint();
-    if (save) persistWorkerPrefs(clamped, getPass2WorkerCount());
   }
 
   function syncPass2WorkerInputs(val, { sourceId = null, clampSource = true, save = true } = {}) {
@@ -1413,115 +1297,115 @@
       const el = document.getElementById(id);
       if (el && String(el.value) !== String(clamped)) el.value = String(clamped);
     });
-    if (save) persistWorkerPrefs(getPass1WorkerCount(), clamped);
+    if (save) persistWorkerPrefs(clamped);
   }
 
   function initWorkerInputs() {
-    let p1 = 64;
     let p2 = 16;
-    let skipProcessed = true;
-    let natSafeMode = true;
     try {
       const raw = localStorage.getItem(WORKERS_STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (parsed && parsed.pass1 != null) p1 = clampWorkerCount(parsed.pass1, 1, 4096, 64);
         if (parsed && parsed.pass2 != null) p2 = clampWorkerCount(parsed.pass2, 1, 512, 16);
-        if (parsed && typeof parsed.skipProcessed === "boolean") skipProcessed = parsed.skipProcessed;
-        if (parsed && typeof parsed.natSafeMode === "boolean") natSafeMode = parsed.natSafeMode;
       }
     } catch (_ignored) {}
-    syncPass1WorkerInputs(p1, { save: false });
     syncPass2WorkerInputs(p2, { save: false });
-    const skipEl = document.getElementById("chkSkipProcessed");
-    if (skipEl) skipEl.checked = skipProcessed;
-    const natEl = document.getElementById("chkNatSafeSyn");
-    if (natEl) natEl.checked = natSafeMode;
-    updateWorkerHint();
   }
 
-  async function launchPass1(autoPass2) {
-    const rawText = document.getElementById("scanRangesInput").value || "";
-    const ranges = rawText
-      .split(/[\r\n,;]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (!ranges.length) {
-      setStatus("Enter at least one IP range, CIDR, hostname, or select a preset.", true);
-      return;
-    }
-
-    const portsRaw = document.getElementById("cfgPass1Ports")?.value || "80,443,8080,8090,8443";
-    const ports = portsRaw
-      .split(/[,\s]+/)
-      .map((p) => Number(p.trim()))
-      .filter((n) => Number.isInteger(n) && n >= 1 && n <= 65535);
-
-    const unlimitedEl = document.getElementById("chkUnlimitedHosts");
-    const maxHostsRaw = document.getElementById("cfgPass1MaxHosts")?.value;
-    const parsedMaxHosts = maxHostsRaw === "" || maxHostsRaw == null ? 4096 : Number(maxHostsRaw);
-    const maxHosts = unlimitedEl?.checked
-      ? 0
-      : (Number.isFinite(parsedMaxHosts) && parsedMaxHosts >= 0 ? parsedMaxHosts : 4096);
-
-    const p1Workers = getPass1WorkerCount();
+  function buildPass2CrawlRequestPayload(extra = {}) {
     const p2Workers = getPass2WorkerCount();
-    const skipProcessed = Boolean(document.getElementById("chkSkipProcessed")?.checked ?? true);
-    const natSafeMode = Boolean(document.getElementById("chkNatSafeSyn")?.checked ?? true);
-
     const p2Browser = getPass2BrowserOptions();
-    const payload = {
-      name: autoPass2 ? "Two-Pass Wiki Scan" : "Pass 1 IP Discovery",
-      ranges,
-      ports: ports.length ? ports : [80, 443, 8080, 8090, 8443],
-      concurrency: p1Workers,
-      pass1_workers: p1Workers,
-      connect_timeout_sec: Number(document.getElementById("cfgPass1ConnectTimeout")?.value || 2.0),
-      read_timeout_sec: Number(document.getElementById("cfgPass1ReadTimeout")?.value || 4.0),
-      max_hosts: maxHosts,
-      probe_wiki_paths: Boolean(document.getElementById("chkProbeWikiPaths")?.checked ?? true),
-      resolve_tls_and_rdns: Boolean(document.getElementById("chkTlsRdns")?.checked ?? true),
-      verify_protocol_canary: Boolean(document.getElementById("chkVerifyProtocolCanary")?.checked ?? true),
-      reject_non_wiki_apps: Boolean(document.getElementById("chkRejectNonWikiApps")?.checked ?? true),
-      deduplicate_host_clusters: p2Browser.deduplicate_host_clusters,
-      allow_private_ips: Boolean(document.getElementById("chkAllowPrivate")?.checked ?? false),
-      store_non_wikis: Boolean(document.getElementById("chkStoreNonWikis")?.checked ?? true),
-      min_wiki_score: Number(document.getElementById("cfgMinWikiScore")?.value || 0.35),
-      auto_pass2: autoPass2,
-      crawl_concurrency: p2Workers,
+    return {
+      concurrency: p2Workers,
       pass2_workers: p2Workers,
-      max_pages_per_wiki: Number(document.getElementById("cfgPass2MaxPages")?.value || 30),
-      max_depth: Number(document.getElementById("cfgPass2MaxDepth")?.value || 2),
+      max_pages_per_wiki: clampWorkerCount(document.getElementById("cfgPass2MaxPages")?.value, 1, 500, 30),
+      max_depth: clampWorkerCount(document.getElementById("cfgPass2MaxDepth")?.value, 0, 6, 2),
+      min_wiki_score: parseFiniteFloat(document.getElementById("cfgMinWikiScore")?.value, 0, 1, 0.35),
       follow_revision_history: Boolean(document.getElementById("chkFollowRevHistory")?.checked ?? true),
       fetch_raw_wikitext: Boolean(document.getElementById("chkFetchRawWikitext")?.checked ?? true),
-      browser_engine: p2Browser.browser_engine,
-      browser_pool_size: p2Browser.browser_pool_size,
-      headless: p2Browser.headless,
-      capture_screenshots: p2Browser.capture_screenshots,
-      capture_cdp_har: p2Browser.capture_cdp_har,
-      skip_processed: skipProcessed,
-      nat_safe_mode: natSafeMode,
+      ...p2Browser,
       sync: false,
+      ...extra,
     };
+  }
 
+  async function importFromSeedsBox(autoCrawl) {
+    const rawText = String(document.getElementById("crawlSeedsInput")?.value || "").trim();
+    if (!rawText) {
+      setStatus("Paste at least one wiki URL or Pass 1 JSONL/JSON/CSV handoff payload first.", true);
+      return;
+    }
+    const crawlCfg = autoCrawl
+      ? buildPass2CrawlRequestPayload({ name: "Pass 2 Imported Targets Crawl" })
+      : null;
     try {
-      setStatus(`Launching scan (Pass 1 workers=${p1Workers}, Pass 2 workers=${p2Workers})…`);
-      const res = await apiPost("/api/pass1/scan", payload);
-      const rejected = res.rejected_targets || [];
-      const rejectNote = rejected.length
-        ? ` (${rejected.length} rejected: ${rejected.slice(0, 2).map((r) => `${r.spec}: ${r.reason}`).join("; ")})`
-        : "";
-      const plannedCount = Number(res.total_endpoints_planned || 0);
-      const planNote = plannedCount > 0
-        ? `${plannedCount.toLocaleString()} endpoint(s)`
-        : (rejected.length > 0 ? "0 endpoint(s)" : "background planning/streaming");
+      setStatus(autoCrawl ? "Importing targets & launching Pass 2 deep crawl…" : "Importing Pass 1 targets…");
+      const res = await apiPost("/api/targets/import", {
+        raw_content: rawText,
+        format_hint: "auto",
+        only_wikis: false,
+        min_wiki_score: 0.0,
+        exclude_restricted: false,
+        auto_crawl: Boolean(autoCrawl),
+        crawl_config: crawlCfg,
+      });
+      const crawlableCnt = (res.crawlable_wiki_ids || []).length;
+      const jobNote = res.pass2_job_id
+        ? ` · Pass 2 job #${res.pass2_job_id} queued (${crawlCfg.concurrency} workers, engine=${crawlCfg.browser_engine}).`
+        : (autoCrawl ? " · No crawlable wikis to launch." : ".");
       setStatus(
-        `Pass 1 job #${res.pass1_job_id} queued (${planNote}, P1 workers=${p1Workers}, P2 workers=${p2Workers}, auto_pass2=${res.auto_pass2}).${rejectNote}`,
-        plannedCount === 0 && rejected.length > 0
+        `Imported ${res.imported_count} target(s) (${crawlableCnt} crawlable, ${res.skipped_restricted_count || 0} restricted)${jobNote}`
       );
       await refreshDashboard();
     } catch (err) {
-      setStatus(`Failed to start scan: ${err.message}`, true);
+      setStatus(`Target import failed: ${err.message}`, true);
+    }
+  }
+
+  async function importFromPass1Api(autoCrawl) {
+    const apiUrl = String(document.getElementById("pass1ApiUrlInput")?.value || "").trim();
+    if (!apiUrl) {
+      setStatus("Enter the Pass 1 Discovery API base URL (e.g. http://127.0.0.1:8765).", true);
+      return;
+    }
+    const minScore = parseFiniteFloat(document.getElementById("cfgMinWikiScore")?.value, 0, 1, 0.35);
+    const crawlCfg = autoCrawl
+      ? buildPass2CrawlRequestPayload({ name: `Pass 2 Pull from ${apiUrl}` })
+      : null;
+    try {
+      setStatus(`Pulling confirmed wikis from Pass 1 API (${apiUrl})…`);
+      const res = await apiPost("/api/targets/import", {
+        pass1_api_url: apiUrl,
+        only_wikis: true,
+        min_wiki_score: minScore,
+        exclude_restricted: false,
+        auto_crawl: Boolean(autoCrawl),
+        crawl_config: crawlCfg,
+      });
+      const crawlableCnt = (res.crawlable_wiki_ids || []).length;
+      const jobNote = res.pass2_job_id ? ` · Pass 2 job #${res.pass2_job_id} queued.` : ".";
+      setStatus(
+        `Pulled ${res.imported_count} wiki(s) from Pass 1 API (${crawlableCnt} crawlable, ${res.skipped_restricted_count || 0} restricted)${jobNote}`
+      );
+      await refreshDashboard();
+    } catch (err) {
+      setStatus(`Pass 1 API import failed: ${err.message}`, true);
+    }
+  }
+
+  async function handleFileImportPass1Targets(file) {
+    if (!file) return;
+    const metaEl = document.getElementById("fileImportMeta");
+    try {
+      const content = await file.text();
+      const box = document.getElementById("crawlSeedsInput");
+      if (box) box.value = content;
+      if (metaEl) {
+        metaEl.textContent = `Loaded ${file.name} (${content.length.toLocaleString()} chars)`;
+      }
+      setStatus(`Loaded handoff file ${file.name}. Click "Import Only" or "Import & Start Pass 2 Deep Crawl".`);
+    } catch (err) {
+      setStatus(`Failed reading file ${file.name}: ${err.message}`, true);
     }
   }
 
@@ -1530,26 +1414,16 @@
       new Set((wikiIds || []).map((x) => Number(x)).filter((n) => Number.isInteger(n) && n > 0))
     );
     if (!uniqueIds.length) {
-      setStatus("Select at least one discovered wiki to start Pass 2.", true);
+      setStatus("Select at least one imported wiki to start Pass 2.", true);
       return;
     }
-    const p2Workers = getPass2WorkerCount();
-    const p2Browser = getPass2BrowserOptions();
+    const payload = buildPass2CrawlRequestPayload({
+      name: jobName || `Pass 2 Selected Wikis (${uniqueIds.length})`,
+      wiki_target_ids: uniqueIds,
+    });
     try {
-      const payload = {
-        name: jobName || `Pass 2 Selected Wikis (${uniqueIds.length})`,
-        wiki_target_ids: uniqueIds,
-        concurrency: p2Workers,
-        pass2_workers: p2Workers,
-        max_pages_per_wiki: Number(document.getElementById("cfgPass2MaxPages")?.value || 30),
-        max_depth: Number(document.getElementById("cfgPass2MaxDepth")?.value || 2),
-        follow_revision_history: Boolean(document.getElementById("chkFollowRevHistory")?.checked ?? true),
-        fetch_raw_wikitext: Boolean(document.getElementById("chkFetchRawWikitext")?.checked ?? true),
-        ...p2Browser,
-        sync: false,
-      };
       const res = await apiPost("/api/pass2/crawl", payload);
-      setStatus(`Pass 2 job #${res.pass2_job_id} queued for ${uniqueIds.length} wiki(s) (${p2Workers} workers, engine=${p2Browser.browser_engine}).`);
+      setStatus(`Pass 2 job #${res.pass2_job_id} queued for ${uniqueIds.length} wiki(s) (${payload.concurrency} workers, engine=${payload.browser_engine}).`);
       await refreshDashboard();
     } catch (err) {
       setStatus(`Pass 2 error: ${err.message}`, true);
@@ -1566,26 +1440,16 @@
   }
 
   async function crawlAllUnverified() {
-    const p2Workers = getPass2WorkerCount();
-    const p2Browser = getPass2BrowserOptions();
+    const payload = buildPass2CrawlRequestPayload({
+      name: "Pass 2 Crawl All Unverified Wikis",
+      only_unverified: true,
+    });
     try {
-      const res = await apiPost("/api/pass2/crawl", {
-        name: "Pass 2 Crawl All Unverified Wikis",
-        only_unverified: true,
-        min_wiki_score: Number(document.getElementById("cfgMinWikiScore")?.value || 0.35),
-        concurrency: p2Workers,
-        pass2_workers: p2Workers,
-        max_pages_per_wiki: Number(document.getElementById("cfgPass2MaxPages")?.value || 30),
-        max_depth: Number(document.getElementById("cfgPass2MaxDepth")?.value || 2),
-        follow_revision_history: Boolean(document.getElementById("chkFollowRevHistory")?.checked ?? true),
-        fetch_raw_wikitext: Boolean(document.getElementById("chkFetchRawWikitext")?.checked ?? true),
-        ...p2Browser,
-        sync: false,
-      });
+      const res = await apiPost("/api/pass2/crawl", payload);
       if (!res.pass2_job_id) {
         setStatus("No unverified wikis pending Pass 2.");
       } else {
-        setStatus(`Pass 2 job #${res.pass2_job_id} queued for ${(res.wiki_target_ids || []).length} unverified wiki(s) (${p2Workers} workers).`);
+        setStatus(`Pass 2 job #${res.pass2_job_id} queued for ${(res.wiki_target_ids || []).length} unverified wiki(s) (${payload.concurrency} workers).`);
       }
       await refreshDashboard();
     } catch (err) {
@@ -1593,63 +1457,14 @@
     }
   }
 
-  async function resumePass1JobById(jobId) {
-    const numericId = Number(jobId);
-    if (!Number.isInteger(numericId) || numericId <= 0) return;
-    const p1Workers = getPass1WorkerCount();
-    const p2Workers = getPass2WorkerCount();
-    const skipProcessed = Boolean(document.getElementById("chkSkipProcessed")?.checked ?? true);
-    const natSafeMode = Boolean(document.getElementById("chkNatSafeSyn")?.checked ?? true);
-    try {
-      setStatus(`Resuming Pass 1 job #${numericId} from saved checkpoint (P1 workers=${p1Workers}, P2 workers=${p2Workers})…`);
-      const res = await apiPost(`/api/pass1/jobs/${numericId}/resume`, {
-        pass1_workers: p1Workers,
-        pass2_workers: p2Workers,
-        skip_processed: skipProcessed,
-        nat_safe_mode: natSafeMode,
-      });
-      setStatus(`Pass 1 job #${res.job_id || numericId} -> ${res.status}.`);
-      await refreshDashboard();
-    } catch (err) {
-      setStatus(`Failed to resume Pass 1 job #${numericId}: ${err.message}`, true);
-    }
-  }
-
-  async function clearProcessedEndpointsHistory() {
-    try {
-      const res = await apiDelete("/api/pass1/processed");
-      setStatus(`Cleared ${Number(res.cleared_count || 0).toLocaleString()} tracked processed IP:port endpoint(s).`);
-      await refreshDashboard();
-    } catch (err) {
-      setStatus(`Failed to clear processed endpoints: ${err.message}`, true);
-    }
-  }
-
   async function controlActiveJob(action) {
     try {
-      if (action === "resume" && !activePass2JobId && !activePass1JobId) {
-        const selectedId = document.getElementById("resumablePass1Select")?.value;
-        if (selectedId) {
-          await resumePass1JobById(selectedId);
-          return;
-        }
+      if (!activePass2JobId) {
+        setStatus("No active Pass 2 job to control.", true);
+        return;
       }
-      if (activePass2JobId) {
-        await apiPost(`/api/pass2/jobs/${activePass2JobId}/${action}`, {});
-      }
-      if (activePass1JobId) {
-        if (action === "resume") {
-          await apiPost(`/api/pass1/jobs/${activePass1JobId}/resume`, {
-            pass1_workers: getPass1WorkerCount(),
-            pass2_workers: getPass2WorkerCount(),
-            skip_processed: Boolean(document.getElementById("chkSkipProcessed")?.checked ?? true),
-            nat_safe_mode: Boolean(document.getElementById("chkNatSafeSyn")?.checked ?? true),
-          });
-        } else {
-          await apiPost(`/api/pass1/jobs/${activePass1JobId}/${action}`, {});
-        }
-      }
-      setStatus(`Sent ${action} signal to active job.`);
+      await apiPost(`/api/pass2/jobs/${activePass2JobId}/${action}`, {});
+      setStatus(`Sent ${action} signal to Pass 2 job #${activePass2JobId}.`);
       await refreshDashboard();
     } catch (err) {
       setStatus(`Control action failed: ${err.message}`, true);
@@ -3209,358 +3024,35 @@
     }
   }
 
-  // ==================== PRESET BROWSER & SELECTION ====================
-  function getScanInputTokens() {
-    const box = document.getElementById("scanRangesInput");
-    if (!box) return [];
-    return String(box.value || "")
-      .split(/[\r\n,;]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-  }
-
-  function syncActivePresetPills() {
-    const tokens = new Set(getScanInputTokens().map((t) => t.toLowerCase()));
-    document.querySelectorAll("#wikiPresetPills .preset-pill").forEach((pill) => {
-      const pid = String(pill.dataset.presetId || "").toLowerCase();
-      pill.classList.toggle("active", Boolean(pid && tokens.has(pid)));
-    });
-  }
-
-  function appendWildcardOrInternetToken(token, description) {
-    const box = document.getElementById("scanRangesInput");
-    if (!box || !token) return;
-    const lines = getScanInputTokens();
-    const exists = lines.some((ln) => ln.toLowerCase() === token.toLowerCase());
-    if (!exists) {
-      lines.push(token);
-      box.value = lines.join("\n");
-    }
-    if (!maxHostsCustomizedByUser) {
-      const unlimitedEl = document.getElementById("chkUnlimitedHosts");
-      if (unlimitedEl) unlimitedEl.checked = true;
-      const maxHostsInput = document.getElementById("cfgPass1MaxHosts");
-      if (maxHostsInput) maxHostsInput.value = "0";
-    }
-    syncActivePresetPills();
-    renderSelectedPresetMeta();
-    setStatus(description || `Added ${token}.`);
-  }
-
-  function addPresetToScanInput(preset) {
-    if (!preset || !preset.preset_id) return;
-    if (Number(preset.target_count || 0) === 0) {
-      setStatus(`Preset ${preset.preset_id} (${preset.relative_path}) is empty.`, true);
-      return;
-    }
-    const box = document.getElementById("scanRangesInput");
-    if (!box) return;
-    const lines = getScanInputTokens();
-    const hadTargets = lines.length > 0;
-    const exists = lines.some((ln) => ln.toLowerCase() === preset.preset_id.toLowerCase());
-    if (!exists) {
-      lines.push(preset.preset_id);
-      box.value = lines.join("\n");
-    }
-
-    const portsInput = document.getElementById("cfgPass1Ports");
-    const pPorts = (preset.ports || []).map((p) => String(p)).filter(Boolean);
-    if (portsInput && !portsCustomizedByUser) {
-      if (pPorts.length > 0) {
-        if (!hadTargets) {
-          portsInput.value = pPorts.join(",");
-        } else {
-          const merged = portsInput.value
-            .split(/[,\s]+/)
-            .map((p) => p.trim())
-            .filter(Boolean);
-          for (const p of pPorts) {
-            if (!merged.includes(p)) merged.push(p);
-          }
-          portsInput.value = merged.join(",");
-        }
-      } else if (!hadTargets) {
-        portsInput.value = DEFAULT_PASS1_PORTS;
-      }
-    }
-
-    syncActivePresetPills();
-    setStatus(
-      `Added ${preset.preset_id} (${Number(preset.target_count || 0).toLocaleString()} target(s)).`
-    );
-  }
-
-  function renderSelectedPresetMeta() {
-    const sel = document.getElementById("presetFileSelect");
-    const metaEl = document.getElementById("presetSelectedMeta");
-    if (!sel || !metaEl) return;
-    const p = presetById[sel.value];
-    if (!p) {
-      metaEl.textContent = availablePresets.length
-        ? "No presets match the current folder/filter."
-        : "No preset files found in presets/.";
-      return;
-    }
-    const portsTxt = (p.ports || []).length ? p.ports.join(", ") : `default (${DEFAULT_PASS1_PORTS})`;
-    const samples = (p.sample_ranges || []).slice(0, 3);
-    const sampleHtml = samples.length
-      ? ` · sample: <code>${escapeHtml(samples.join(", "))}${p.target_count > samples.length ? ", …" : ""}</code>`
-      : "";
-    const unlimited = Boolean(document.getElementById("chkUnlimitedHosts")?.checked);
-    const maxHostsVal = Number(document.getElementById("cfgPass1MaxHosts")?.value ?? 4096);
-    let capNote = "";
-    if (unlimited || maxHostsVal === 0) {
-      capNote = " · unlimited host streaming enabled";
-    } else if (p.target_count > maxHostsVal) {
-      capNote = ` · <span title="Adjust Max Hosts or enable unlimited streaming">expands up to Max Hosts (${maxHostsVal.toLocaleString()})</span>`;
-    }
-    const descHtml = p.description ? ` — ${escapeHtml(p.description)}` : "";
-    metaEl.innerHTML =
-      `<code>${escapeHtml(p.preset_id)}</code> · <code>presets/${escapeHtml(p.relative_path)}</code>` +
-      ` · <strong>${Number(p.target_count || 0).toLocaleString()}</strong> target(s) · ports: <code>${escapeHtml(portsTxt)}</code>` +
-      `${sampleHtml}${capNote}${descHtml}`;
-  }
-
-  function renderPresetFileSelect() {
-    const groupSel = document.getElementById("presetGroupSelect");
-    const searchEl = document.getElementById("presetSearchInput");
-    const fileSel = document.getElementById("presetFileSelect");
-    const addFolderBtn = document.getElementById("btnAddGroupPresets");
-    if (!fileSel) return;
-
-    const prevSelected = fileSel.value;
-    const groupVal = groupSel ? groupSel.value : "all";
-    if (addFolderBtn) {
-      if (groupVal === "all") {
-        addFolderBtn.textContent = `+ Add All (${availablePresets.length})`;
-      } else if (groupVal === "__root__") {
-        addFolderBtn.textContent = "+ Add root/*";
-      } else {
-        addFolderBtn.textContent = `+ Add ${groupVal}/*`;
-      }
-    }
-    const q = (searchEl ? searchEl.value : "").trim().toLowerCase();
-
-    const matches = availablePresets.filter((p) => {
-      if (groupVal === "__root__" && p.group !== "") return false;
-      if (groupVal !== "all" && groupVal !== "__root__" && p.group !== groupVal) return false;
-      if (q) {
-        const hay = [
-          p.preset_id,
-          p.label,
-          p.relative_path,
-          p.description,
-          p.group,
-          ...(p.sample_ranges || []),
-        ]
-          .join(" ")
-          .toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-
-    if (!matches.length) {
-      fileSel.innerHTML = '<option value="">No matching presets</option>';
-      renderSelectedPresetMeta();
-      return;
-    }
-
-    const MAX_OPTIONS = 500;
-    const shown = matches.slice(0, MAX_OPTIONS);
-    fileSel.innerHTML =
-      shown
-        .map((p) => {
-          const grpTag = p.group || "root";
-          const countTxt = Number(p.target_count || 0).toLocaleString();
-          const text = `[${grpTag}] ${p.label} (${countTxt}) — ${p.relative_path}`;
-          return `<option value="${escapeHtml(p.preset_id)}">${escapeHtml(text)}</option>`;
-        })
-        .join("") +
-      (matches.length > MAX_OPTIONS
-        ? `<option value="" disabled>Showing ${MAX_OPTIONS} of ${matches.length} — type filter to narrow</option>`
-        : "");
-
-    if (prevSelected && shown.some((p) => p.preset_id === prevSelected)) {
-      fileSel.value = prevSelected;
-    } else {
-      fileSel.value = shown[0].preset_id;
-    }
-    renderSelectedPresetMeta();
-  }
-
-  function renderPresetsUi(data) {
-    availablePresets = data.presets || [];
-    availablePresetGroups = data.groups || [];
-    presetById = {};
-    for (const p of availablePresets) {
-      presetById[p.preset_id] = p;
-    }
-
-    const summaryEl = document.getElementById("presetDirSummary");
-    if (summaryEl) {
-      summaryEl.textContent = `${availablePresets.length.toLocaleString()} file(s) in presets/`;
-    }
-
-    const groupSel = document.getElementById("presetGroupSelect");
-    if (groupSel) {
-      const prevGroup = groupSel.value || "all";
-      groupSel.innerHTML =
-        `<option value="all">All Folders (${availablePresets.length})</option>` +
-        availablePresetGroups
-          .map(
-            (g) =>
-              `<option value="${escapeHtml(g.value)}">${escapeHtml(g.label)} (${Number(g.count || 0)})</option>`
-          )
-          .join("");
-      const hasPrev = Array.from(groupSel.options).some((opt) => opt.value === prevGroup);
-      groupSel.value = hasPrev ? prevGroup : "all";
-    }
-
-    const pillsEl = document.getElementById("wikiPresetPills");
-    if (pillsEl) {
-      const rootPresets = availablePresets.filter((p) => p.group === "");
-      const quickList = (rootPresets.length ? rootPresets : availablePresets).slice(0, 12);
-      pillsEl.innerHTML = quickList.length
-        ? quickList
-            .map((p) => {
-              const title = `${p.preset_id} (${Number(p.target_count || 0).toLocaleString()} target(s)) — presets/${p.relative_path}`;
-              return `<button type="button" class="preset-pill" data-preset-id="${escapeHtml(p.preset_id)}" title="${escapeHtml(title)}">${escapeHtml(p.label)}</button>`;
-            })
-            .join("")
-        : '<span class="muted-small">No preset files in presets/.</span>';
-
-      pillsEl.querySelectorAll(".preset-pill").forEach((pill) => {
-        pill.addEventListener("click", () => {
-          const p = presetById[pill.dataset.presetId];
-          if (p) addPresetToScanInput(p);
-        });
-      });
-    }
-
-    renderPresetFileSelect();
-    syncActivePresetPills();
-  }
-
-  async function loadPresets(showFeedback = false) {
-    try {
-      const data = await apiGet("/api/presets");
-      renderPresetsUi(data);
-      if (showFeedback) {
-        setStatus(`Reloaded ${(data.presets || []).length.toLocaleString()} preset(s) from presets/.`);
-      }
-    } catch (err) {
-      const summaryEl = document.getElementById("presetDirSummary");
-      if (summaryEl) summaryEl.textContent = "failed to load";
-      const metaEl = document.getElementById("presetSelectedMeta");
-      if (metaEl) metaEl.textContent = `Could not load presets: ${err.message}`;
-    }
-  }
-
   // ==================== EVENT BINDINGS ====================
   function bindEvents() {
-    document.getElementById("cfgPass1Ports")?.addEventListener("input", () => {
-      portsCustomizedByUser = true;
-    });
-
-    document.getElementById("cfgPass1MaxHosts")?.addEventListener("input", (e) => {
-      maxHostsCustomizedByUser = true;
-      const val = Number(e.target.value);
-      const unlimitedEl = document.getElementById("chkUnlimitedHosts");
-      if (unlimitedEl && e.target.value !== "" && Number.isFinite(val)) {
-        unlimitedEl.checked = val === 0;
-      }
-      renderSelectedPresetMeta();
-    });
-
-    document.getElementById("chkUnlimitedHosts")?.addEventListener("change", (e) => {
-      maxHostsCustomizedByUser = true;
-      const maxHostsEl = document.getElementById("cfgPass1MaxHosts");
-      if (maxHostsEl) {
-        if (e.target.checked) {
-          maxHostsEl.value = "0";
-        } else if (Number(maxHostsEl.value) === 0) {
-          maxHostsEl.value = "4096";
-        }
-      }
-      renderSelectedPresetMeta();
-    });
-
-    document.getElementById("scanRangesInput")?.addEventListener("input", (e) => {
-      const portsInput = document.getElementById("cfgPass1Ports");
-      if (!String(e.target.value || "").trim() && portsInput && !portsCustomizedByUser) {
-        portsInput.value = DEFAULT_PASS1_PORTS;
-      }
-      syncActivePresetPills();
-    });
-
-    document.getElementById("btnClearScanRanges")?.addEventListener("click", () => {
-      const box = document.getElementById("scanRangesInput");
+    document.getElementById("btnClearCrawlSeeds")?.addEventListener("click", () => {
+      const box = document.getElementById("crawlSeedsInput");
       if (box) box.value = "";
-      const portsInput = document.getElementById("cfgPass1Ports");
-      if (portsInput && !portsCustomizedByUser) {
-        portsInput.value = DEFAULT_PASS1_PORTS;
-      }
-      syncActivePresetPills();
-      setStatus("Cleared target ranges.");
+      const fileInput = document.getElementById("fileImportPass1Targets");
+      if (fileInput) fileInput.value = "";
+      const metaEl = document.getElementById("fileImportMeta");
+      if (metaEl) metaEl.textContent = "";
+      setStatus("Cleared target input.");
     });
 
-    document.getElementById("presetGroupSelect")?.addEventListener("change", renderPresetFileSelect);
-    document.getElementById("presetSearchInput")?.addEventListener("input", renderPresetFileSelect);
-    document.getElementById("presetSearchInput")?.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        const sel = document.getElementById("presetFileSelect");
-        const p = sel ? presetById[sel.value] : null;
-        if (p) addPresetToScanInput(p);
-      }
+    document.getElementById("fileImportPass1Targets")?.addEventListener("change", (e) => {
+      const file = e.target?.files?.[0];
+      if (file) handleFileImportPass1Targets(file);
     });
-    document.getElementById("presetFileSelect")?.addEventListener("change", renderSelectedPresetMeta);
-    document.getElementById("presetFileSelect")?.addEventListener("dblclick", () => {
-      const sel = document.getElementById("presetFileSelect");
-      const p = sel ? presetById[sel.value] : null;
-      if (p) addPresetToScanInput(p);
-    });
-    document.getElementById("btnAddSelectedPreset")?.addEventListener("click", () => {
-      const sel = document.getElementById("presetFileSelect");
-      const p = sel ? presetById[sel.value] : null;
-      if (p) addPresetToScanInput(p);
-    });
-    document.getElementById("btnAddGroupPresets")?.addEventListener("click", () => {
-      const groupVal = document.getElementById("presetGroupSelect")?.value || "all";
-      if (groupVal === "all") {
-        appendWildcardOrInternetToken(
-          "preset:all",
-          `Added preset:all to scan across all ${availablePresets.length.toLocaleString()} preset file(s).`
-        );
-      } else if (groupVal === "__root__") {
-        appendWildcardOrInternetToken("preset:root/*", "Added preset:root/* to scan root preset files.");
+
+    document.getElementById("btnImportAndCrawl")?.addEventListener("click", () => importFromSeedsBox(true));
+    document.getElementById("btnImportOnly")?.addEventListener("click", () => {
+      const boxVal = String(document.getElementById("crawlSeedsInput")?.value || "").trim();
+      if (boxVal) {
+        importFromSeedsBox(false);
       } else {
-        appendWildcardOrInternetToken(
-          `preset:${groupVal}/*`,
-          `Added preset:${groupVal}/* to scan all presets in ${groupVal}/.`
-        );
+        importFromPass1Api(false);
       }
     });
-    document.getElementById("btnAddAllPresets")?.addEventListener("click", () => {
-      appendWildcardOrInternetToken(
-        "preset:all",
-        `Added preset:all to scan across all ${availablePresets.length.toLocaleString()} preset file(s).`
-      );
-    });
-    document.getElementById("btnAddWholeInternet")?.addEventListener("click", () => {
-      appendWildcardOrInternetToken(
-        "0.0.0.0/0",
-        "Added 0.0.0.0/0 (whole public IPv4 space; reserved/private bogons automatically excluded)."
-      );
-    });
-    document.getElementById("btnReloadPresets")?.addEventListener("click", () => loadPresets(true));
+    document.getElementById("btnImportFromPass1Api")?.addEventListener("click", () => importFromPass1Api(false));
+    document.getElementById("btnCrawlUnverifiedTop")?.addEventListener("click", crawlAllUnverified);
 
-    document.getElementById("btnStartTwoPass")?.addEventListener("click", () => {
-      const autoP2 = Boolean(document.getElementById("chkAutoPass2")?.checked ?? true);
-      launchPass1(autoP2);
-    });
-    document.getElementById("btnStartPass1Only")?.addEventListener("click", () => launchPass1(false));
     document.getElementById("btnCrawlSelected")?.addEventListener("click", crawlSelectedWikis);
     document.getElementById("btnCrawlUnverified")?.addEventListener("click", crawlAllUnverified);
     document.getElementById("btnRefreshWikis")?.addEventListener("click", refreshDashboard);
@@ -3604,25 +3096,7 @@
     document.getElementById("btnPauseJob")?.addEventListener("click", () => controlActiveJob("pause"));
     document.getElementById("btnResumeJob")?.addEventListener("click", () => controlActiveJob("resume"));
     document.getElementById("btnStopJob")?.addEventListener("click", () => controlActiveJob("stop"));
-    document.getElementById("btnResumeSelectedPass1")?.addEventListener("click", () => {
-      const selId = document.getElementById("resumablePass1Select")?.value;
-      if (selId) resumePass1JobById(selId);
-    });
-    document.getElementById("btnClearProcessedEndpoints")?.addEventListener("click", clearProcessedEndpointsHistory);
-    document.getElementById("chkSkipProcessed")?.addEventListener("change", () => {
-      persistWorkerPrefs(getPass1WorkerCount(), getPass2WorkerCount());
-    });
-    document.getElementById("chkNatSafeSyn")?.addEventListener("change", () => {
-      updateWorkerHint();
-      persistWorkerPrefs(getPass1WorkerCount(), getPass2WorkerCount());
-    });
 
-    ["scanPass1Workers", "cfgPass1Concurrency"].forEach((id) => {
-      const el = document.getElementById(id);
-      if (!el) return;
-      el.addEventListener("input", () => syncPass1WorkerInputs(el.value, { sourceId: id, clampSource: false }));
-      el.addEventListener("change", () => syncPass1WorkerInputs(el.value, { sourceId: id, clampSource: true }));
-    });
     ["scanPass2Workers", "cfgPass2Concurrency", "tablePass2Workers"].forEach((id) => {
       const el = document.getElementById(id);
       if (!el) return;
@@ -3917,7 +3391,6 @@
   initPageNav();
   bindEvents();
   connectTelemetryWs();
-  loadPresets();
   refreshDashboard();
   loadRuleCatalog();
   if (activePage === "review") {

@@ -5,8 +5,9 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from typing import Any
-from urllib.parse import parse_qsl, unquote, urlsplit
+from urllib.parse import parse_qsl, unquote
 
+from sentinal_wiki_spider.crawler.frontier import safe_urlsplit as urlsplit
 from sentinal_wiki_spider.forensics.handle_sanitizer import (
     GENERIC_PLACEHOLDER_HANDLES,
     PURE_NUMERIC_RE,
@@ -175,7 +176,7 @@ def check_g3_http_status_and_tombstone(
 ) -> GateDecision:
     """Inline Gate G3 check usable directly in Pass 1, Pass 2, or Stage 1 batch gates."""
     from sentinal_wiki_spider.crawler.frontier import classify_access_restriction
-    from sentinal_wiki_spider.spider.app_fingerprints import has_authentic_wiki_markers
+    from sentinal_wiki_spider.forensics.app_fingerprints import has_authentic_wiki_markers
 
     raw_head = raw_html[:4096]
     is_authentic_wiki = bool(has_authentic_wiki_markers(html=raw_html, url=page_url, title=title))
@@ -520,7 +521,7 @@ def _check_g7_revision_content_dedup(target: NormalizedTarget) -> None:
 def run_stage1_noise_gates(targets: Sequence[NormalizedTarget]) -> dict[str, int]:
     """Execute deterministic Gates G1..G7 across all normalized targets.
     Returns aggregate rejection counts per gate_id."""
-    from sentinal_wiki_spider.spider.app_fingerprints import (
+    from sentinal_wiki_spider.forensics.app_fingerprints import (
         fingerprint_target,
         has_authentic_wiki_markers,
     )

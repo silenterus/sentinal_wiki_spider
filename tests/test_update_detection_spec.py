@@ -52,7 +52,6 @@ from sentinal_wiki_spider.forensics.structural_signals import (
     compute_volume_burst_v,
     parse_recent_changes_events,
 )
-from sentinal_wiki_spider.spider.wiki_fingerprinter import fingerprint_wiki_response
 from sentinal_wiki_spider.validation_models import (
     BrowserDOMVerdict,
     BrowserVerificationResult,
@@ -180,25 +179,6 @@ def test_change1_access_restriction_and_pass1_pass2_rollup(tmp_path: Path) -> No
     assert not g3_bot.passed and g3_bot.rejection_code == "G3_BOT_CHALLENGE_INTERSTITIAL"
     g3_login = check_g3_http_status_and_tombstone(http_status=200, raw_html=prowiki_login, page_url="https://pw.example/wiki.cgi")
     assert not g3_login.passed and g3_login.rejection_code == "G3_LOGIN_OR_PERMISSION_WALL"
-
-    # Pass 1 fingerprinter sets wiki_requires_login and suppresses open-write + hints
-    mw_login_html = (
-        '<!doctype html><html><head><title>Login required - PrivateWiki</title>'
-        '<meta name="generator" content="MediaWiki 1.41"></head>'
-        '<body><div id="mw-content-text"><h1>Login required</h1>'
-        "<p>You do not have permission to read this page. STATE5-XX POINTERFAST13</p>"
-        "</div></body></html>"
-    )
-    fp_login = fingerprint_wiki_response(
-        url="https://private.example/wiki/Main_Page",
-        http_status=200,
-        headers={"content-type": "text/html"},
-        body_text=mw_login_html,
-    )
-    assert fp_login.is_wiki is True
-    assert fp_login.pass1_status == "wiki_requires_login"
-    assert fp_login.has_open_write_surface is False
-    assert fp_login.pass1_matched_rules == []
 
     # Live Pass 2 against login-gated wiki -> pass2_status/ai_verdict == "requires_login"
     class _LoginWallHandler(BaseHTTPRequestHandler):
@@ -1472,8 +1452,8 @@ def test_stage4_pass_a2_rejected_candidate_cannot_bypass_pre_incident_guard() ->
     assert verified_dec == []
 
 
-def test_depth0_offhost_wayback_redirect_is_rejected_and_pass1_bg3_public_wiki(tmp_path: Path) -> None:
-    """Depth-0 off-host redirect (web.archive.org) is rejected in Pass 2; public root + login-gated RC stays public in Pass 1."""
+def test_depth0_offhost_wayback_redirect_is_rejected(tmp_path: Path) -> None:
+    """Depth-0 off-host redirect (web.archive.org) is rejected immediately in Pass 2 (0 pages persisted)."""
     import asyncio
 
     import httpx
@@ -1485,79 +1465,8 @@ def test_depth0_offhost_wayback_redirect_is_rejected_and_pass1_bg3_public_wiki(t
     )
     from sentinal_wiki_spider.db.engine import create_db_engine, get_session, init_db
     from sentinal_wiki_spider.db.repositories import WikiSpiderRepository
-    from sentinal_wiki_spider.spider.pass1_scanner import Pass1JobConfig, _probe_single_endpoint
-    from sentinal_wiki_spider.spider.ranges import SpiderEndpoint
 
-    # 1. Pass 1: bg3.wiki-style public landing + login-gated Special:RecentChanges stays wiki_confirmed
-    public_mw_html = (
-        "<!doctype html><html><head><title>BG3 Wiki</title>"
-        "<meta name='generator' content='MediaWiki 1.41.0'></head>"
-        "<body class='mediawiki'><div id='mw-content-text'><p>Baldur's Gate 3 open community wiki.</p>"
-        "<a href='/wiki/Special:RecentChanges'>Recent changes</a></div></body></html>"
-    )
-    login_rc_html = (
-        "<!doctype html><html><head><title>Login required - BG3 Wiki</title></head>"
-        "<body><h1>Login required</h1><p>You do not have permission to read this page.</p></body></html>"
-    )
-
-    class _Bg3StyleHandler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: object) -> None:
-            return None
-
-        def do_GET(self) -> None:
-            low = self.path.lower()
-            if "recentchanges" in low:
-                body = login_rc_html.encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            if low in ("/", ""):
-                body = public_mw_html.encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            self.send_response(404)
-            self.send_header("Content-Type", "text/plain")
-            self.end_headers()
-            self.wfile.write(b"Not Found")
-
-    srv, port = _start_local_server(_Bg3StyleHandler)
-    try:
-        async def _run_pass1() -> dict | None:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=3.0) as client:
-                ep = SpiderEndpoint(
-                    ip_address="127.0.0.1",
-                    port=port,
-                    scheme="http",
-                    hostname="127.0.0.1",
-                    seed_url=f"http://127.0.0.1:{port}/",
-                    cidr_subnet="127.0.0.0/8",
-                )
-                cfg = Pass1JobConfig(
-                    probe_wiki_paths=True,
-                    resolve_tls_and_rdns=False,
-                    allow_private_ips=True,
-                    verify_protocol_canary=False,
-                    reject_non_wiki_apps=True,
-                    connect_timeout_sec=3.0,
-                    read_timeout_sec=3.0,
-                )
-                return await _probe_single_endpoint(ep, client, cfg)
-
-        p1_res = asyncio.run(_run_pass1())
-        assert p1_res is not None
-        assert p1_res["is_wiki"] is True
-        assert p1_res["pass1_status"] == "wiki_confirmed"
-        assert p1_res.get("ai_verdict") != "requires_login"
-    finally:
-        srv.shutdown()
-        srv.server_close()
-
-    # 2. Pass 2: depth == 0 redirect to web.archive.org is rejected immediately (0 pages persisted)
+    # Pass 2: depth == 0 redirect to web.archive.org is rejected immediately (0 pages persisted)
     def _wayback_handler(request: httpx.Request) -> httpx.Response:
         if request.url.host == "mengelke.example":
             return httpx.Response(
@@ -2486,8 +2395,6 @@ def test_pass6_audit_regressions_block_text_unicode_formatter_scope_and_verifier
         verify_sig_dom_mutation_script_injection,
     )
     from sentinal_wiki_spider.forensics.structural_signals import parse_recent_changes_events
-    from sentinal_wiki_spider.spider.pass1_scanner import Pass1JobConfig, _probe_single_endpoint
-    from sentinal_wiki_spider.spider.ranges import SpiderEndpoint
     from sentinal_wiki_spider.validation_models import (
         DecodedPayloadRecord,
         ExportedFindingRecord,
@@ -2785,85 +2692,11 @@ def test_pass6_audit_regressions_block_text_unicode_formatter_scope_and_verifier
     finally:
         eng.dispose()
 
-    # 8. Pass 1: login-walled root + PUBLIC RecentChanges rescues wiki to wiki_confirmed
-    walled_root_html = (
-        "<!doctype html><html><head><title>Login required - HybridWiki</title>"
-        "<meta name='generator' content='MediaWiki 1.42.0'></head>"
-        "<body><h1>Login required</h1><p>Please log in to view the main page.</p>"
-        "<form method='post' action='/login'><input type='password' name='wpPassword'></form></body></html>"
-    )
-    public_rc_html = (
-        "<!doctype html><html><head><title>Recent changes - HybridWiki</title>"
-        "<meta name='generator' content='MediaWiki 1.42.0'></head>"
-        "<body class='mediawiki'><div id='mw-content-text'><p>Public recent changes feed.</p></div></body></html>"
-    )
 
-    class _HybridLoginRootPublicRcHandler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: object) -> None:
-            return None
-
-        def do_GET(self) -> None:
-            low = self.path.lower()
-            if "recentchanges" in low:
-                body = public_rc_html.encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            if low in ("/", ""):
-                body = walled_root_html.encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            self.send_response(404)
-            self.send_header("Content-Type", "text/plain")
-            self.end_headers()
-            self.wfile.write(b"Not Found")
-
-    srv, port = _start_local_server(_HybridLoginRootPublicRcHandler)
-    try:
-        async def _run_p1_hybrid() -> dict | None:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=3.0) as client:
-                ep = SpiderEndpoint(
-                    ip_address="127.0.0.1",
-                    port=port,
-                    scheme="http",
-                    hostname="127.0.0.1",
-                    seed_url=f"http://127.0.0.1:{port}/",
-                    cidr_subnet="127.0.0.0/8",
-                )
-                cfg = Pass1JobConfig(
-                    probe_wiki_paths=True,
-                    resolve_tls_and_rdns=False,
-                    allow_private_ips=True,
-                    verify_protocol_canary=False,
-                    reject_non_wiki_apps=True,
-                    connect_timeout_sec=3.0,
-                    read_timeout_sec=3.0,
-                )
-                return await _probe_single_endpoint(ep, client, cfg)
-
-        p1_hybrid = asyncio.run(_run_p1_hybrid())
-        assert p1_hybrid is not None
-        assert p1_hybrid["is_wiki"] is True
-        assert p1_hybrid["pass1_status"] == "wiki_confirmed"
-        assert p1_hybrid.get("ai_verdict") != "requires_login"
-    finally:
-        srv.shutdown()
-        srv.server_close()
-
-
-def test_pass7_subpath_cluster_tcp_retry_pass_a2_daily_burst_and_ui_report(tmp_path: Path) -> None:
-    """Pass 7: Double-slash subwiki scoping, same-IP-cluster redirect, seed TCP retry, Pass A2, Signal V daily burst, UI/HTML KPIs."""
-    import asyncio
+def test_pass7_subpath_cluster_pass_a2_daily_burst_and_ui_report(tmp_path: Path) -> None:
+    """Pass 7: Double-slash subwiki scoping, same-IP-cluster redirect, Pass A2, Signal V daily burst, UI/HTML KPIs."""
     from datetime import UTC, datetime, timedelta
-    from http.server import BaseHTTPRequestHandler
     from pathlib import Path as _Path
-
-    import httpx
 
     from sentinal_wiki_spider.crawler.frontier import (
         HostRateLimiter,
@@ -2876,8 +2709,6 @@ def test_pass7_subpath_cluster_tcp_retry_pass_a2_daily_burst_and_ui_report(tmp_p
         StructuralEditEvent,
         compute_volume_burst_v,
     )
-    from sentinal_wiki_spider.spider.pass1_scanner import Pass1JobConfig, _probe_single_endpoint
-    from sentinal_wiki_spider.spider.ranges import SpiderEndpoint
 
     # 1. Double-slash subpath normalization (target #5: research.iac.es/sieinvens//siepedia/pmwiki.php)
     assert _extract_subwiki_path_prefix("/sieinvens//siepedia/pmwiki.php") == "/sieinvens/siepedia/"
@@ -2929,70 +2760,6 @@ def test_pass7_subpath_cluster_tcp_retry_pass_a2_daily_burst_and_ui_report(tmp_p
     )
     assert q_cluster.is_in_scope("https://www.wikiservice.at/dse/wiki.cgi?action=rc") is True
     assert q_cluster.is_in_scope("https://www.wikiservice.at/gruender/wiki.cgi") is False
-
-    # 3. Pass 1 explicit seed_url retries transient TCP connect failure once & uses elevated timeout
-    wiki_ok_html = (
-        "<!doctype html><html><head><title>Main.HomePage - PmWiki</title>"
-        "<meta name='generator' content='PmWiki'></head>"
-        "<body><div id='wikitext'><p>Welcome to PmWiki</p>"
-        "<a href='/pmwiki.php?n=Main.RecentChanges'>RecentChanges</a></div></body></html>"
-    )
-
-    class _SimplePmWikiHandler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: object) -> None:
-            return None
-
-        def do_GET(self) -> None:
-            body = wiki_ok_html.encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(body)
-
-    srv, port = _start_local_server(_SimplePmWikiHandler)
-    try:
-        orig_open_conn = asyncio.open_connection
-        attempts = {"count": 0}
-
-        async def _flaky_open_conn(host: str, p: int, *args: object, **kwargs: object):
-            attempts["count"] += 1
-            if attempts["count"] == 1:
-                raise TimeoutError("simulated transient SYN timeout")
-            return await orig_open_conn(host, p, *args, **kwargs)
-
-        async def _run_flaky_seed() -> dict | None:
-            asyncio.open_connection = _flaky_open_conn  # type: ignore[assignment]
-            try:
-                async with httpx.AsyncClient(follow_redirects=True, timeout=3.0) as client:
-                    ep = SpiderEndpoint(
-                        ip_address="127.0.0.1",
-                        port=port,
-                        scheme="http",
-                        hostname="127.0.0.1",
-                        seed_url=f"http://127.0.0.1:{port}/pmwiki.php",
-                        cidr_subnet="127.0.0.0/8",
-                    )
-                    cfg = Pass1JobConfig(
-                        probe_wiki_paths=False,
-                        resolve_tls_and_rdns=False,
-                        allow_private_ips=True,
-                        verify_protocol_canary=False,
-                        reject_non_wiki_apps=True,
-                        connect_timeout_sec=2.0,
-                        read_timeout_sec=3.0,
-                    )
-                    return await _probe_single_endpoint(ep, client, cfg)
-            finally:
-                asyncio.open_connection = orig_open_conn  # type: ignore[assignment]
-
-        p1_retry = asyncio.run(_run_flaky_seed())
-        assert attempts["count"] == 2
-        assert p1_retry is not None
-        assert p1_retry["is_wiki"] is True
-        assert p1_retry["pass1_status"] == "wiki_confirmed"
-    finally:
-        srv.shutdown()
-        srv.server_close()
 
     # 4. evaluate_signatures(..., verify_semantics=True) runs Pass A2 re-verification
     # Bogus `=== BEGIN ===` triggers L0 SIG_DELIMITER_ENVELOPE (fails Pass A1) and MUST NOT

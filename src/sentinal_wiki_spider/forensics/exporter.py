@@ -9,10 +9,11 @@ import json
 import re
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from pathlib import PureWindowsPath
 from typing import Any
-from urllib.parse import urlsplit
 
 from sentinal_wiki_spider import __version__
+from sentinal_wiki_spider.crawler.frontier import safe_urlsplit as urlsplit
 from sentinal_wiki_spider.forensics.noise_gates import is_url_unquote_only_chain
 from sentinal_wiki_spider.forensics.signatures import SIGNATURE_RULES
 
@@ -621,6 +622,18 @@ def _sort_curated_records(records: Sequence[dict[str, Any]], sort_by: str) -> li
     return items
 
 
+_WINDOWS_RESERVED_SLUGS = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
 def wiki_export_slug(wiki_url: str, wiki_id: int | None = None) -> str:
     """Create a filesystem-safe slug for a wiki target URL (e.g. `theglowupnutrition_com_pmwiki_php`)."""
     sp = urlsplit(str(wiki_url or "").strip())
@@ -628,7 +641,11 @@ def wiki_export_slug(wiki_url: str, wiki_id: int | None = None) -> str:
     slug = re.sub(r"[^A-Za-z0-9]+", "_", raw).strip("_").lower()
     if not slug:
         slug = f"wiki_{wiki_id or 'unknown'}"
-    return slug[:80]
+    slug = slug[:80].rstrip("_.")
+    stem = slug.split(".", 1)[0].rstrip(" ").upper()
+    if not slug or stem in _WINDOWS_RESERVED_SLUGS or PureWindowsPath(slug).is_reserved():
+        slug = f"wiki_{slug or (wiki_id or 'unknown')}"[:80].rstrip("_.")
+    return slug or "wiki"
 
 
 def _group_curated_pairs(

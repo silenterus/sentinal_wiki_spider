@@ -37,11 +37,6 @@ from sentinal_wiki_spider.forensics.portrait_summarizer import (
     generate_validated_portrait,
 )
 from sentinal_wiki_spider.forensics.signatures import evaluate_signatures
-from sentinal_wiki_spider.spider.pass1_scanner import _is_valid_wiki_probe_response
-from sentinal_wiki_spider.spider.wiki_fingerprinter import (
-    fingerprint_wiki_response,
-    strip_self_echoed_probe_tokens,
-)
 
 
 @pytest.fixture()
@@ -268,67 +263,8 @@ def test_pass2_hybrid_engine_activates_selenium_for_api_carrier_and_article_rend
             assert Path(carrier_pages[0]["screenshot_full_path"]).is_file()
 
 
-def test_pass1_meta_js_login_redirect_and_form_self_echo_rejection() -> None:
-    """Verify Section 5.1 meta refresh, JS location redirect, and form-action self-echo rejection."""
-    meta_resp = httpx.Response(
-        200,
-        request=httpx.Request("GET", "https://panel.example/wiki.cgi?action=rc"),
-        text=(
-            '<html><head><meta http-equiv="refresh" content="0;url=/login_up.php?next=/wiki.cgi?action=rc">'
-            "</head><body>Redirecting to login... wiki.cgi?action=rc</body></html>"
-        ),
-        headers={"content-type": "text/html"},
-    )
-    assert (
-        _is_valid_wiki_probe_response(
-            "/wiki.cgi?action=rc",
-            meta_resp,
-            root_status=200,
-            root_is_wiki=False,
-            root_body_norm="root",
-        )
-        is False
-    )
-
-    js_resp = httpx.Response(
-        200,
-        request=httpx.Request("GET", "https://mail.example/index.php?title=Special:RecentChanges"),
-        text=(
-            "<html><head><title>Portal</title></head><body>"
-            "<script>window.location.href = '/owa/auth/logon.aspx?url=/index.php?title=Special:RecentChanges';</script>"
-            "</body></html>"
-        ),
-        headers={"content-type": "text/html"},
-    )
-    assert (
-        _is_valid_wiki_probe_response(
-            "/index.php?title=Special:RecentChanges",
-            js_resp,
-            root_status=200,
-            root_is_wiki=False,
-            root_body_norm="root",
-        )
-        is False
-    )
-
-    echo_html = (
-        '<html><head><title>Portal</title></head><body>'
-        '<form action="/wiki.cgi?action=rc"><input name="q"></form>'
-        "<p>Path /wiki.cgi?action=rc and Special%253ARecentChanges not found.</p>"
-        "</body></html>"
-    )
-    stripped = strip_self_echoed_probe_tokens(
-        echo_html,
-        subpath="/wiki.cgi?action=rc",
-        final_url="https://portal.example/wiki.cgi?action=rc",
-        strip_probe_fragments=True,
-    )
-    assert "wiki.cgi?action=rc" not in stripped
-    assert "Special%253ARecentChanges" not in stripped
-
-
-def test_inline_stage4_signature_hook_and_clean_pass1_hints() -> None:
-    """Verify evaluate_signatures(..., verify_semantics=True) and clean Pass 1 hint isolation."""
+def test_inline_stage4_signature_hook() -> None:
+    """Verify evaluate_signatures(..., verify_semantics=True) semantic gating in Pass 2."""
     fp_hits = evaluate_signatures(
         "Our storefront offers a round dining table with canonical seed oil and twin lamps.",
         url="https://shop.example/page",
@@ -343,27 +279,6 @@ def test_inline_stage4_signature_hook_and_clean_pass1_hints() -> None:
     )
     burst = [h for h in tp_hits if h.rule_id == "SIG_COLLUSION_VOCAB_BURST"]
     assert burst and burst[0].evidence_metadata["semantic_status"] == "SEMANTIC_MATCH"
-
-    # Clean MediaWiki page with <link rel="canonical"> + JSON-LD datePublished should have 0 Pass 1 hint matches
-    clean_mw_html = (
-        '<!doctype html><html><head><title>CleanWiki</title>'
-        '<meta name="generator" content="MediaWiki 1.42">'
-        '<link rel="canonical" href="https://cleanwiki.example/wiki/Main_Page">'
-        '<script type="application/ld+json">{"datePublished":"2024-03-11"}</script>'
-        "</head><body>"
-        '<div id="mw-content-text"><div class="mw-parser-output">'
-        "<p>Welcome to CleanWiki. Browse our round table directory.</p>"
-        "</div></div></body></html>"
-    )
-    fp = fingerprint_wiki_response(
-        url="https://cleanwiki.example/wiki/Main_Page",
-        http_status=200,
-        headers={"content-type": "text/html"},
-        body_text=clean_mw_html,
-    )
-    assert fp.is_wiki is True
-    assert fp.pass1_matched_rules == []
-    assert fp.pass1_ai_hint_score == 0.0
 
 
 def test_portrait_summarizer_corpus_correlation_and_exporter_defaults(isolated_env) -> None:
@@ -548,12 +463,11 @@ def test_mutation_probe_wiki_script_requirement_api_inspect_html_and_cli_flags(i
         assert "SIG_STATE5_SIGNAL_TOKEN" in rule_ids
         assert "SIG_WALL_VS_TASK_CLOCK_DRIFT" not in rule_ids
 
-    # CLI flags parity check
+    # CLI flags parity check (Pass 2 standalone CLI)
     runner = CliRunner()
-    res_p1 = runner.invoke(cli_app, ["pass1", "--help"])
-    assert res_p1.exit_code == 0
-    assert "--verify-canary" in res_p1.output
-    assert "--reject-non-wiki" in res_p1.output
+    res_crawl = runner.invoke(cli_app, ["crawl", "--help"])
+    assert res_crawl.exit_code == 0
+    assert "hybrid" in res_crawl.output
 
     res_p2 = runner.invoke(cli_app, ["pass2", "--help"])
     assert res_p2.exit_code == 0
@@ -610,53 +524,13 @@ def test_webdriver_manager_fallback_for_chrome_and_edge(monkeypatch: pytest.Monk
     assert len(edge_calls) == 2
 
 
-def test_pass1_http300_oauth_rejection_and_stage2_cached_response_reuse() -> None:
-    """Verify HTTP 300 & OAuth redirects are rejected in Pass 1 and Stage 2 reuses Step 4 cached responses."""
+def test_stage2_cached_response_reuse_in_pass2_verifier() -> None:
+    """Verify internalized Pass 2 Stage 2 AsyncWikiProtocolVerifier reuses cached api.php responses."""
     import asyncio
 
-    from sentinal_wiki_spider.spider.protocol_verifier import AsyncWikiProtocolVerifier
+    from sentinal_wiki_spider.forensics.protocol_verifier import AsyncWikiProtocolVerifier
     from sentinal_wiki_spider.validation_models import ProtocolVerdict
 
-    # 1. HTTP 300 Multiple Choices rejected
-    resp_300 = httpx.Response(
-        300,
-        request=httpx.Request("GET", "https://ard.example/wiki/Special:RecentChanges"),
-        text="<html><head><title>300 Multiple Choices</title></head><body>UseModWiki</body></html>",
-        headers={"content-type": "text/html"},
-    )
-    assert (
-        _is_valid_wiki_probe_response(
-            "/wiki/Special:RecentChanges",
-            resp_300,
-            root_status=200,
-            root_is_wiki=False,
-            root_body_norm="root",
-        )
-        is False
-    )
-
-    # 2. OAuth redirect rejected
-    resp_oauth = httpx.Response(
-        200,
-        request=httpx.Request(
-            "GET",
-            "https://accounts.google.com/o/oauth2/auth?redirect_uri=https://corp.example/wiki.cgi?action=rc",
-        ),
-        text="<html><body>Sign in with Google wiki.cgi?action=rc</body></html>",
-        headers={"content-type": "text/html"},
-    )
-    assert (
-        _is_valid_wiki_probe_response(
-            "/wiki.cgi?action=rc",
-            resp_oauth,
-            root_status=200,
-            root_is_wiki=False,
-            root_body_norm="root",
-        )
-        is False
-    )
-
-    # 3. Stage 2 protocol verifier reuses Step 4 cached api.php response without duplicate GET
     live_gets: list[str] = []
 
     async def _fake_get(url: str) -> httpx.Response | None:
@@ -1186,7 +1060,7 @@ def test_pass2_direct_seed_gate_g5_and_g7_not_bypassed_by_url_engine_hint(isolat
 
 def test_pass2_gate_g3_on_api_php_404_and_moinmoin_infolink_marker(isolated_env) -> None:
     """Verify Gate G3 catches HTTP 404 on api.php/raw=1 endpoints and MoinMoin id='page'+action=infolink marker."""
-    from sentinal_wiki_spider.spider.app_fingerprints import has_authentic_wiki_markers
+    from sentinal_wiki_spider.forensics.app_fingerprints import has_authentic_wiki_markers
 
     eng, _ = isolated_env
 

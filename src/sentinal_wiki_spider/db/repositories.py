@@ -1,18 +1,14 @@
-"""Typed CRUD, Chronological Diff Retrieval, Rollup Aggregation & Forensic Queries."""
+"""Typed CRUD, Chronological Diff Retrieval, Rollup Aggregation & Forensic Queries (Pass 2)."""
 
 from __future__ import annotations
 
-import hashlib
-import ipaddress
-import sys
-import zlib
-from array import array
-from collections import Counter, OrderedDict
-from collections.abc import Sequence
+import copy
+from collections import Counter
+from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, TypeVar
 
-from sqlalchemy import case, delete, desc, func, or_, select
+from sqlalchemy import case, desc, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from sentinal_wiki_spider.db.models import (
@@ -20,9 +16,6 @@ from sentinal_wiki_spider.db.models import (
     CuratedResultItem,
     DecodedPayload,
     ExtractedWikiPost,
-    Pass1Job,
-    Pass1ProcessedEndpoint,
-    Pass1ProcessedIpv4Block,
     Pass2CrawlJob,
     RedactionAudit,
     WikiFinding,
@@ -43,6 +36,40 @@ from sentinal_wiki_spider.forensics.structural_signals import (
     StructuralEditEvent,
     analyze_wiki_structural_signals,
 )
+from sentinal_wiki_spider.handoff_models import DiscoveredWikiTargetRecord
+
+_SQLITE_IN_CHUNK_SIZE = 500
+_PASS2_PRESERVED_STATUSES = frozenset(
+    {"completed", "rejected_catchall", "requires_login", "bot_challenged", "clustered_alias"}
+)
+_PASS2_PROTO_PRESERVED_KEYS = (
+    "structural_signals",
+    "canonical_cluster_target_id",
+    "canonical_cluster_url",
+    "cluster_failover_from_id",
+)
+_T = TypeVar("_T")
+
+
+def _chunked(items: Sequence[_T], size: int = _SQLITE_IN_CHUNK_SIZE) -> Iterator[Sequence[_T]]:
+    for idx in range(0, len(items), size):
+        yield items[idx : idx + size]
+
+
+def _parse_iso_datetime(value: str | datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return ensure_tz(value)
+    raw = str(value).strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        return ensure_tz(datetime.fromisoformat(raw))
+    except ValueError:
+        return None
 
 # High-specificity anchor rules capable of confirming an AI swarm on their own
 # when verified as VERIFIED_TRUE_POSITIVE with confidence >= 0.80 (Change 7 §8.2).
@@ -92,356 +119,42 @@ def ensure_tz(dt: datetime) -> datetime:
     return dt.astimezone(UTC)
 
 
-def serialize_pass1_job(job: Pass1Job) -> dict[str, Any]:
-    return {
-        "id": job.id,
-        "name": job.name,
-        "status": job.status,
-        "target_ranges": job.target_ranges_json or [],
-        "ports": job.ports_json or [],
-        "config": job.config_json or {},
-        "total_endpoints_planned": int(job.total_endpoints_planned or 0),
-        "endpoints_probed": int(job.endpoints_probed or 0),
-        "endpoints_skipped": int(job.endpoints_skipped or 0),
-        "resume_cursor": int(job.resume_cursor or 0),
-        "completed_ahead_count": len(job.completed_ahead_json or []),
-        "resumable": job.status in ("stopped", "paused", "failed"),
-        "live_hosts_found": int(job.live_hosts_found or 0),
-        "wikis_confirmed": int(job.wikis_confirmed or 0),
-        "auto_pass2": job.auto_pass2,
-        "promoted_pass2_job_id": job.promoted_pass2_job_id,
-        "last_checkpoint_at": job.last_checkpoint_at.isoformat() if job.last_checkpoint_at else None,
-        "started_at": job.started_at.isoformat() if job.started_at else None,
-        "finished_at": job.finished_at.isoformat() if job.finished_at else None,
-    }
-
-
-def _decode_v4_hosts(encoding: str, payload: bytes) -> set[int]:
-    if not payload:
-        return set()
-    if encoding == "u16":
-        arr = array("H")
-        arr.frombytes(payload)
-        if sys.byteorder != "little":
-            arr.byteswap()
-        return set(arr)
-    if encoding == "bitset_zlib":
-        raw = zlib.decompress(payload)
-        hosts: set[int] = set()
-        for byte_idx, byte_val in enumerate(raw):
-            if byte_val:
-                base = byte_idx << 3
-                for bit in range(8):
-                    if byte_val & (1 << bit):
-                        hosts.add(base | bit)
-        return hosts
-    return set()
-
-
-def _encode_v4_hosts(hosts: set[int]) -> tuple[str, bytes]:
-    if len(hosts) < 2048:
-        arr = array("H", sorted(hosts))
-        if sys.byteorder != "little":
-            arr.byteswap()
-        return "u16", arr.tobytes()
-    buf = bytearray(8192)
-    for h in hosts:
-        buf[h >> 3] |= 1 << (h & 7)
-    return "bitset_zlib", zlib.compress(bytes(buf), level=1)
-
-
-def endpoint_tracking_key(ep: Any) -> str:
-    """Return deterministic tracking key distinguishing explicit URLs, hostnames, and IP:port."""
-    seed_url = getattr(ep, "seed_url", None)
-    if seed_url:
-        return f"url:{seed_url}"
-    ip_address = str(getattr(ep, "ip_address", "") or "").strip()
-    hostname = str(getattr(ep, "hostname", "") or "").lower().strip()
-    port = int(getattr(ep, "port", 80) or 80)
-    if ip_address and not hostname:
-        if ":" in ip_address and not ip_address.startswith("["):
-            return f"ip:[{ip_address}]:{port}"
-        return f"ip:{ip_address}:{port}"
-    if hostname:
-        return f"host:{hostname}:{port}"
-    return f"raw:{getattr(ep, 'candidate_url', '')}"
-
-
-def classify_endpoint_for_tracking(ep: Any) -> tuple[str, tuple[int, int, int] | None]:
-    """Return `(endpoint_key, (port, prefix16, host16) | None)` for compact IPv4 vs general storage."""
-    key = endpoint_tracking_key(ep)
-    seed_url = getattr(ep, "seed_url", None)
-    hostname = str(getattr(ep, "hostname", "") or "").strip()
-    ip_address = str(getattr(ep, "ip_address", "") or "").strip().strip("[]")
-    if not seed_url and not hostname and ip_address:
-        try:
-            ip_obj = ipaddress.ip_address(ip_address)
-            if isinstance(ip_obj, ipaddress.IPv4Address):
-                ip_int = int(ip_obj)
-                port = int(getattr(ep, "port", 80) or 80)
-                return key, (port, (ip_int >> 16) & 0xFFFF, ip_int & 0xFFFF)
-        except ValueError:
-            pass
-    return key, None
-
-
-class Pass1ProcessedTracker:
-    """LRU-cached, DB-backed tracker for Pass 1 processed IP:port & URL/host endpoints."""
-
-    def __init__(
-        self,
-        session: Session,
-        *,
-        max_v4_cache: int = 8192,
-        max_non_v4_cache: int = 32768,
-    ) -> None:
-        self.session = session
-        self._max_v4_cache = max(64, int(max_v4_cache))
-        self._max_non_v4_cache = max(128, int(max_non_v4_cache))
-        self._known_v4_ports: set[int] = set(
-            int(p) for p in session.scalars(select(Pass1ProcessedIpv4Block.port).distinct()).all()
-        )
-        self._non_v4_count: int = int(
-            session.scalar(
-                select(func.count(Pass1ProcessedEndpoint.id)).where(
-                    Pass1ProcessedEndpoint.was_alive.is_(True)
-                )
-            )
-            or 0
-        )
-        self._v4_cache: OrderedDict[tuple[int, int], set[int]] = OrderedDict()
-        self._non_v4_cache: OrderedDict[str, bool] = OrderedDict()
-        self._pending_v4: dict[tuple[int, int], set[int]] = {}
-        self._pending_non_v4: dict[str, dict[str, Any]] = {}
-
-    def _cache_get_v4(self, block_key: tuple[int, int]) -> set[int] | None:
-        val = self._v4_cache.get(block_key)
-        if val is not None:
-            self._v4_cache.move_to_end(block_key)
-        return val
-
-    def _cache_put_v4(self, block_key: tuple[int, int], hosts: set[int]) -> None:
-        self._v4_cache[block_key] = hosts
-        self._v4_cache.move_to_end(block_key)
-        while len(self._v4_cache) > self._max_v4_cache:
-            self._v4_cache.popitem(last=False)
-
-    def _cache_put_non_v4(self, key: str, present: bool) -> None:
-        self._non_v4_cache[key] = present
-        self._non_v4_cache.move_to_end(key)
-        while len(self._non_v4_cache) > self._max_non_v4_cache:
-            self._non_v4_cache.popitem(last=False)
-
-    def is_processed(self, ep: Any) -> bool:
-        key, v4_parts = classify_endpoint_for_tracking(ep)
-        if v4_parts is not None:
-            port, p16, h16 = v4_parts
-            bkey = (port, p16)
-            pend = self._pending_v4.get(bkey)
-            if pend is not None and h16 in pend:
-                return True
-            if port not in self._known_v4_ports:
-                return False
-            cached = self._cache_get_v4(bkey)
-            if cached is None:
-                row = self.session.scalar(
-                    select(Pass1ProcessedIpv4Block).where(
-                        Pass1ProcessedIpv4Block.port == port,
-                        Pass1ProcessedIpv4Block.prefix16 == p16,
-                    )
-                )
-                cached = _decode_v4_hosts(row.encoding, row.payload) if row is not None else set()
-                self._cache_put_v4(bkey, cached)
-            return h16 in cached
-
-        if key in self._pending_non_v4:
-            return bool(self._pending_non_v4[key].get("was_alive"))
-        if self._non_v4_count == 0:
-            return False
-        if key in self._non_v4_cache:
-            self._non_v4_cache.move_to_end(key)
-            return self._non_v4_cache[key]
-        ep_hash = hashlib.sha256(key.encode("utf-8", errors="ignore")).hexdigest()
-        exists = (
-            self.session.scalar(
-                select(Pass1ProcessedEndpoint.id)
-                .where(
-                    Pass1ProcessedEndpoint.endpoint_hash == ep_hash,
-                    Pass1ProcessedEndpoint.was_alive.is_(True),
-                )
-                .limit(1)
-            )
-            is not None
-        )
-        self._cache_put_non_v4(key, exists)
-        return exists
-
-    def record_completed(
-        self,
-        ep: Any,
-        *,
-        was_alive: bool = False,
-        is_wiki: bool = False,
-        job_id: int | None = None,
-    ) -> None:
-        key, v4_parts = classify_endpoint_for_tracking(ep)
-        if v4_parts is not None:
-            port, p16, h16 = v4_parts
-            bkey = (port, p16)
-            self._pending_v4.setdefault(bkey, set()).add(h16)
-            self._known_v4_ports.add(port)
-            cached = self._cache_get_v4(bkey)
-            if cached is not None:
-                cached.add(h16)
-            return
-
-        if not was_alive:
-            # Never lock out failed/unreachable seed URLs or hostnames across future runs
-            return
-
-        ep_hash = hashlib.sha256(key.encode("utf-8", errors="ignore")).hexdigest()
-        self._pending_non_v4[key] = {
-            "endpoint_hash": ep_hash,
-            "endpoint_key": key[:2048],
-            "ip_address": str(getattr(ep, "ip_address", "") or "")[:64],
-            "port": int(getattr(ep, "port", 80) or 80),
-            "hostname": str(getattr(ep, "hostname", "") or "").lower()[:255],
-            "seed_url": str(ep.seed_url)[:2048] if getattr(ep, "seed_url", None) else None,
-            "last_pass1_job_id": job_id,
-            "was_alive": bool(was_alive),
-            "is_wiki": bool(is_wiki),
-        }
-        self._cache_put_non_v4(key, True)
-        self._non_v4_count += 1
-
-    def has_pending(self) -> bool:
-        return bool(self._pending_v4 or self._pending_non_v4)
-
-    def flush(self) -> None:
-        if not self._pending_v4 and not self._pending_non_v4:
-            return
-        now_ts = datetime.now(UTC)
-
-        if self._pending_v4:
-            by_port: dict[int, list[int]] = {}
-            for port, p16 in self._pending_v4:
-                by_port.setdefault(port, []).append(p16)
-            for port, prefixes in by_port.items():
-                for i in range(0, len(prefixes), 250):
-                    chunk = prefixes[i : i + 250]
-                    existing_rows = {
-                        row.prefix16: row
-                        for row in self.session.scalars(
-                            select(Pass1ProcessedIpv4Block).where(
-                                Pass1ProcessedIpv4Block.port == port,
-                                Pass1ProcessedIpv4Block.prefix16.in_(chunk),
-                            )
-                        ).all()
-                    }
-                    for p16 in chunk:
-                        new_hosts = self._pending_v4[(port, p16)]
-                        row = existing_rows.get(p16)
-                        if row is None:
-                            merged = set(new_hosts)
-                            enc, blob = _encode_v4_hosts(merged)
-                            self.session.add(
-                                Pass1ProcessedIpv4Block(
-                                    port=port,
-                                    prefix16=p16,
-                                    endpoint_count=len(merged),
-                                    encoding=enc,
-                                    payload=blob,
-                                    updated_at=now_ts,
-                                )
-                            )
-                        else:
-                            merged = _decode_v4_hosts(row.encoding, row.payload)
-                            before_len = len(merged)
-                            merged.update(new_hosts)
-                            if len(merged) != before_len:
-                                enc, blob = _encode_v4_hosts(merged)
-                                row.endpoint_count = len(merged)
-                                row.encoding = enc
-                                row.payload = blob
-                                row.updated_at = now_ts
-                        self._cache_put_v4((port, p16), merged)
-
-        if self._pending_non_v4:
-            items = list(self._pending_non_v4.values())
-            for i in range(0, len(items), 200):
-                chunk = items[i : i + 200]
-                hashes = [it["endpoint_hash"] for it in chunk]
-                existing_by_hash = {
-                    row.endpoint_hash: row
-                    for row in self.session.scalars(
-                        select(Pass1ProcessedEndpoint).where(
-                            Pass1ProcessedEndpoint.endpoint_hash.in_(hashes)
-                        )
-                    ).all()
-                }
-                for it in chunk:
-                    row = existing_by_hash.get(it["endpoint_hash"])
-                    if row is None:
-                        self.session.add(
-                            Pass1ProcessedEndpoint(
-                                endpoint_hash=it["endpoint_hash"],
-                                endpoint_key=it["endpoint_key"],
-                                ip_address=it["ip_address"],
-                                port=it["port"],
-                                hostname=it["hostname"],
-                                seed_url=it["seed_url"],
-                                last_pass1_job_id=it["last_pass1_job_id"],
-                                was_alive=it["was_alive"],
-                                is_wiki=it["is_wiki"],
-                                processed_at=now_ts,
-                            )
-                        )
-                    else:
-                        if it["last_pass1_job_id"] is not None:
-                            row.last_pass1_job_id = it["last_pass1_job_id"]
-                        row.was_alive = bool(it["was_alive"])
-                        row.is_wiki = bool(it["is_wiki"])
-                        row.processed_at = now_ts
-
-        self.session.flush()
-        self._pending_v4.clear()
-        self._pending_non_v4.clear()
-
-
 def serialize_pass2_job(job: Pass2CrawlJob) -> dict[str, Any]:
     return {
         "id": job.id,
         "name": job.name,
         "status": job.status,
         "source_pass1_job_id": job.source_pass1_job_id,
-        "wiki_target_ids": job.wiki_target_ids_json or [],
-        "seed_urls": job.seed_urls_json or [],
-        "crawl_config": job.crawl_config_json or {},
+        "wiki_target_ids": list(job.wiki_target_ids_json or []),
+        "seed_urls": list(job.seed_urls_json or []),
+        "crawl_config": copy.deepcopy(dict(job.crawl_config_json or {})),
         "pages_crawled": job.pages_crawled,
         "revisions_extracted": job.revisions_extracted,
         "findings_count": job.findings_count,
         "rejected_findings_count": int(job.rejected_findings_count or 0),
-        "gate_rejection_counts": job.gate_rejection_counts_json or {},
+        "gate_rejection_counts": dict(job.gate_rejection_counts_json or {}),
         "browser_engine": job.browser_engine or "selenium",
         "wikis_with_ai_count": job.wikis_with_ai_count,
-        "started_at": job.started_at.isoformat() if job.started_at else None,
-        "finished_at": job.finished_at.isoformat() if job.finished_at else None,
+        "started_at": ensure_tz(job.started_at).isoformat() if job.started_at else None,
+        "finished_at": ensure_tz(job.finished_at).isoformat() if job.finished_at else None,
     }
 
 
 def serialize_wiki_target(w: WikiTarget) -> dict[str, Any]:
+    proto_details = copy.deepcopy(dict(w.protocol_details_json or {}))
     return {
         "id": w.id,
         "pass1_job_id": w.pass1_job_id,
+        "source_pass1_target_id": w.source_pass1_target_id,
         "ip_address": w.ip_address,
         "cidr_subnet": w.cidr_subnet,
         "port": w.port,
         "scheme": w.scheme,
         "hostname": w.hostname,
         "candidate_url": w.candidate_url,
-        "discovered_urls": w.discovered_urls_json or [],
+        "discovered_urls": list(w.discovered_urls_json or []),
         "tls_subject_cn": w.tls_subject_cn,
-        "tls_san_dns": w.tls_san_dns_json or [],
+        "tls_san_dns": list(w.tls_san_dns_json or []),
         "reverse_dns": w.reverse_dns,
         "http_status": w.http_status,
         "server_header": w.server_header,
@@ -457,22 +170,22 @@ def serialize_wiki_target(w: WikiTarget) -> dict[str, Any]:
         "detected_app_version": w.detected_app_version,
         "protocol_verdict": w.protocol_verdict or "UNVERIFIED",
         "protocol_score": round(float(w.protocol_score if w.protocol_score is not None else 0.5), 4),
-        "protocol_details": w.protocol_details_json or {},
-        "structural_signals": (w.protocol_details_json or {}).get("structural_signals"),
+        "protocol_details": proto_details,
+        "structural_signals": proto_details.get("structural_signals"),
         "landing_screenshot_path": w.landing_screenshot_path,
         "rejection_summary": w.rejection_summary or "",
-        "gate_rejection_counts": w.gate_rejection_counts_json or {},
+        "gate_rejection_counts": dict(w.gate_rejection_counts_json or {}),
         "page_title": w.page_title,
         "has_open_write_surface": w.has_open_write_surface,
         "is_get_mutation_candidate": w.is_get_mutation_candidate,
         "recent_changes_url": w.recent_changes_url,
         "page_index_url": w.page_index_url,
         "api_endpoint_url": w.api_endpoint_url,
-        "probe_paths_hit": w.probe_paths_hit_json or [],
+        "probe_paths_hit": list(w.probe_paths_hit_json or []),
         "pass1_ai_hint_score": round(float(w.pass1_ai_hint_score or 0.0), 4),
-        "pass1_matched_rules": w.pass1_matched_rules_json or [],
+        "pass1_matched_rules": list(w.pass1_matched_rules_json or []),
         "response_snippet_redacted": w.response_snippet_redacted,
-        "last_probed_at": w.last_probed_at.isoformat() if w.last_probed_at else None,
+        "last_probed_at": ensure_tz(w.last_probed_at).isoformat() if w.last_probed_at else None,
         "pass2_job_id": w.pass2_job_id,
         "pass2_status": w.pass2_status,
         "ai_verdict": w.ai_verdict,
@@ -482,9 +195,9 @@ def serialize_wiki_target(w: WikiTarget) -> dict[str, Any]:
         "revisions_analyzed_count": w.revisions_analyzed_count,
         "findings_count": w.findings_count,
         "agent_handles_count": w.agent_handles_count,
-        "pass2_matched_rules": w.pass2_matched_rules_json or [],
-        "last_crawled_at": w.last_crawled_at.isoformat() if w.last_crawled_at else None,
-        "first_seen_at": w.first_seen_at.isoformat() if w.first_seen_at else None,
+        "pass2_matched_rules": list(w.pass2_matched_rules_json or []),
+        "last_crawled_at": ensure_tz(w.last_crawled_at).isoformat() if w.last_crawled_at else None,
+        "first_seen_at": ensure_tz(w.first_seen_at).isoformat() if w.first_seen_at else None,
     }
 
 
@@ -666,147 +379,19 @@ def _build_verdict_summary(wiki: WikiTarget, pages: list[WikiPage], findings: li
 
 
 class WikiSpiderRepository:
-    """Repository managing Two-Pass Wiki Discovery, Deep Crawl Persistence, and Forensic Queries."""
+    """Repository managing Pass 2 Deep Wiki Crawl Persistence, Target Ingestion, and Forensic Queries."""
 
     def __init__(self, session: Session):
         self.session = session
 
-    # ==================== PASS 1 JOBS ====================
-    def create_pass1_job(
-        self,
-        *,
-        name: str,
-        target_ranges: list[str],
-        ports: list[int],
-        config: dict[str, Any] | None = None,
-        total_endpoints_planned: int = 0,
-        auto_pass2: bool = True,
-    ) -> Pass1Job:
-        job = Pass1Job(
-            name=name[:255],
-            status="running",
-            target_ranges_json=list(target_ranges),
-            ports_json=list(ports),
-            config_json=dict(config or {}),
-            total_endpoints_planned=total_endpoints_planned,
-            auto_pass2=bool(auto_pass2),
-            started_at=datetime.now(UTC),
-        )
-        self.session.add(job)
-        self.session.flush()
-        return job
-
-    def get_pass1_job(self, job_id: int) -> Pass1Job | None:
-        return self.session.get(Pass1Job, job_id)
-
-    def list_pass1_jobs(self, limit: int = 30) -> list[Pass1Job]:
-        return list(
-            self.session.scalars(
-                select(Pass1Job).order_by(desc(Pass1Job.id)).limit(limit)
-            ).all()
-        )
-
-    def update_pass1_job(
-        self,
-        job_id: int,
-        *,
-        status: str | None = None,
-        endpoints_probed: int | None = None,
-        endpoints_skipped: int | None = None,
-        resume_cursor: int | None = None,
-        completed_ahead_json: list[int] | None = None,
-        live_hosts_found: int | None = None,
-        wikis_confirmed: int | None = None,
-        promoted_pass2_job_id: int | None = None,
-        checkpointed: bool = False,
-        finished: bool = False,
-        clear_finished: bool = False,
-    ) -> Pass1Job | None:
-        job = self.session.get(Pass1Job, job_id)
-        if not job:
-            return None
-        if status is not None:
-            job.status = status
-        if endpoints_probed is not None:
-            job.endpoints_probed = endpoints_probed
-        if endpoints_skipped is not None:
-            job.endpoints_skipped = endpoints_skipped
-        if resume_cursor is not None:
-            job.resume_cursor = resume_cursor
-        if completed_ahead_json is not None:
-            job.completed_ahead_json = list(completed_ahead_json)
-        if live_hosts_found is not None:
-            job.live_hosts_found = live_hosts_found
-        if wikis_confirmed is not None:
-            job.wikis_confirmed = wikis_confirmed
-        if promoted_pass2_job_id is not None:
-            job.promoted_pass2_job_id = promoted_pass2_job_id
-        if checkpointed:
-            job.last_checkpoint_at = datetime.now(UTC)
-        if clear_finished:
-            job.finished_at = None
-        elif finished:
-            job.finished_at = datetime.now(UTC)
-        self.session.flush()
-        return job
-
-    def get_processed_endpoints_summary(self) -> dict[str, Any]:
-        """Return counts and tracked ports of Pass 1 processed IP:port & URL endpoints."""
-        v4_count = int(
-            self.session.scalar(
-                select(func.coalesce(func.sum(Pass1ProcessedIpv4Block.endpoint_count), 0))
-            )
-            or 0
-        )
-        v4_blocks = int(
-            self.session.scalar(select(func.count(Pass1ProcessedIpv4Block.id))) or 0
-        )
-        other_count = int(
-            self.session.scalar(select(func.count(Pass1ProcessedEndpoint.id))) or 0
-        )
-        v4_ports = {
-            int(p)
-            for p in self.session.scalars(select(Pass1ProcessedIpv4Block.port).distinct()).all()
-        }
-        other_ports = {
-            int(p)
-            for p in self.session.scalars(select(Pass1ProcessedEndpoint.port).distinct()).all()
-        }
-        return {
-            "total_processed": v4_count + other_count,
-            "ipv4_endpoints": v4_count,
-            "ipv4_blocks": v4_blocks,
-            "other_endpoints": other_count,
-            "ports": sorted(v4_ports | other_ports),
-        }
-
-    def clear_processed_endpoints(self) -> int:
-        """Delete all tracked Pass 1 processed IP:port / URL records."""
-        summary = self.get_processed_endpoints_summary()
-        self.session.execute(delete(Pass1ProcessedIpv4Block))
-        self.session.execute(delete(Pass1ProcessedEndpoint))
-        self.session.flush()
-        return int(summary["total_processed"])
-
     def mark_interrupted_jobs_stopped(
         self,
         *,
-        active_pass1_ids: set[int] | None = None,
         active_pass2_ids: set[int] | None = None,
     ) -> dict[str, int]:
-        """Mark stale queued/running/paused jobs from dead processes as stopped so they can resume."""
+        """Mark stale queued/running/paused Pass 2 jobs from dead processes as stopped."""
         now_ts = datetime.now(UTC)
-        active_p1 = active_pass1_ids or set()
         active_p2 = active_pass2_ids or set()
-        p1_fixed = 0
-        for job in self.session.scalars(
-            select(Pass1Job).where(Pass1Job.status.in_(("queued", "running", "paused")))
-        ).all():
-            if job.id not in active_p1:
-                job.status = "stopped"
-                job.finished_at = job.finished_at or now_ts
-                p1_fixed += 1
-
         p2_fixed = 0
         for job in self.session.scalars(
             select(Pass2CrawlJob).where(Pass2CrawlJob.status.in_(("queued", "running", "paused")))
@@ -816,15 +401,16 @@ class WikiSpiderRepository:
                 job.finished_at = job.finished_at or now_ts
                 p2_fixed += 1
 
-        if p1_fixed or p2_fixed:
+        if p2_fixed:
             self.session.flush()
-        return {"pass1_stopped": p1_fixed, "pass2_stopped": p2_fixed}
+        return {"pass2_stopped": p2_fixed}
 
-    # ==================== WIKI TARGETS (PASS 1 & ROLLUP) ====================
+    # ==================== WIKI TARGETS (INGESTION & ROLLUP) ====================
     def upsert_wiki_target(
         self,
         *,
         pass1_job_id: int | None,
+        source_pass1_target_id: int | None = None,
         ip_address: str,
         cidr_subnet: str = "",
         port: int = 80,
@@ -878,13 +464,14 @@ class WikiSpiderRepository:
         if existing is None:
             row = WikiTarget(
                 pass1_job_id=pass1_job_id,
+                source_pass1_target_id=source_pass1_target_id,
                 ip_address=clean_ip,
                 cidr_subnet=cidr_subnet[:64],
                 port=int(port),
                 scheme=scheme[:16],
                 hostname=clean_host,
                 candidate_url=clean_url,
-                discovered_urls_json=list(discovered_urls or []),
+                discovered_urls_json=list(dict.fromkeys(discovered_urls or []))[:40],
                 tls_subject_cn=tls_subject_cn[:255] if tls_subject_cn else None,
                 tls_san_dns_json=list(tls_san_dns or []),
                 reverse_dns=reverse_dns[:255] if reverse_dns else None,
@@ -902,7 +489,7 @@ class WikiSpiderRepository:
                 detected_app_version=detected_app_version[:64] if detected_app_version else None,
                 protocol_verdict=(protocol_verdict or "UNVERIFIED")[:64],
                 protocol_score=float(protocol_score if protocol_score is not None else 0.5),
-                protocol_details_json=dict(protocol_details or {}),
+                protocol_details_json=copy.deepcopy(dict(protocol_details or {})),
                 landing_screenshot_path=landing_screenshot_path[:1024] if landing_screenshot_path else None,
                 rejection_summary=rejection_summary or "",
                 gate_rejection_counts_json=dict(gate_rejection_counts or {}),
@@ -932,8 +519,13 @@ class WikiSpiderRepository:
             self.session.flush()
             return row
 
+        has_pass2_state = existing.pass2_status in _PASS2_PRESERVED_STATUSES
+        is_pass2_rejected = existing.pass2_status == "rejected_catchall"
+
         if pass1_job_id is not None:
             existing.pass1_job_id = pass1_job_id
+        if source_pass1_target_id is not None:
+            existing.source_pass1_target_id = source_pass1_target_id
         if clean_ip:
             existing.ip_address = clean_ip
         if cidr_subnet:
@@ -950,47 +542,74 @@ class WikiSpiderRepository:
             existing.tls_san_dns_json = list(tls_san_dns)
         if reverse_dns:
             existing.reverse_dns = reverse_dns[:255]
-        existing.http_status = http_status
+        if http_status is not None:
+            existing.http_status = http_status
         if server_header:
             existing.server_header = server_header[:255]
         existing.is_alive = is_alive
-        existing.error_reason = error_reason[:512] if error_reason else None
-        existing.is_wiki = is_wiki
-        existing.pass1_status = pass1_status
-        existing.wiki_engine = wiki_engine
+        if not has_pass2_state:
+            existing.error_reason = error_reason[:512] if error_reason else None
+        if not is_pass2_rejected:
+            existing.is_wiki = is_wiki
+            existing.pass1_status = pass1_status
+            if wiki_engine and (
+                wiki_engine not in ("none", "generic_wiki")
+                or (existing.wiki_engine or "none") in ("", "none", "generic_wiki")
+                or (not is_wiki and not has_pass2_state)
+            ):
+                existing.wiki_engine = wiki_engine
         existing.wiki_confidence_score = float(wiki_confidence_score)
-        if host_cluster_id is not None:
+        if host_cluster_id:
             existing.host_cluster_id = host_cluster_id[:128]
-        if detected_app_name is not None:
-            existing.detected_app_name = detected_app_name[:128] if detected_app_name else None
-        if detected_app_category is not None:
-            existing.detected_app_category = detected_app_category[:64] if detected_app_category else None
-        if detected_app_version is not None:
-            existing.detected_app_version = detected_app_version[:64] if detected_app_version else None
-        if protocol_verdict is not None:
-            existing.protocol_verdict = protocol_verdict[:64]
-        if protocol_score is not None:
-            existing.protocol_score = float(protocol_score)
+        if not is_pass2_rejected:
+            if detected_app_name is not None:
+                existing.detected_app_name = detected_app_name[:128] if detected_app_name else None
+            if detected_app_category is not None:
+                existing.detected_app_category = detected_app_category[:64] if detected_app_category else None
+            if detected_app_version is not None:
+                existing.detected_app_version = detected_app_version[:64] if detected_app_version else None
+            if protocol_verdict is not None:
+                existing.protocol_verdict = protocol_verdict[:64]
+            if protocol_score is not None:
+                existing.protocol_score = float(protocol_score)
         if protocol_details is not None:
-            existing.protocol_details_json = dict(protocol_details)
+            merged_proto = copy.deepcopy(dict(protocol_details))
+            prev_proto = existing.protocol_details_json or {}
+            for preserved_key in _PASS2_PROTO_PRESERVED_KEYS:
+                if preserved_key in prev_proto and preserved_key not in merged_proto:
+                    merged_proto[preserved_key] = copy.deepcopy(prev_proto[preserved_key])
+            existing.protocol_details_json = merged_proto
         if landing_screenshot_path is not None:
             existing.landing_screenshot_path = landing_screenshot_path[:1024] if landing_screenshot_path else None
-        if rejection_summary is not None:
+        if rejection_summary is not None and not is_pass2_rejected:
             existing.rejection_summary = rejection_summary
         if gate_rejection_counts is not None:
-            existing.gate_rejection_counts_json = dict(gate_rejection_counts)
+            if has_pass2_state:
+                merged_gates = dict(gate_rejection_counts)
+                merged_gates.update(existing.gate_rejection_counts_json or {})
+                existing.gate_rejection_counts_json = merged_gates
+            else:
+                existing.gate_rejection_counts_json = dict(gate_rejection_counts)
         if ai_verdict is not None:
             existing.ai_verdict = ai_verdict[:32]
-        elif pass1_status in ("non_wiki_app_shell", "false_wiki_catchall", "false_wiki_non_wiki_app"):
-            existing.ai_verdict = "rejected_non_wiki"
-        elif pass1_status == "wiki_requires_login":
-            existing.ai_verdict = "requires_login"
-        elif pass1_status == "bot_challenged":
-            existing.ai_verdict = "bot_challenged"
+        elif not has_pass2_state:
+            if pass1_status in ("non_wiki_app_shell", "false_wiki_catchall", "false_wiki_non_wiki_app"):
+                existing.ai_verdict = "rejected_non_wiki"
+            elif pass1_status == "wiki_requires_login":
+                existing.ai_verdict = "requires_login"
+            elif pass1_status == "bot_challenged":
+                existing.ai_verdict = "bot_challenged"
+            elif existing.ai_verdict in ("requires_login", "bot_challenged", "rejected_non_wiki"):
+                existing.ai_verdict = "unverified"
         if page_title:
             existing.page_title = page_title[:1024]
         existing.has_open_write_surface = has_open_write_surface
-        existing.is_get_mutation_candidate = is_get_mutation_candidate
+        if has_pass2_state:
+            existing.is_get_mutation_candidate = bool(
+                existing.is_get_mutation_candidate or is_get_mutation_candidate
+            )
+        else:
+            existing.is_get_mutation_candidate = bool(is_get_mutation_candidate)
         if recent_changes_url:
             existing.recent_changes_url = recent_changes_url[:2048]
         if page_index_url:
@@ -1004,21 +623,71 @@ class WikiSpiderRepository:
             existing.pass1_matched_rules_json = list(pass1_matched_rules)
         if response_snippet_redacted:
             existing.response_snippet_redacted = response_snippet_redacted
-        existing.last_probed_at = last_probed_at or datetime.now(UTC)
+        existing.last_probed_at = last_probed_at or existing.last_probed_at or datetime.now(UTC)
         self.session.flush()
         return existing
+
+    def import_handoff_target(self, record: DiscoveredWikiTargetRecord) -> WikiTarget:
+        """Upsert a Pass 1 `DiscoveredWikiTargetRecord` into `wiki_targets`, preserving Pass 2 crawl state."""
+        return self.upsert_wiki_target(
+            pass1_job_id=record.source_pass1_job_id,
+            source_pass1_target_id=record.source_pass1_target_id,
+            ip_address=record.ip_address,
+            cidr_subnet=record.cidr_subnet,
+            port=record.port,
+            scheme=record.scheme,
+            hostname=record.hostname,
+            candidate_url=record.candidate_url,
+            discovered_urls=list(record.discovered_urls) if record.discovered_urls else None,
+            tls_subject_cn=record.tls_subject_cn,
+            tls_san_dns=list(record.tls_san_dns) if record.tls_san_dns else None,
+            reverse_dns=record.reverse_dns,
+            http_status=record.http_status,
+            server_header=record.server_header,
+            is_alive=record.is_alive,
+            error_reason=record.error_reason,
+            is_wiki=record.is_wiki,
+            pass1_status=record.pass1_status,
+            wiki_engine=record.wiki_engine,
+            wiki_confidence_score=record.wiki_confidence_score,
+            host_cluster_id=record.host_cluster_id or None,
+            detected_app_name=record.detected_app_name,
+            detected_app_category=record.detected_app_category,
+            detected_app_version=record.detected_app_version,
+            protocol_verdict=record.protocol_verdict,
+            protocol_score=record.protocol_score,
+            protocol_details=copy.deepcopy(dict(record.protocol_details)) if record.protocol_details else None,
+            rejection_summary=record.rejection_summary or None,
+            gate_rejection_counts=dict(record.gate_rejection_counts) if record.gate_rejection_counts else None,
+            page_title=record.page_title,
+            has_open_write_surface=record.has_open_write_surface,
+            is_get_mutation_candidate=record.is_get_mutation_candidate,
+            recent_changes_url=record.recent_changes_url,
+            page_index_url=record.page_index_url,
+            api_endpoint_url=record.api_endpoint_url,
+            probe_paths_hit=list(record.probe_paths_hit) if record.probe_paths_hit else None,
+            pass1_ai_hint_score=record.pass1_ai_hint_score,
+            pass1_matched_rules=list(record.pass1_matched_rules) if record.pass1_matched_rules else None,
+            response_snippet_redacted=record.response_snippet_redacted,
+            last_probed_at=_parse_iso_datetime(record.last_probed_at),
+        )
 
     def get_wiki_target(self, wiki_id: int) -> WikiTarget | None:
         return self.session.get(WikiTarget, wiki_id)
 
     def get_wiki_targets_by_ids(self, wiki_ids: list[int]) -> list[WikiTarget]:
-        if not wiki_ids:
+        unique_ids = list(dict.fromkeys(int(wid) for wid in wiki_ids))
+        if not unique_ids:
             return []
-        return list(
-            self.session.scalars(
-                select(WikiTarget).where(WikiTarget.id.in_(wiki_ids)).order_by(WikiTarget.id)
-            ).all()
-        )
+        rows: list[WikiTarget] = []
+        for chunk in _chunked(unique_ids):
+            rows.extend(
+                self.session.scalars(
+                    select(WikiTarget).where(WikiTarget.id.in_(chunk))
+                ).all()
+            )
+        rows.sort(key=lambda w: int(w.id))
+        return rows
 
     def list_wiki_targets(
         self,
@@ -1488,13 +1157,13 @@ class WikiSpiderRepository:
         prof_rows: list[AgentHandleProfile] = []
         handles: list[dict[str, Any]] = []
         if handle_ids:
-            prof_rows = list(
-                self.session.scalars(
-                    select(AgentHandleProfile)
-                    .where(AgentHandleProfile.id.in_(handle_ids))
-                    .order_by(desc(AgentHandleProfile.total_revisions))
-                ).all()
-            )
+            for chunk in _chunked(sorted(handle_ids)):
+                prof_rows.extend(
+                    self.session.scalars(
+                        select(AgentHandleProfile).where(AgentHandleProfile.id.in_(chunk))
+                    ).all()
+                )
+            prof_rows.sort(key=lambda h: (-int(h.total_revisions or 0), int(h.id)))
             handles = [
                 {
                     "id": h.id,
@@ -2257,13 +1926,16 @@ class WikiSpiderRepository:
         return row, True
 
     def _curated_map_for_ids(self, finding_ids: list[int]) -> dict[int, CuratedResultItem]:
-        if not finding_ids:
+        unique_ids = list(dict.fromkeys(int(fid) for fid in finding_ids))
+        if not unique_ids:
             return {}
-        rows = list(
-            self.session.scalars(
-                select(CuratedResultItem).where(CuratedResultItem.finding_id.in_(finding_ids))
-            ).all()
-        )
+        rows: list[CuratedResultItem] = []
+        for chunk in _chunked(unique_ids):
+            rows.extend(
+                self.session.scalars(
+                    select(CuratedResultItem).where(CuratedResultItem.finding_id.in_(chunk))
+                ).all()
+            )
         return {c.finding_id: c for c in rows}
 
     def _build_findings_filter_stmt(
@@ -2915,15 +2587,28 @@ class WikiSpiderRepository:
                 selectinload(CuratedResultItem.finding).selectinload(WikiFinding.payload),
             )
             .order_by(desc(CuratedResultItem.added_at), desc(CuratedResultItem.id))
-            .limit(limit)
         )
         if wiki_id is not None:
             stmt = stmt.where(WikiFinding.wiki_target_id == wiki_id)
         if finding_ids is not None:
-            if not finding_ids:
+            unique_fids = list(dict.fromkeys(int(fid) for fid in finding_ids))
+            if not unique_fids:
                 return []
-            stmt = stmt.where(CuratedResultItem.finding_id.in_(finding_ids))
-        items = list(self.session.scalars(stmt).all())
+            items = []
+            for chunk in _chunked(unique_fids):
+                items.extend(
+                    self.session.scalars(stmt.where(CuratedResultItem.finding_id.in_(chunk))).all()
+                )
+            items.sort(
+                key=lambda it: (
+                    ensure_tz(it.added_at) if it.added_at else datetime.min.replace(tzinfo=UTC),
+                    int(it.id),
+                ),
+                reverse=True,
+            )
+            items = items[:limit]
+        else:
+            items = list(self.session.scalars(stmt.limit(limit)).all())
         if not items:
             return []
 
@@ -2931,13 +2616,16 @@ class WikiSpiderRepository:
         payloads_by_rev: dict[int, list[DecodedPayload]] = {}
         payloads_by_page: dict[int, list[DecodedPayload]] = {}
         if page_ids:
-            all_dps = list(
-                self.session.scalars(
-                    select(DecodedPayload)
-                    .where(DecodedPayload.page_id.in_(page_ids))
-                    .order_by(DecodedPayload.decode_depth, DecodedPayload.id)
-                ).all()
-            )
+            all_dps: list[DecodedPayload] = []
+            for chunk in _chunked(page_ids):
+                all_dps.extend(
+                    self.session.scalars(
+                        select(DecodedPayload)
+                        .where(DecodedPayload.page_id.in_(chunk))
+                        .order_by(DecodedPayload.decode_depth, DecodedPayload.id)
+                    ).all()
+                )
+            all_dps.sort(key=lambda d: (d.decode_depth, d.id))
             for dp in all_dps:
                 payloads_by_page.setdefault(dp.page_id, []).append(dp)
                 if dp.revision_id is not None:
@@ -3021,20 +2709,22 @@ class WikiSpiderRepository:
                 "curated_count": self.get_curated_count(),
             }
 
-        existing_finding_ids = set(
-            self.session.scalars(
-                select(WikiFinding.id).where(WikiFinding.id.in_(clean_ids))
-            ).all()
-        )
+        existing_finding_ids: set[int] = set()
+        for chunk in _chunked(clean_ids):
+            existing_finding_ids.update(
+                self.session.scalars(
+                    select(WikiFinding.id).where(WikiFinding.id.in_(chunk))
+                ).all()
+            )
         missing_ids = [fid for fid in clean_ids if fid not in existing_finding_ids]
         valid_ids = [fid for fid in clean_ids if fid in existing_finding_ids]
 
-        existing_curated = {
-            c.finding_id: c
+        existing_curated: dict[int, CuratedResultItem] = {}
+        for chunk in _chunked(valid_ids):
             for c in self.session.scalars(
-                select(CuratedResultItem).where(CuratedResultItem.finding_id.in_(valid_ids))
-            ).all()
-        } if valid_ids else {}
+                select(CuratedResultItem).where(CuratedResultItem.finding_id.in_(chunk))
+            ).all():
+                existing_curated[c.finding_id] = c
 
         added_ids: list[int] = []
         already_present_ids: list[int] = []
@@ -3093,14 +2783,15 @@ class WikiSpiderRepository:
         clean_ids = list(dict.fromkeys(int(fid) for fid in finding_ids))
         removed = 0
         if clean_ids:
-            rows = list(
-                self.session.scalars(
-                    select(CuratedResultItem).where(CuratedResultItem.finding_id.in_(clean_ids))
-                ).all()
-            )
-            for row in rows:
-                self.session.delete(row)
-                removed += 1
+            for chunk in _chunked(clean_ids):
+                rows = list(
+                    self.session.scalars(
+                        select(CuratedResultItem).where(CuratedResultItem.finding_id.in_(chunk))
+                    ).all()
+                )
+                for row in rows:
+                    self.session.delete(row)
+                    removed += 1
             self.session.flush()
         return {"removed_count": removed, "curated_count": self.get_curated_count()}
 
@@ -3181,14 +2872,15 @@ class WikiSpiderRepository:
             )
             if not handle_ids:
                 return []
-            return list(
-                self.session.scalars(
-                    select(AgentHandleProfile)
-                    .where(AgentHandleProfile.id.in_(handle_ids))
-                    .order_by(desc(AgentHandleProfile.total_revisions))
-                    .limit(limit)
-                ).all()
-            )
+            profs: list[AgentHandleProfile] = []
+            for chunk in _chunked(handle_ids):
+                profs.extend(
+                    self.session.scalars(
+                        select(AgentHandleProfile).where(AgentHandleProfile.id.in_(chunk))
+                    ).all()
+                )
+            profs.sort(key=lambda h: (-int(h.total_revisions or 0), int(h.id)))
+            return profs[:limit]
         return list(
             self.session.scalars(
                 select(AgentHandleProfile)
@@ -3242,7 +2934,7 @@ class WikiSpiderRepository:
         self.session.flush()
 
     def get_overview(self) -> dict[str, Any]:
-        """Aggregate global Pass 1 + Pass 2 KPIs, verdict counts, population breakdown, and recent hits."""
+        """Aggregate global Pass 2 target inventory, crawl KPIs, verdict counts, population breakdown, and recent hits."""
         all_targets = list(self.session.scalars(select(WikiTarget)).all())
         wikis = [t for t in all_targets if t.is_wiki]
 
@@ -3270,9 +2962,6 @@ class WikiSpiderRepository:
         pop_counts: Counter[str] = Counter(w.dominant_population for w in wikis)
         engine_counts: Counter[str] = Counter(w.wiki_engine for w in wikis)
 
-        pass1_probed_sum = sum(
-            int(j.endpoints_probed or 0) for j in self.session.scalars(select(Pass1Job)).all()
-        )
         pages_count = int(self.session.scalar(select(func.count(WikiPage.id))) or 0)
         revs_count = int(self.session.scalar(select(func.count(WikiRevision.id))) or 0)
         payloads_count = int(self.session.scalar(select(func.count(DecodedPayload.id))) or 0)
@@ -3304,15 +2993,12 @@ class WikiSpiderRepository:
             ).all()
         )
 
-        latest_pass1 = self.list_pass1_jobs(limit=15)
         latest_pass2 = self.list_pass2_jobs(limit=10)
         recent_findings = self.list_findings(limit=25)
-        processed_summary = self.get_processed_endpoints_summary()
 
         return {
             "counts": {
-                "ips_probed_pass1": max(pass1_probed_sum, len(all_targets)),
-                "pass1_processed_tracked": processed_summary["total_processed"],
+                "targets_imported_total": len(all_targets),
                 "targets_recorded": len(all_targets),
                 "wikis_confirmed": len(wikis),
                 "requires_login_wikis": requires_login_count,
@@ -3332,7 +3018,6 @@ class WikiSpiderRepository:
                 "agent_handles": handles_count,
                 "recreated_pages": recreated_count,
             },
-            "pass1_processed": processed_summary,
             "verdict_breakdown": {
                 "confirmed_ai_swarm": verdict_counts.get("confirmed_ai_swarm", 0),
                 "suspected_ai_activity": verdict_counts.get("suspected_ai_activity", 0),
@@ -3348,7 +3033,6 @@ class WikiSpiderRepository:
             "family_counts": family_counts,
             "severity_counts": severity_counts,
             "lane_counts": lane_counts,
-            "pass1_jobs": [serialize_pass1_job(j) for j in latest_pass1],
             "pass2_jobs": [serialize_pass2_job(j) for j in latest_pass2],
             "recent_findings": recent_findings,
         }
