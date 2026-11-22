@@ -139,6 +139,7 @@ class Pass2CrawlRequest(BaseModel):
     seed_urls: list[str] = Field(default_factory=list)
     preset_ids: list[str] = Field(default_factory=list)
     only_unverified: bool = False
+    retry_failed: bool = False
     min_wiki_score: float = Field(default=0.35, ge=0.0, le=1.0, allow_inf_nan=False)
     concurrency: int = Field(default=16, ge=1, le=512)
     pass2_workers: int | None = Field(default=None, ge=1, le=512)
@@ -365,17 +366,19 @@ def _launch_pass2_crawl(req: Pass2CrawlRequest) -> dict[str, Any]:
                 min_wiki_score=0.0,
             )
             session.commit()
+            skip_statuses = ("running", "queued") if req.retry_failed else ("running", "queued", "failed")
             for wid in preset_ingest["crawlable_wiki_ids"]:
                 row = repo.get_wiki_target(wid)
                 if row is None:
                     continue
                 if req.only_unverified and (
-                    row.ai_verdict != "unverified" or row.pass2_status in ("running", "queued")
+                    row.ai_verdict != "unverified" or row.pass2_status in skip_statuses
                 ):
                     continue
                 if wid not in target_ids:
                     target_ids.append(wid)
         if not had_explicit_targets and not target_ids and not clean_seeds:
+            skip_statuses = ("running", "queued") if req.retry_failed else ("running", "queued", "failed")
             confirmed = repo.list_wiki_targets(
                 only_wikis=True,
                 min_wiki_score=req.min_wiki_score,
@@ -385,7 +388,7 @@ def _launch_pass2_crawl(req: Pass2CrawlRequest) -> dict[str, Any]:
             target_ids = [
                 w.id
                 for w in confirmed
-                if not (req.only_unverified and w.pass2_status in ("running", "queued"))
+                if not (req.only_unverified and w.pass2_status in skip_statuses)
                 and w.pass1_status not in ("wiki_requires_login", "bot_challenged", "non_wiki_app_shell", "false_wiki_catchall", "false_wiki_non_wiki_app")
                 and w.pass2_status not in ("requires_login", "bot_challenged", "rejected_catchall")
                 and w.ai_verdict not in ("requires_login", "bot_challenged", "rejected_non_wiki")

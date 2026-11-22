@@ -51,7 +51,7 @@ _META_LINE_RE = re.compile(
     r"^#\s*(label|name|description|desc|ports|category|generated_by)\s*:\s*(.+)$",
     re.IGNORECASE,
 )
-_INLINE_COMMENT_RE = re.compile(r"\s+#.*$")
+_INLINE_COMMENT_RE = re.compile(r"(?<!\s)\s+#.*$")
 
 _META_CACHE_LOCK = threading.Lock()
 _META_CACHE: dict[

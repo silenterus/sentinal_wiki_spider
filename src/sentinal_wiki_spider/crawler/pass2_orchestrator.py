@@ -42,6 +42,7 @@ from sentinal_wiki_spider.crawler.frontier import (
     PriorityFrontierQueue,
     canonicalize_url,
     classify_access_restriction,
+    ip_to_cidr_subnet,
     is_access_locked_response,
     is_loopback_host,
     is_rate_limited_response,
@@ -52,6 +53,7 @@ from sentinal_wiki_spider.crawler.mutation_probe import inspect_url_and_forms_fo
 from sentinal_wiki_spider.crawler.selenium_browser import (
     BrowserBackend,
     create_browser_pool,
+    sanitize_browser_error,
     verify_page_offline_dom,
 )
 from sentinal_wiki_spider.db.models import (
@@ -130,6 +132,123 @@ _PRIMARY_INDEX_URL_RE = re.compile(
     r"(?:RecentChanges|AllRecentChanges|PageIndex|Special:AllPages|[?&;]action=(?:rc|index)\b|list=recentchanges|list=allpages|[?&;]do=(?:recent|index)\b)",
     re.IGNORECASE,
 )
+
+
+def _consume_task_exception(task: asyncio.Task[Any]) -> None:
+    """Retrieve and discard a cancelled/orphaned task's exception to avoid 'Task exception was never retrieved'."""
+    if task.cancelled():
+        return
+    try:
+        task.exception()
+    except (asyncio.CancelledError, asyncio.InvalidStateError):
+        pass
+
+
+async def _cancel_and_drain_tasks(
+    tasks: Sequence[asyncio.Task[Any]],
+    *,
+    timeout: float = 2.0,
+) -> None:
+    """Cancel unfinished tasks, briefly await their cleanup, and retrieve all task exceptions."""
+    task_list = list(tasks)
+    if not task_list:
+        return
+    pending: list[asyncio.Task[Any]] = []
+    for task in task_list:
+        if task.done():
+            _consume_task_exception(task)
+        else:
+            task.add_done_callback(_consume_task_exception)
+            task.cancel()
+            pending.append(task)
+    if not pending:
+        return
+    try:
+        done, still_pending = await asyncio.wait(pending, timeout=timeout)
+        for task in done:
+            _consume_task_exception(task)
+        for task in still_pending:
+            task.add_done_callback(_consume_task_exception)
+    except BaseException:
+        for task in pending:
+            if task.done():
+                _consume_task_exception(task)
+            else:
+                task.add_done_callback(_consume_task_exception)
+        raise
+
+
+_HTTPS_FALLBACK_DNS_EXCLUSIONS = (
+    "err_name_not_resolved",
+    "getaddrinfo",
+    "nxdomain",
+    "name or service not known",
+    "nodename nor servname",
+    "temporary failure in name resolution",
+)
+_HTTPS_FALLBACK_TLS_MARKERS = (
+    "err_ssl_",
+    "err_cert_",
+    "ssl_protocol_error",
+    "sslerror",
+    "wrong_version_number",
+    "wrong version number",
+    "tlsv1",
+    "handshake",
+    "certificate",
+    "unexpected_eof_while_reading",
+    "eof occurred in violation of protocol",
+    "ssl:",
+)
+_HTTPS_FALLBACK_CONN_MARKERS = (
+    "err_connection_refused",
+    "err_connection_reset",
+    "err_connection_closed",
+    "err_empty_response",
+    "err_timed_out",
+    "err_connection_timed_out",
+    "connecterror",
+    "connecttimeout",
+    "remoteprotocolerror",
+    "connectionrefused",
+    "connection refused",
+    "connection reset",
+    "winerror 10061",
+    "winerror 10054",
+    "browser network navigation error",
+)
+
+
+def _build_http_fallback_url(url: str, *, error_text: str) -> str | None:
+    """Return an `http://` fallback URL when an `https://` fetch fails due to TLS or port-443 connection errors."""
+    sp = safe_urlsplit(url)
+    if (sp.scheme or "").lower() != "https" or not sp.hostname:
+        return None
+    err_low = str(error_text or "").lower()
+    if not err_low or any(tok in err_low for tok in _HTTPS_FALLBACK_DNS_EXCLUSIONS):
+        return None
+    is_tls_err = any(tok in err_low for tok in _HTTPS_FALLBACK_TLS_MARKERS)
+    is_conn_err = any(tok in err_low for tok in _HTTPS_FALLBACK_CONN_MARKERS)
+    if not (is_tls_err or is_conn_err):
+        return None
+
+    try:
+        explicit_port = sp.port
+    except ValueError:
+        return None
+
+    host = sp.hostname
+    host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    if explicit_port in (None, 443):
+        netloc = host_fmt
+    elif is_tls_err:
+        # Non-default port (e.g. :8443) speaking plaintext HTTP instead of TLS
+        netloc = f"{host_fmt}:{explicit_port}"
+    else:
+        # Port refused/timed out on a non-443 port — plaintext HTTP on the same dead port will not help
+        return None
+
+    return urlunsplit(("http", netloc, sp.path, sp.query, ""))
 
 
 def _is_httpx_fastpath_url(url: str) -> bool:
@@ -723,6 +842,10 @@ async def _run_carrier_sandboxes_for_snapshot(
                 surfaces.append(script_txt[:16000])
     if not surfaces:
         return
+    surfaces = [
+        (s[:256_000] + "\n" + s[-256_000:]) if len(s) > 512_000 else s
+        for s in surfaces
+    ]
 
     carrier_hints = (
         "base64",
@@ -1210,6 +1333,8 @@ async def _crawl_single_wiki_async(
     wikis_planned: int = 0,
     is_cluster_failover: bool = False,
     failover_from_wiki_id: int | None = None,
+    worker_id: int | None = None,
+    network_key: str | None = None,
 ) -> tuple[int, int, int, int, dict[str, int], bool]:
     """Crawl one confirmed `WikiTarget` using Selenium 4 + CDP (or httpx fallback) + 5-stage inline verification."""
     from sentinal_wiki_spider.forensics.app_fingerprints import (
@@ -1253,6 +1378,8 @@ async def _crawl_single_wiki_async(
             "max_pages_per_wiki": config.max_pages_per_wiki,
             "is_cluster_failover": is_cluster_failover,
             "failover_from_wiki_id": failover_from_wiki_id,
+            "worker_id": worker_id,
+            "network_key": network_key,
         },
     )
 
@@ -1265,7 +1392,15 @@ async def _crawl_single_wiki_async(
     )
 
     extractor = AsyncWikiPageExtractor(client)
-    worker_count = max(1, min(int(config.concurrency), config.max_pages_per_wiki))
+    # When a browser pool is active, each wiki worker uses at most 1 browser at a time so
+    # multiple browser workers stay balanced across distinct networks instead of all browsers
+    # piling onto one wiki's links; up to 2 inflight slots allow api.php/raw httpx fastpath in parallel.
+    browser_page_sem: asyncio.Semaphore | None = asyncio.Semaphore(1) if browser_pool is not None else None
+    worker_count = (
+        max(1, min(2, int(config.concurrency), config.max_pages_per_wiki))
+        if browser_pool is not None
+        else max(1, min(int(config.concurrency), config.max_pages_per_wiki))
+    )
 
     pages_crawled: int = 0
     usable_pages_crawled: int = 0
@@ -1285,6 +1420,8 @@ async def _crawl_single_wiki_async(
     unredacted_rc_events_by_url: dict[str, list[StructuralEditEvent]] = {}
     touched_profile_ids: set[int] = set()
     retried_urls: set[str] = set()
+    retried_https_urls: set[str] = set()
+    http_fallback_hosts: set[str] = set()
     seen_body_sha_urls: dict[str, list[str]] = {}
     sandbox_cache: dict[str, BrowserVerificationResult] = {}
     verified_render_urls: set[str] = set()
@@ -1295,16 +1432,32 @@ async def _crawl_single_wiki_async(
     inflight: dict[asyncio.Task[WikiPageSnapshot], FrontierItem] = {}
 
     async def _fetch_once(url: str) -> WikiPageSnapshot:
+        if ctrl.stopped.is_set():
+            raise asyncio.CancelledError()
         wiki_eng = wiki.wiki_engine or "unknown"
         if browser_pool is not None and not _is_httpx_fastpath_url(url):
-            snap, _bver = await asyncio.to_thread(
-                browser_pool.fetch_and_verify_page,
-                url,
-                wiki_engine=wiki_eng,
-                capture_screenshot=config.capture_screenshots,
-                capture_cdp=config.capture_cdp_har,
-            )
+            if browser_page_sem is not None:
+                async with browser_page_sem:
+                    if ctrl.stopped.is_set():
+                        raise asyncio.CancelledError()
+                    snap, _bver = await asyncio.to_thread(
+                        browser_pool.fetch_and_verify_page,
+                        url,
+                        wiki_engine=wiki_eng,
+                        capture_screenshot=config.capture_screenshots,
+                        capture_cdp=config.capture_cdp_har,
+                    )
+            else:
+                snap, _bver = await asyncio.to_thread(
+                    browser_pool.fetch_and_verify_page,
+                    url,
+                    wiki_engine=wiki_eng,
+                    capture_screenshot=config.capture_screenshots,
+                    capture_cdp=config.capture_cdp_har,
+                )
             return snap
+        if client.is_closed:
+            raise asyncio.CancelledError()
         snap = await extractor.fetch_snapshot(url, wiki_engine=wiki_eng)
         is_html_resp = (
             "text/html" in snap.content_type
@@ -1321,47 +1474,130 @@ async def _crawl_single_wiki_async(
             )
         return snap
 
-    async def _do_fetch(item: FrontierItem) -> WikiPageSnapshot:
+    async def _fetch_with_limiter(target_url: str) -> WikiPageSnapshot:
         if host_limiter is not None:
-            async with host_limiter.slot(item.url):
-                snap = await _fetch_once(item.url)
-        else:
-            snap = await _fetch_once(item.url)
+            async with host_limiter.slot(target_url):
+                return await _fetch_once(target_url)
+        return await _fetch_once(target_url)
 
-        if is_rate_limited_response(snap.http_status, snap.raw_html):
-            canon_retry = canonicalize_url(item.url) or item.url
+    async def _do_fetch(item: FrontierItem) -> WikiPageSnapshot:
+        if ctrl.stopped.is_set():
+            raise asyncio.CancelledError()
+
+        fetch_url = item.url
+        sp_init = safe_urlsplit(fetch_url)
+        init_host = (sp_init.hostname or "").lower()
+        try:
+            init_port = sp_init.port
+        except ValueError:
+            init_port = None
+        if (
+            (sp_init.scheme or "").lower() == "https"
+            and init_host in http_fallback_hosts
+            and init_port in (None, 443)
+        ):
+            host_fmt = f"[{init_host}]" if ":" in init_host and not init_host.startswith("[") else init_host
+            fetch_url = urlunsplit(("http", host_fmt, sp_init.path, sp_init.query, ""))
+
+        snap: WikiPageSnapshot | None = None
+        orig_exc: Exception | None = None
+        orig_err_text = ""
+
+        try:
+            snap = await _fetch_with_limiter(fetch_url)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            orig_exc = exc
+            orig_err_text = f"{type(exc).__name__}: {exc}"
+
+        if (
+            snap is not None
+            and snap.browser_verification is not None
+            and snap.browser_verification.verdict == BrowserDOMVerdict.BROWSER_ERROR
+            and not (snap.raw_html or "").strip()
+        ):
+            orig_err_text = snap.browser_verification.error or "Browser network navigation error"
+
+        if orig_err_text and not ctrl.stopped.is_set():
+            fallback_url = _build_http_fallback_url(fetch_url, error_text=orig_err_text)
+            canon_fb_key = canonicalize_url(fetch_url) or fetch_url
+            if fallback_url and canon_fb_key not in retried_https_urls:
+                retried_https_urls.add(canon_fb_key)
+                clean_orig_err = sanitize_browser_error(orig_err_text)
+                emit(
+                    "pass2_scheme_fallback",
+                    {
+                        "pass2_job_id": job_id,
+                        "wiki_id": wiki_id,
+                        "url": fetch_url,
+                        "fallback_url": fallback_url,
+                        "error": clean_orig_err,
+                    },
+                )
+                try:
+                    fb_snap = await _fetch_with_limiter(fallback_url)
+                    fb_is_browser_err = bool(
+                        fb_snap.browser_verification is not None
+                        and fb_snap.browser_verification.verdict == BrowserDOMVerdict.BROWSER_ERROR
+                        and not (fb_snap.raw_html or "").strip()
+                    )
+                    if not fb_is_browser_err:
+                        if init_host and init_port in (None, 443):
+                            http_fallback_hosts.add(init_host)
+                        snap = fb_snap
+                        orig_exc = None
+                        fetch_url = fallback_url
+                    elif snap is not None and snap.browser_verification is not None:
+                        fb_err = sanitize_browser_error(fb_snap.browser_verification.error or "failed")
+                        snap.browser_verification.error = f"{clean_orig_err} (HTTP fallback failed: {fb_err})"
+                except asyncio.CancelledError:
+                    raise
+                except Exception as fb_exc:
+                    fb_err = sanitize_browser_error(f"{type(fb_exc).__name__}: {fb_exc}")
+                    if snap is not None and snap.browser_verification is not None:
+                        snap.browser_verification.error = f"{clean_orig_err} (HTTP fallback failed: {fb_err})"
+                    elif orig_exc is not None:
+                        orig_exc = RuntimeError(f"{clean_orig_err} (HTTP fallback failed: {fb_err})")
+
+        if orig_exc is not None:
+            raise orig_exc
+        assert snap is not None
+
+        if not ctrl.stopped.is_set() and is_rate_limited_response(snap.http_status, snap.raw_html):
+            canon_retry = canonicalize_url(fetch_url) or fetch_url
             if canon_retry not in retried_urls:
                 retried_urls.add(canon_retry)
                 if host_limiter is not None:
-                    wait_s = host_limiter.cooldown(item.url)
+                    wait_s = host_limiter.cooldown(fetch_url)
                     emit(
                         "pass2_page_retry",
                         {
                             "pass2_job_id": job_id,
                             "wiki_id": wiki_id,
-                            "url": item.url,
+                            "url": fetch_url,
                             "http_status": snap.http_status,
                             "wait_sec": round(max(0.0, float(wait_s)), 2),
                         },
                     )
                     if wait_s > 0:
                         await asyncio.sleep(wait_s)
-                    async with host_limiter.slot(item.url):
-                        snap = await _fetch_once(item.url)
+                    async with host_limiter.slot(fetch_url):
+                        snap = await _fetch_once(fetch_url)
                 else:
-                    delay_s = 0.02 if is_loopback_host(safe_urlsplit(item.url).hostname) else 2.5
+                    delay_s = 0.02 if is_loopback_host(safe_urlsplit(fetch_url).hostname) else 2.5
                     emit(
                         "pass2_page_retry",
                         {
                             "pass2_job_id": job_id,
                             "wiki_id": wiki_id,
-                            "url": item.url,
+                            "url": fetch_url,
                             "http_status": snap.http_status,
                             "wait_sec": round(delay_s, 2),
                         },
                     )
                     await asyncio.sleep(delay_s)
-                    snap = await _fetch_once(item.url)
+                    snap = await _fetch_once(fetch_url)
         return snap
 
     async def _fetch_item(item: FrontierItem) -> WikiPageSnapshot:
@@ -1622,6 +1858,12 @@ async def _crawl_single_wiki_async(
 
             for _rkind, rev_rec in grouped_revs:
                 norm_body, repaired_latin1, raw_sha256 = normalize_encoding(rev_rec.body_text)
+                if len(norm_body) > 512_000:
+                    norm_body = (
+                        norm_body[:256_000]
+                        + "\n...[truncated oversized wiki revision]...\n"
+                        + norm_body[-256_000:]
+                    )
                 if not is_error_or_tombstone and (
                     (_rkind or first_kind or "").lower() in ("recent_changes", "history")
                     or "list=recentchanges" in (snapshot.final_url or "").lower()
@@ -1744,6 +1986,12 @@ async def _crawl_single_wiki_async(
                         if (repaired_latin1 and not is_incremental_diff and (isolated_prose or is_json_batch or is_raw_wikitext))
                         else eval_surface
                     )
+                    if len(decode_input) > 512_000:
+                        decode_input = (
+                            decode_input[:256_000]
+                            + "\n...[truncated oversized wiki revision]...\n"
+                            + decode_input[-256_000:]
+                        )
                     decoded_artifacts = decode_recursive_payloads(
                         decode_input,
                         max_b64_depth=settings.max_base64_depth,
@@ -1861,29 +2109,26 @@ async def _crawl_single_wiki_async(
                         else:
                             page_has_non_probe = True
 
-                red_html = redact_text_with_audit(
-                    snapshot.raw_html[:65536],
-                    max_b64_depth=settings.max_base64_depth,
-                    enabled=settings.enable_redaction,
-                )
-                red_body = redact_text_with_audit(
-                    norm_body,
-                    whitelist_hashes={raw_sha256},
-                    max_b64_depth=settings.max_base64_depth,
-                    enabled=settings.enable_redaction,
-                )
-                red_post = redact_text_with_audit(
-                    diff_res.post_text,
-                    whitelist_hashes={diff_res.post_sha256},
-                    max_b64_depth=settings.max_base64_depth,
-                    enabled=settings.enable_redaction,
-                )
-                red_prose = redact_text_with_audit(
-                    isolated_prose,
-                    whitelist_hashes={raw_sha256},
-                    max_b64_depth=settings.max_base64_depth,
-                    enabled=settings.enable_redaction,
-                )
+                _red_cache: dict[tuple[str, frozenset[str]], Any] = {}
+
+                def _redact_cached(val: str, wl: set[str] | None = None) -> Any:
+                    key = (val, frozenset(wl) if wl else frozenset())
+                    cached_res = _red_cache.get(key)
+                    if cached_res is not None:
+                        return cached_res
+                    res_obj = redact_text_with_audit(
+                        val,
+                        whitelist_hashes=wl,
+                        max_b64_depth=settings.max_base64_depth,
+                        enabled=settings.enable_redaction,
+                    )
+                    _red_cache[key] = res_obj
+                    return res_obj
+
+                red_html = _redact_cached(snapshot.raw_html[:65536])
+                red_body = _redact_cached(norm_body, {raw_sha256})
+                red_post = _redact_cached(diff_res.post_text, {diff_res.post_sha256})
+                red_prose = _redact_cached(isolated_prose, {raw_sha256})
 
                 # Gate G6: Never create AgentHandleProfile rows for synthetic / non-author tokens
                 profile_id: int | None = prior_rev_obj.author_profile_id if prior_rev_obj else None
@@ -1952,7 +2197,6 @@ async def _crawl_single_wiki_async(
                         revision_id=rev_row.id,
                         content_sha256=raw_sha256,
                     )
-                repo.refresh_page_revision_diffs(page_row.id)
                 if prior_same_sha_id is None:
                     page_revs_delta += 1
                 elif not author_upgraded:
@@ -2181,6 +2425,9 @@ async def _crawl_single_wiki_async(
                             )
                         )
 
+            if grouped_revs:
+                repo.refresh_page_revision_diffs(page_row.id)
+
             # Update page-level scores
             page_row.timed_quiz_score = max(float(page_row.timed_quiz_score or 0.0), page_tq)
             page_row.retrieval_cache_score = max(float(page_row.retrieval_cache_score or 0.0), page_rc)
@@ -2344,7 +2591,7 @@ async def _crawl_single_wiki_async(
                             "pass2_job_id": job.id,
                             "wiki_id": wiki.id,
                             "url": item.url,
-                            "error": str(exc)[:240],
+                            "error": sanitize_browser_error(exc, max_len=240),
                         },
                     )
                     continue
@@ -2361,7 +2608,10 @@ async def _crawl_single_wiki_async(
                             "pass2_job_id": job.id,
                             "wiki_id": wiki.id,
                             "url": snapshot.final_url or item.url,
-                            "error": snapshot.browser_verification.error or "Blank/failed browser navigation",
+                            "error": sanitize_browser_error(
+                                snapshot.browser_verification.error or "Blank/failed browser navigation",
+                                max_len=240,
+                            ),
                         },
                     )
                     continue
@@ -2523,15 +2773,27 @@ async def _crawl_single_wiki_async(
                     continue
 
                 # Execute Stage 3 carrier sandbox asynchronously BEFORE entering sync SQLite transaction
-                await _run_carrier_sandboxes_for_snapshot(
-                    snapshot=snapshot,
-                    browser_pool=browser_pool,
-                    carrier_wait_ms=config.carrier_sandbox_wait_ms,
-                    sandbox_cache=sandbox_cache,
-                    emit=emit,
-                    job_id=job_id,
-                    wiki_id=wiki_id,
-                )
+                if browser_page_sem is not None:
+                    async with browser_page_sem:
+                        await _run_carrier_sandboxes_for_snapshot(
+                            snapshot=snapshot,
+                            browser_pool=browser_pool,
+                            carrier_wait_ms=config.carrier_sandbox_wait_ms,
+                            sandbox_cache=sandbox_cache,
+                            emit=emit,
+                            job_id=job_id,
+                            wiki_id=wiki_id,
+                        )
+                else:
+                    await _run_carrier_sandboxes_for_snapshot(
+                        snapshot=snapshot,
+                        browser_pool=browser_pool,
+                        carrier_wait_ms=config.carrier_sandbox_wait_ms,
+                        sandbox_cache=sandbox_cache,
+                        emit=emit,
+                        job_id=job_id,
+                        wiki_id=wiki_id,
+                    )
 
                 try:
                     (
@@ -2570,13 +2832,23 @@ async def _crawl_single_wiki_async(
                             continue
                         verified_render_urls.add(render_url)
                         try:
-                            rv_bver = await asyncio.to_thread(
-                                browser_pool.verify_page,
-                                render_url,
-                                wiki_engine=wiki.wiki_engine or "mediawiki",
-                                capture_screenshot=config.capture_screenshots,
-                                capture_cdp=config.capture_cdp_har,
-                            )
+                            if browser_page_sem is not None:
+                                async with browser_page_sem:
+                                    rv_bver = await asyncio.to_thread(
+                                        browser_pool.verify_page,
+                                        render_url,
+                                        wiki_engine=wiki.wiki_engine or "mediawiki",
+                                        capture_screenshot=config.capture_screenshots,
+                                        capture_cdp=config.capture_cdp_har,
+                                    )
+                            else:
+                                rv_bver = await asyncio.to_thread(
+                                    browser_pool.verify_page,
+                                    render_url,
+                                    wiki_engine=wiki.wiki_engine or "mediawiki",
+                                    capture_screenshot=config.capture_screenshots,
+                                    capture_cdp=config.capture_cdp_har,
+                                )
                             pg_obj = session.get(WikiPage, pg_id)
                             if pg_obj is not None and rv_bver is not None:
                                 shot_f, shot_e = _persist_page_screenshots(wiki.id, pg_obj.id, rv_bver)
@@ -2815,6 +3087,8 @@ async def _crawl_single_wiki_async(
                     "wikis_planned": wikis_planned,
                     "is_cluster_failover": is_cluster_failover,
                     "failover_from_wiki_id": failover_from_wiki_id,
+                    "worker_id": worker_id,
+                    "network_key": network_key,
                 },
             )
     except Exception as exc:
@@ -2825,11 +3099,154 @@ async def _crawl_single_wiki_async(
             w_err.error_reason = f"{type(exc).__name__}: {exc}"[:512]
             session.commit()
         raise
+    finally:
+        if inflight:
+            pending_inflight = list(inflight.keys())
+            inflight.clear()
+            await _cancel_and_drain_tasks(pending_inflight, timeout=2.0)
 
     return pages_crawled, revs_extracted, findings_created, rejected_findings_total, dict(gate_rejections), was_stopped
 
 
 _NON_RESOLVABLE_TEST_TLDS = (".example", ".invalid", ".test", ".localhost")
+
+
+def _target_network_key(target: WikiTarget, host_to_ip: dict[str, str]) -> str:
+    """Compute a stable network key for balancing crawl workers (at most one worker per network).
+
+    Grouping precedence:
+    1. Resolved non-loopback IP -> enclosing IPv4 `/24` or IPv6 `/64` CIDR (`net:<cidr>`).
+    2. Pre-populated non-loopback `cidr_subnet` -> `net:<cidr>`.
+    3. Loopback host (`127.0.0.1`, `::1`, `localhost`) -> `local:<host>:<port>` so separate local ports can run in parallel.
+    4. Unresolved hostname -> `domain:<registrable_domain>`.
+    """
+    sp = safe_urlsplit(target.candidate_url or "")
+    host = (target.hostname or sp.hostname or "").strip().lower().strip("[]")
+    bare_host = host.removeprefix("www.")
+
+    try:
+        sp_port = sp.port
+    except ValueError:
+        sp_port = None
+    eff_port = sp_port or target.port or (443 if (sp.scheme or target.scheme or "").lower() == "https" else 80)
+
+    raw_ip = str(target.ip_address or "").strip().strip("[]")
+    if not raw_ip or raw_ip in ("0.0.0.0", "::"):
+        raw_ip = (
+            host_to_ip.get(host)
+            or host_to_ip.get(bare_host)
+            or ""
+        ).strip().strip("[]")
+
+    if not raw_ip and host:
+        try:
+            ipaddress.ip_address(host)
+            raw_ip = host
+        except ValueError:
+            pass
+
+    if raw_ip and raw_ip not in ("0.0.0.0", "::"):
+        if is_loopback_host(raw_ip):
+            return f"local:{raw_ip}:{eff_port}"
+        cidr = ip_to_cidr_subnet(raw_ip)
+        if cidr:
+            return f"net:{cidr}"
+        return f"ip:{raw_ip}"
+
+    pre_cidr = str(target.cidr_subnet or "").strip()
+    if pre_cidr and not pre_cidr.startswith(("127.", "::1/", "0.0.0.0")):
+        return f"net:{pre_cidr}"
+
+    if host:
+        if is_loopback_host(host):
+            return f"local:{host}:{eff_port}"
+        reg = registrable_domain(host) or host
+        return f"domain:{reg}"
+
+    return f"target:{target.id}"
+
+
+class _NetworkBalancedTargetScheduler:
+    """Schedules wiki targets across workers so at most one worker is active on any network at a time.
+
+    - When a worker scans pending targets, targets belonging to a network currently active on
+      another worker are skipped (deferred) so this worker moves immediately to a free network.
+    - When a worker finishes a target on network `N`, it preferentially claims the next deferred
+      target on network `N` so skipped targets are completed sequentially by that worker later.
+    """
+
+    def __init__(
+        self,
+        targets: Sequence[WikiTarget],
+        host_to_ip: dict[str, str],
+        ctrl: _Pass2JobControl,
+    ) -> None:
+        self._pending: list[tuple[WikiTarget, str]] = [
+            (t, _target_network_key(t, host_to_ip)) for t in targets
+        ]
+        self._ctrl = ctrl
+        self._active_networks: dict[str, int] = {}
+        self._cond = asyncio.Condition()
+        self.distinct_networks_count: int = len({nk for _, nk in self._pending})
+        self.deferred_skips_count: int = 0
+
+    async def acquire(
+        self,
+        worker_id: int,
+        previous_network: str | None = None,
+    ) -> tuple[WikiTarget, str] | None:
+        """Atomically continue on `previous_network` if pending work remains, else acquire a free network."""
+        async with self._cond:
+            if previous_network is not None and not self._ctrl.stopped.is_set():
+                for idx, (target, net_key) in enumerate(self._pending):
+                    if net_key == previous_network:
+                        self._pending.pop(idx)
+                        self._active_networks[net_key] = worker_id
+                        if not self._pending:
+                            self._cond.notify_all()
+                        return target, net_key
+
+            if previous_network is not None and self._active_networks.get(previous_network) == worker_id:
+                self._active_networks.pop(previous_network, None)
+                self._cond.notify_all()
+
+            while True:
+                if self._ctrl.stopped.is_set() or not self._pending:
+                    self._cond.notify_all()
+                    return None
+
+                skipped_this_scan = 0
+                for idx, (target, net_key) in enumerate(self._pending):
+                    if net_key in self._active_networks:
+                        skipped_this_scan += 1
+                        continue
+                    self._pending.pop(idx)
+                    self._active_networks[net_key] = worker_id
+                    self.deferred_skips_count += skipped_this_scan
+                    if not self._pending:
+                        self._cond.notify_all()
+                    return target, net_key
+
+                # All remaining pending targets belong to networks currently owned by other active workers.
+                # Wait briefly (polling timeout ensures external cross-thread stop events wake promptly).
+                try:
+                    await asyncio.wait_for(self._cond.wait(), timeout=0.5)
+                except TimeoutError:
+                    continue
+
+    async def release(self, worker_id: int, network_key: str | None) -> None:
+        """Release a worker's active network on exit/stop/cancellation and wake any waiting workers."""
+        if network_key is None:
+            return
+        async with self._cond:
+            if self._active_networks.get(network_key) == worker_id:
+                self._active_networks.pop(network_key, None)
+            self._cond.notify_all()
+
+    async def notify_stop(self) -> None:
+        """Wake all workers waiting on busy networks when crawl stops or cancels."""
+        async with self._cond:
+            self._cond.notify_all()
 
 
 async def _resolve_missing_target_ips_for_limiter(
@@ -2915,7 +3332,12 @@ async def _resolve_missing_target_ips_for_limiter(
                 )
         return host, resolved_ip
 
-    results = await asyncio.gather(*(_lookup_one(h) for h in unresolved), return_exceptions=False)
+    dns_tasks = [asyncio.create_task(_lookup_one(h)) for h in unresolved]
+    try:
+        results = await asyncio.gather(*dns_tasks, return_exceptions=False)
+    except BaseException:
+        await _cancel_and_drain_tasks(dns_tasks, timeout=1.0)
+        raise
     for host, resolved_ip in results:
         if resolved_ip and resolved_ip not in ("0.0.0.0", "::") and not is_loopback_host(resolved_ip):
             host_to_ip[host] = resolved_ip
@@ -2925,6 +3347,8 @@ async def _resolve_missing_target_ips_for_limiter(
             for t_obj in unresolved.get(host) or ():
                 if not (t_obj.ip_address or "").strip():
                     t_obj.ip_address = resolved_ip
+                if not (t_obj.cidr_subnet or "").strip():
+                    t_obj.cidr_subnet = ip_to_cidr_subnet(resolved_ip)
 
     if emit is not None:
         emit(
@@ -3160,7 +3584,7 @@ async def execute_pass2_crawl_async(
         try:
             browser_pool = create_browser_pool(
                 browser_engine=requested_engine,
-                pool_size=min(pool_size, max(1, len(targets) * 2)),
+                pool_size=min(pool_size, max(1, len(targets))),
                 headless=config.headless,
                 page_timeout_sec=max(5.0, float(config.request_timeout_sec)),
                 render_settle_ms=settings.pass2_render_settle_ms,
@@ -3265,6 +3689,33 @@ async def execute_pass2_crawl_async(
     wikis_planned_count = len(targets)
     wiki_started_seq = 0
 
+    scheduler = _NetworkBalancedTargetScheduler(targets, host_to_ip, ctrl)
+    if targets:
+        if browser_pool is not None:
+            effective_browser_slots = 1 if active_browser_engine == "playwright" else pool_size
+            wiki_worker_slots = max(
+                1,
+                min(len(targets), effective_browser_slots, worker_concurrency, scheduler.distinct_networks_count),
+            )
+        else:
+            wiki_worker_slots = max(
+                1,
+                min(len(targets), worker_concurrency, scheduler.distinct_networks_count),
+            )
+        _emit(
+            "pass2_network_plan",
+            {
+                "pass2_job_id": job_id,
+                "wikis_planned": wikis_planned_count,
+                "distinct_networks": scheduler.distinct_networks_count,
+                "active_workers": wiki_worker_slots,
+                "browser_engine": active_browser_engine,
+                "browser_pool_size": pool_size,
+            },
+        )
+    else:
+        wiki_worker_slots = 0
+
     try:
         async with httpx.AsyncClient(
             verify=False,
@@ -3272,195 +3723,213 @@ async def execute_pass2_crawl_async(
             timeout=timeout,
             limits=limits,
         ) as client:
-            wiki_iter = iter(targets)
-            wiki_worker_slots = max(1, min(len(targets), worker_concurrency)) if targets else 0
 
-            async def _wiki_worker() -> None:
+            async def _wiki_worker(worker_slot_id: int) -> None:
                 nonlocal total_pages, total_revs, total_findings, total_rejected
                 nonlocal wikis_with_ai, wikis_completed, wikis_failed, was_stopped, wiki_started_seq
-                while True:
-                    if ctrl.stopped.is_set():
-                        was_stopped = True
-                        break
-                    try:
-                        wiki = next(wiki_iter)
-                    except StopIteration:
-                        break
-                    wiki_started_seq += 1
-                    current_wiki_idx = wiki_started_seq
-                    target_id = int(wiki.id)
-                    target_url = str(wiki.candidate_url or "")
-                    try:
-                        p_cnt, r_cnt, f_cnt, rej_cnt, g_counts, stopped_mid = await _crawl_single_wiki_async(
-                            wiki=wiki,
-                            job=job,
-                            client=client,
-                            browser_pool=browser_pool,
-                            config=config,
-                            session=session,
-                            repo=repo,
-                            ctrl=ctrl,
-                            emit=_emit,
-                            host_limiter=host_limiter,
-                            base_pages=total_pages,
-                            base_revs=total_revs,
-                            base_findings=total_findings,
-                            fetch_sem=fetch_sem,
-                            progress_totals=progress_totals,
-                            wiki_index=current_wiki_idx,
-                            wikis_planned=wikis_planned_count,
-                        )
-                        total_pages += p_cnt
-                        total_revs += r_cnt
-                        total_findings += f_cnt
-                        total_rejected += rej_cnt
-                        agg_gate_rejections.update(g_counts)
-                        refreshed = repo.get_wiki_target(target_id)
-                        # Automatic cluster-alias failover (Change 7 §8.4):
-                        # If the primary clustered target fails (e.g., broken HTTPS/HTTP endpoint)
-                        # try sibling aliases in the same host_cluster_id before marking the cluster failed.
-                        effective_rep = refreshed
-                        if (
-                            refreshed is not None
-                            and (
-                                refreshed.pass2_status == "failed"
-                                or (
-                                    (refreshed.pages_crawled_count or 0) == 0
-                                    and refreshed.ai_verdict == "unverified"
-                                )
-                            )
-                            and target_id in cluster_aliases_by_primary
-                            and not stopped_mid
-                        ):
-                            was_rate_limited_fail = "rate_limited=" in (refreshed.error_reason or "").lower() and "rate_limited=0" not in (refreshed.error_reason or "").lower()
-                            for alias_id in cluster_aliases_by_primary[target_id]:
-                                alias_row = repo.get_wiki_target(alias_id)
-                                if alias_row is None:
-                                    continue
-                                if was_rate_limited_fail and alias_row.candidate_url:
-                                    wait_s = host_limiter.cooldown(alias_row.candidate_url)
-                                    if wait_s > 0:
-                                        await asyncio.sleep(wait_s)
-                                try:
-                                    ap_cnt, ar_cnt, af_cnt, arej_cnt, ag_counts, a_stopped = await _crawl_single_wiki_async(
-                                        wiki=alias_row,
-                                        job=job,
-                                        client=client,
-                                        browser_pool=browser_pool,
-                                        config=config,
-                                        session=session,
-                                        repo=repo,
-                                        ctrl=ctrl,
-                                        emit=_emit,
-                                        host_limiter=host_limiter,
-                                        base_pages=total_pages,
-                                        base_revs=total_revs,
-                                        base_findings=total_findings,
-                                        fetch_sem=fetch_sem,
-                                        progress_totals=progress_totals,
-                                        wiki_index=current_wiki_idx,
-                                        wikis_planned=wikis_planned_count,
-                                        is_cluster_failover=True,
-                                        failover_from_wiki_id=target_id,
-                                    )
-                                    total_pages += ap_cnt
-                                    total_revs += ar_cnt
-                                    total_findings += af_cnt
-                                    total_rejected += arej_cnt
-                                    agg_gate_rejections.update(ag_counts)
-                                    if a_stopped:
-                                        stopped_mid = True
-                                    alias_refreshed = repo.get_wiki_target(alias_id)
-                                    if alias_refreshed is not None and alias_refreshed.pass2_status != "failed":
-                                        effective_rep = alias_refreshed
-                                        p_det = dict(alias_refreshed.protocol_details_json or {})
-                                        p_det["cluster_failover_from_id"] = target_id
-                                        alias_refreshed.protocol_details_json = p_det
-                                        # Update the failed primary to reflect cluster failover
-                                        refreshed = repo.get_wiki_target(target_id)
-                                        if refreshed is not None:
-                                            refreshed.pass2_status = "clustered_alias"
-                                            refreshed.ai_verdict = alias_refreshed.ai_verdict
-                                            refreshed.ai_activity_score = alias_refreshed.ai_activity_score
-                                            refreshed.dominant_population = alias_refreshed.dominant_population
-                                            refreshed.pass2_matched_rules_json = list(
-                                                alias_refreshed.pass2_matched_rules_json or []
-                                            )
-                                            refreshed.last_crawled_at = alias_refreshed.last_crawled_at
-                                            r_det = dict(refreshed.protocol_details_json or {})
-                                            r_det["canonical_cluster_target_id"] = int(alias_refreshed.id)
-                                            r_det["canonical_cluster_url"] = str(alias_refreshed.candidate_url or "")
-                                            refreshed.protocol_details_json = r_det
-                                        break
-                                except Exception:
-                                    session.rollback()
-                                    continue
-
-                        if effective_rep is not None and target_id in cluster_aliases_by_primary:
-                            for alias_id in cluster_aliases_by_primary[target_id]:
-                                if alias_id == int(effective_rep.id):
-                                    continue
-                                alias_row = repo.get_wiki_target(alias_id)
-                                if alias_row is not None and alias_row.pass2_status == "clustered_alias":
-                                    alias_row.ai_verdict = effective_rep.ai_verdict
-                                    alias_row.ai_activity_score = effective_rep.ai_activity_score
-                                    alias_row.dominant_population = effective_rep.dominant_population
-                                    alias_row.pass2_matched_rules_json = list(
-                                        effective_rep.pass2_matched_rules_json or []
-                                    )
-                                    alias_row.last_crawled_at = effective_rep.last_crawled_at
-                        if effective_rep and effective_rep.pass2_status == "failed":
-                            wikis_failed += 1
-                        else:
-                            wikis_completed += 1
-                        if effective_rep and effective_rep.ai_verdict in (
-                            "confirmed_ai_swarm",
-                            "suspected_ai_activity",
-                        ):
-                            wikis_with_ai += 1
-                        repo.update_pass2_job(
-                            job_id,
-                            pages_crawled=max(total_pages, progress_totals["pages"]),
-                            revisions_extracted=max(total_revs, progress_totals["revs"]),
-                            findings_count=max(total_findings, progress_totals["findings"]),
-                            rejected_findings_count=max(total_rejected, progress_totals["rejected"]),
-                            gate_rejection_counts=dict(agg_gate_rejections),
-                            browser_engine=active_browser_engine,
-                            wikis_with_ai_count=wikis_with_ai,
-                        )
-                        session.commit()
-                        if stopped_mid:
+                current_net: str | None = None
+                try:
+                    while True:
+                        if ctrl.stopped.is_set():
                             was_stopped = True
                             break
-                    except Exception as exc:
-                        session.rollback()
-                        wikis_failed += 1
-                        failed_target = repo.get_wiki_target(target_id)
-                        if failed_target is not None:
-                            failed_target.pass2_status = "failed"
-                            failed_target.error_reason = f"{type(exc).__name__}: {exc}"[:512]
-                        repo.update_pass2_job(
-                            job_id,
-                            pages_crawled=max(total_pages, progress_totals["pages"]),
-                            revisions_extracted=max(total_revs, progress_totals["revs"]),
-                            findings_count=max(total_findings, progress_totals["findings"]),
-                            rejected_findings_count=max(total_rejected, progress_totals["rejected"]),
-                            gate_rejection_counts=dict(agg_gate_rejections),
-                            wikis_with_ai_count=wikis_with_ai,
-                        )
-                        session.commit()
-                        _emit(
-                            "pass2_wiki_error",
-                            {
-                                "pass2_job_id": job_id,
-                                "wiki_id": target_id,
-                                "candidate_url": target_url,
-                                "error": f"{type(exc).__name__}: {exc}"[:300],
-                            },
-                        )
+                        claim = await scheduler.acquire(worker_slot_id, previous_network=current_net)
+                        if claim is None:
+                            current_net = None
+                            if ctrl.stopped.is_set():
+                                was_stopped = True
+                            break
+                        wiki, current_net = claim
+                        wiki_started_seq += 1
+                        current_wiki_idx = wiki_started_seq
+                        target_id = int(wiki.id)
+                        target_url = str(wiki.candidate_url or "")
+                        try:
+                            p_cnt, r_cnt, f_cnt, rej_cnt, g_counts, stopped_mid = await _crawl_single_wiki_async(
+                                wiki=wiki,
+                                job=job,
+                                client=client,
+                                browser_pool=browser_pool,
+                                config=config,
+                                session=session,
+                                repo=repo,
+                                ctrl=ctrl,
+                                emit=_emit,
+                                host_limiter=host_limiter,
+                                base_pages=total_pages,
+                                base_revs=total_revs,
+                                base_findings=total_findings,
+                                fetch_sem=fetch_sem,
+                                progress_totals=progress_totals,
+                                wiki_index=current_wiki_idx,
+                                wikis_planned=wikis_planned_count,
+                                worker_id=worker_slot_id,
+                                network_key=current_net,
+                            )
+                            total_pages += p_cnt
+                            total_revs += r_cnt
+                            total_findings += f_cnt
+                            total_rejected += rej_cnt
+                            agg_gate_rejections.update(g_counts)
+                            refreshed = repo.get_wiki_target(target_id)
+                            # Automatic cluster-alias failover (Change 7 §8.4):
+                            # If the primary clustered target fails (e.g., broken HTTPS/HTTP endpoint)
+                            # try sibling aliases in the same host_cluster_id before marking the cluster failed.
+                            effective_rep = refreshed
+                            if (
+                                refreshed is not None
+                                and (
+                                    refreshed.pass2_status == "failed"
+                                    or (
+                                        (refreshed.pages_crawled_count or 0) == 0
+                                        and refreshed.ai_verdict == "unverified"
+                                    )
+                                )
+                                and target_id in cluster_aliases_by_primary
+                                and not stopped_mid
+                            ):
+                                was_rate_limited_fail = "rate_limited=" in (refreshed.error_reason or "").lower() and "rate_limited=0" not in (refreshed.error_reason or "").lower()
+                                for alias_id in cluster_aliases_by_primary[target_id]:
+                                    alias_row = repo.get_wiki_target(alias_id)
+                                    if alias_row is None:
+                                        continue
+                                    if was_rate_limited_fail and alias_row.candidate_url:
+                                        wait_s = host_limiter.cooldown(alias_row.candidate_url)
+                                        if wait_s > 0:
+                                            await asyncio.sleep(wait_s)
+                                    try:
+                                        ap_cnt, ar_cnt, af_cnt, arej_cnt, ag_counts, a_stopped = await _crawl_single_wiki_async(
+                                            wiki=alias_row,
+                                            job=job,
+                                            client=client,
+                                            browser_pool=browser_pool,
+                                            config=config,
+                                            session=session,
+                                            repo=repo,
+                                            ctrl=ctrl,
+                                            emit=_emit,
+                                            host_limiter=host_limiter,
+                                            base_pages=total_pages,
+                                            base_revs=total_revs,
+                                            base_findings=total_findings,
+                                            fetch_sem=fetch_sem,
+                                            progress_totals=progress_totals,
+                                            wiki_index=current_wiki_idx,
+                                            wikis_planned=wikis_planned_count,
+                                            is_cluster_failover=True,
+                                            failover_from_wiki_id=target_id,
+                                            worker_id=worker_slot_id,
+                                            network_key=current_net,
+                                        )
+                                        total_pages += ap_cnt
+                                        total_revs += ar_cnt
+                                        total_findings += af_cnt
+                                        total_rejected += arej_cnt
+                                        agg_gate_rejections.update(ag_counts)
+                                        if a_stopped:
+                                            stopped_mid = True
+                                        alias_refreshed = repo.get_wiki_target(alias_id)
+                                        if alias_refreshed is not None and alias_refreshed.pass2_status != "failed":
+                                            effective_rep = alias_refreshed
+                                            p_det = dict(alias_refreshed.protocol_details_json or {})
+                                            p_det["cluster_failover_from_id"] = target_id
+                                            alias_refreshed.protocol_details_json = p_det
+                                            # Update the failed primary to reflect cluster failover
+                                            refreshed = repo.get_wiki_target(target_id)
+                                            if refreshed is not None:
+                                                refreshed.pass2_status = "clustered_alias"
+                                                refreshed.ai_verdict = alias_refreshed.ai_verdict
+                                                refreshed.ai_activity_score = alias_refreshed.ai_activity_score
+                                                refreshed.dominant_population = alias_refreshed.dominant_population
+                                                refreshed.pass2_matched_rules_json = list(
+                                                    alias_refreshed.pass2_matched_rules_json or []
+                                                )
+                                                refreshed.last_crawled_at = alias_refreshed.last_crawled_at
+                                                r_det = dict(refreshed.protocol_details_json or {})
+                                                r_det["canonical_cluster_target_id"] = int(alias_refreshed.id)
+                                                r_det["canonical_cluster_url"] = str(alias_refreshed.candidate_url or "")
+                                                refreshed.protocol_details_json = r_det
+                                            break
+                                    except Exception:
+                                        session.rollback()
+                                        continue
+
+                            if effective_rep is not None and target_id in cluster_aliases_by_primary:
+                                for alias_id in cluster_aliases_by_primary[target_id]:
+                                    if alias_id == int(effective_rep.id):
+                                        continue
+                                    alias_row = repo.get_wiki_target(alias_id)
+                                    if alias_row is not None and alias_row.pass2_status == "clustered_alias":
+                                        alias_row.ai_verdict = effective_rep.ai_verdict
+                                        alias_row.ai_activity_score = effective_rep.ai_activity_score
+                                        alias_row.dominant_population = effective_rep.dominant_population
+                                        alias_row.pass2_matched_rules_json = list(
+                                            effective_rep.pass2_matched_rules_json or []
+                                        )
+                                        alias_row.last_crawled_at = effective_rep.last_crawled_at
+                            if effective_rep and effective_rep.pass2_status == "failed":
+                                wikis_failed += 1
+                            else:
+                                wikis_completed += 1
+                            if effective_rep and effective_rep.ai_verdict in (
+                                "confirmed_ai_swarm",
+                                "suspected_ai_activity",
+                            ):
+                                wikis_with_ai += 1
+                            repo.update_pass2_job(
+                                job_id,
+                                pages_crawled=max(total_pages, progress_totals["pages"]),
+                                revisions_extracted=max(total_revs, progress_totals["revs"]),
+                                findings_count=max(total_findings, progress_totals["findings"]),
+                                rejected_findings_count=max(total_rejected, progress_totals["rejected"]),
+                                gate_rejection_counts=dict(agg_gate_rejections),
+                                browser_engine=active_browser_engine,
+                                wikis_with_ai_count=wikis_with_ai,
+                            )
+                            session.commit()
+                            if stopped_mid:
+                                was_stopped = True
+                                break
+                        except Exception as exc:
+                            session.rollback()
+                            wikis_failed += 1
+                            failed_target = repo.get_wiki_target(target_id)
+                            if failed_target is not None:
+                                failed_target.pass2_status = "failed"
+                                failed_target.error_reason = f"{type(exc).__name__}: {exc}"[:512]
+                            repo.update_pass2_job(
+                                job_id,
+                                pages_crawled=max(total_pages, progress_totals["pages"]),
+                                revisions_extracted=max(total_revs, progress_totals["revs"]),
+                                findings_count=max(total_findings, progress_totals["findings"]),
+                                rejected_findings_count=max(total_rejected, progress_totals["rejected"]),
+                                gate_rejection_counts=dict(agg_gate_rejections),
+                                wikis_with_ai_count=wikis_with_ai,
+                            )
+                            session.commit()
+                            _emit(
+                                "pass2_wiki_error",
+                                {
+                                    "pass2_job_id": job_id,
+                                    "wiki_id": target_id,
+                                    "candidate_url": target_url,
+                                    "error": f"{type(exc).__name__}: {exc}"[:300],
+                                },
+                            )
+                finally:
+                    await scheduler.release(worker_slot_id, current_net)
 
             if wiki_worker_slots > 0:
-                await asyncio.gather(*[asyncio.create_task(_wiki_worker()) for _ in range(wiki_worker_slots)])
+                worker_tasks = [
+                    asyncio.create_task(_wiki_worker(slot_idx + 1)) for slot_idx in range(wiki_worker_slots)
+                ]
+                try:
+                    await asyncio.gather(*worker_tasks)
+                except BaseException:
+                    ctrl.stopped.set()
+                    await scheduler.notify_stop()
+                    await _cancel_and_drain_tasks(worker_tasks, timeout=3.0)
+                    raise
 
         if was_stopped:
             final_status = "stopped"
@@ -3482,6 +3951,7 @@ async def execute_pass2_crawl_async(
         )
         session.commit()
     except (KeyboardInterrupt, asyncio.CancelledError):
+        ctrl.stopped.set()
         stopped_pages = max(total_pages, progress_totals["pages"])
         stopped_revs = max(total_revs, progress_totals["revs"])
         stopped_findings = max(total_findings, progress_totals["findings"])
@@ -3535,9 +4005,15 @@ async def execute_pass2_crawl_async(
     finally:
         if browser_pool is not None:
             try:
-                await asyncio.to_thread(browser_pool.close)
-            except Exception:
-                pass
+                if ctrl.stopped.is_set():
+                    browser_pool.close()
+                else:
+                    await asyncio.to_thread(browser_pool.close)
+            except BaseException:
+                try:
+                    browser_pool.close()
+                except Exception:
+                    pass
         with _PASS2_LOCK:
             ctrl.active = False
             ctrl.scheduled = False
@@ -3547,6 +4023,9 @@ async def execute_pass2_crawl_async(
         "pass2_job_id": job_id,
         "status": final_status,
         "concurrency": worker_concurrency,
+        "wiki_worker_slots": wiki_worker_slots,
+        "distinct_networks_count": scheduler.distinct_networks_count,
+        "deferred_network_skips": scheduler.deferred_skips_count,
         "browser_engine": active_browser_engine,
         "browser_pool_size": pool_size,
         "wikis_crawled": len(targets),
@@ -3580,7 +4059,11 @@ def execute_pass2_crawl(
     )
     try:
         asyncio.get_running_loop()
+        has_running_loop = True
     except RuntimeError:
+        has_running_loop = False
+
+    if not has_running_loop:
         return asyncio.run(coro)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -3708,7 +4191,11 @@ def promote_wikis_to_pass2(
     )
     try:
         asyncio.get_running_loop()
+        has_running_loop = True
     except RuntimeError:
+        has_running_loop = False
+
+    if not has_running_loop:
         return asyncio.run(coro)
 
     with ThreadPoolExecutor(max_workers=1) as pool:

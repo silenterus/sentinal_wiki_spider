@@ -1429,7 +1429,10 @@ def validate_and_compile_vault_from_exports(
     )
     try:
         asyncio.get_running_loop()
+        has_running_loop = True
     except RuntimeError:
+        has_running_loop = False
+    if not has_running_loop:
         res = asyncio.run(coro)
     else:
         with ThreadPoolExecutor(max_workers=1) as pool:

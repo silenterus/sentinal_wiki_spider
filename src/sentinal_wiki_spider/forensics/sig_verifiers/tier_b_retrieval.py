@@ -70,7 +70,7 @@ _JQP_URL_RE = re.compile(r"(?:https?://)?jqp\.vercel\.app/api/v0\?[^\s\"'<>`)\]\
 _JQP_INLINE_RE = re.compile(r"(?:[?&]jq=\[\.regCF_county[^\s\"'<>]*|select\(\.code\|startswith\([\"']us-ma-)", re.IGNORECASE)
 
 # Rule 16: Google Translate proxy
-_TRANSLATE_GOOG_RE = re.compile(r"([a-z0-9-]+)\.translate\.goog(/[^\s\"'<>`)\]\[]*)?", re.IGNORECASE)
+_TRANSLATE_GOOG_RE = re.compile(r"(?<![a-z0-9-])([a-z0-9-]{1,128})\.translate\.goog(/[^\s\"'<>`)\]\[]*)?", re.IGNORECASE)
 _TRANSLATE_WEB_RE = re.compile(r"translate\.google\.com/translate\?[^\s\"'<>`)\]\[]+", re.IGNORECASE)
 
 # Rule 17: JsonHero / Liveweave / HtmlCafe storage
@@ -198,7 +198,15 @@ def verify_sig_multi_depth_url_encoding(ctx: VerificationContext) -> SigVerifica
     }
 
     search_blob = "\n".join(p for p in (ctx.prose_and_carriers, ctx.finding.raw.matched_snippet) if p)
-    enc_matches = re.findall(r"[^\s\"'<>`]*%25(?:3A|2F|3F|3D|26|25|7C)[^\s\"'<>`]*", search_blob, re.I)
+    enc_matches = (
+        re.findall(
+            r"(?<![^\s\"'<>`])[^\s\"'<>`]{0,2048}%25(?:3A|2F|3F|3D|26|25|7C)[^\s\"'<>`]{0,2048}",
+            search_blob,
+            re.I,
+        )
+        if "%25" in search_blob
+        else []
+    )
 
     for raw_tok in enc_matches:
         tok = raw_tok.replace("\\/", "/")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from datetime import datetime
@@ -9,6 +10,19 @@ from typing import Any
 
 from rich.console import Console
 from rich.markup import escape
+
+_STACKTRACE_STRIP_RE = re.compile(r"(?<!\s)\s*Stacktrace:.*", re.IGNORECASE | re.DOTALL)
+_SESSION_INFO_STRIP_RE = re.compile(r"(?<!\s)\s*\(Session info:[^)]*\)", re.IGNORECASE)
+_MSG_PREFIX_STRIP_RE = re.compile(r"^(?:Message:\s*|unknown error:\s*)+", re.IGNORECASE)
+
+
+def _clean_error_text(text: str | None, max_len: int = 180) -> str:
+    raw = str(text or "")
+    cleaned = _STACKTRACE_STRIP_RE.sub("", raw)
+    cleaned = _SESSION_INFO_STRIP_RE.sub("", cleaned)
+    cleaned = " ".join(cleaned.split()).strip()
+    cleaned = _MSG_PREFIX_STRIP_RE.sub("", cleaned).strip()
+    return _shorten(cleaned or "request failed", max_len)
 
 
 def format_duration(seconds: float) -> str:
@@ -226,7 +240,7 @@ class CLICrawlLogger:
             if ev_type == "pass2_browser_fallback":
                 req = escape(str(event.get("requested_browser_engine") or "selenium"))
                 act = escape(str(event.get("active_browser_engine") or "httpx"))
-                err = escape(_shorten(event.get("error"), 180))
+                err = escape(_clean_error_text(event.get("error"), 180))
                 self._write_line_locked(
                     "WARN",
                     "bold yellow",
@@ -242,7 +256,7 @@ class CLICrawlLogger:
                 worker_tag = f" worker {w_idx}/{p_size}" if (w_idx and p_size) else ""
                 mode = "headless " if event.get("headless", True) else ""
                 if status == "error":
-                    err = escape(_shorten(event.get("error"), 200))
+                    err = escape(_clean_error_text(event.get("error"), 200))
                     self._write_line_locked(
                         "ERROR",
                         "bold red",
@@ -250,7 +264,7 @@ class CLICrawlLogger:
                     )
                 elif status == "downloading_driver":
                     if not self.quiet:
-                        err = escape(_shorten(event.get("error"), 140))
+                        err = escape(_clean_error_text(event.get("error"), 140))
                         self._write_line_locked(
                             "BROWSER",
                             "yellow",
@@ -314,6 +328,22 @@ class CLICrawlLogger:
                 )
                 return
 
+            if ev_type == "pass2_network_plan":
+                if self.quiet:
+                    return
+                planned = int(event.get("wikis_planned") or 0)
+                nets = int(event.get("distinct_networks") or 0)
+                slots = int(event.get("active_workers") or 1)
+                self._write_line_locked(
+                    "PLAN",
+                    "cyan",
+                    (
+                        f"Balanced {planned} wiki(s) across {nets} distinct network(s) "
+                        f"with {slots} worker(s) (max 1 worker per network)"
+                    ),
+                )
+                return
+
             if ev_type == "pass2_wiki_started":
                 if self.quiet:
                     return
@@ -321,13 +351,20 @@ class CLICrawlLogger:
                 url = escape(str(event.get("candidate_url") or ""))
                 eng = escape(str(event.get("wiki_engine") or "generic_wiki"))
                 seeds = int(event.get("seeds_count") or 0)
+                worker_id = event.get("worker_id")
+                net_key = str(event.get("network_key") or "").strip()
                 if event.get("is_cluster_failover"):
                     from_id = event.get("failover_from_wiki_id")
-                    prefix = f"[failover <- #{from_id}]"
+                    parts = [f"failover <- #{from_id}"]
                 else:
                     w_idx = int(event.get("wiki_index") or 0)
                     w_tot = int(event.get("wikis_planned") or self.wikis_planned or 0)
-                    prefix = f"[{w_idx}/{w_tot}]" if (w_idx and w_tot) else f"[wiki #{wid}]"
+                    parts = [f"{w_idx}/{w_tot}" if (w_idx and w_tot) else f"wiki #{wid}"]
+                if worker_id:
+                    parts.append(f"w{worker_id}")
+                if net_key:
+                    parts.append(net_key)
+                prefix = f"[{' | '.join(parts)}]"
                 self._write_line_locked(
                     "WIKI",
                     "bold blue",
@@ -393,6 +430,20 @@ class CLICrawlLogger:
                 )
                 return
 
+            if ev_type == "pass2_scheme_fallback":
+                if self.quiet:
+                    return
+                wid = event.get("wiki_id")
+                url = escape(str(event.get("url") or ""))
+                fb_url = escape(str(event.get("fallback_url") or ""))
+                err = escape(_clean_error_text(event.get("error") or "TLS/connection error", 140))
+                self._write_line_locked(
+                    "HTTP-FB",
+                    "cyan",
+                    f"\\[wiki #{wid}] HTTPS failed ({err}) on {url} -> retrying {fb_url}",
+                )
+                return
+
             if ev_type == "pass2_sandbox_executed":
                 verdict = str(event.get("verdict") or "")
                 if self.quiet or (not self.verbose and verdict != "CARRIER_SANDBOX_CONFIRMED"):
@@ -444,7 +495,7 @@ class CLICrawlLogger:
                     return
                 wid = event.get("wiki_id")
                 url = escape(str(event.get("url") or ""))
-                err = escape(_shorten(event.get("error") or "request failed", 180))
+                err = escape(_clean_error_text(event.get("error") or "request failed", 180))
                 self._write_line_locked(
                     "WARN",
                     "yellow",
@@ -457,7 +508,7 @@ class CLICrawlLogger:
                 if wid is not None:
                     self._errored_wiki_ids.add(int(wid))
                 url = escape(str(event.get("candidate_url") or f"wiki #{wid}"))
-                err = escape(_shorten(event.get("error") or "crawl failed", 200))
+                err = escape(_clean_error_text(event.get("error") or "crawl failed", 200))
                 self._write_line_locked(
                     "ERROR",
                     "bold red",

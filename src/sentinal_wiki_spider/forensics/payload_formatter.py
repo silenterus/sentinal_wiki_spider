@@ -12,7 +12,7 @@ from sentinal_wiki_spider.validation_models import NormalizedFinding, Normalized
 
 _URL_RE = re.compile(r"https?://[^\s\"'<>`)\]\[]+", re.IGNORECASE)
 _BARE_SMUGGLED_DOMAIN_RE = re.compile(
-    r"\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:org|com|net|io|ai|site|sh|digital|gov|edu|wiki|de|at|uk|fr|ru|cn|app|dev|xyz|me|gg)\b(?:/[^\s\"'<>`)\]\[]*)?",
+    r"(?<![a-z0-9.-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){1,8}(?:org|com|net|io|ai|site|sh|digital|gov|edu|wiki|de|at|uk|fr|ru|cn|app|dev|xyz|me|gg)\b(?:/[^\s\"'<>`)\]\[]*)?",
     re.IGNORECASE,
 )
 _JS_INDICATORS_RE = re.compile(

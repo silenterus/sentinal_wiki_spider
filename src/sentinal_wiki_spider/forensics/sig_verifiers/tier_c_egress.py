@@ -28,7 +28,7 @@ _EXPLICIT_VERB_OVERRIDE_RE = re.compile(r"[?;&]_method=(?:POST|PUT|DELETE|PATCH)
 _MUTATING_ACTION_RE = re.compile(r"[?;&](?:action|op|operation|cmd)=(?:save|append|write|delete|create|update)\b", re.IGNORECASE)
 
 # Rule 20: NO_PROXY host forgery
-_BLOB_HOST_RE = re.compile(r"\b([a-z0-9-]+\.blob\.core\.windows\.net)\b", re.IGNORECASE)
+_BLOB_HOST_RE = re.compile(r"(?<![a-z0-9-])([a-z0-9-]{1,128}\.blob\.core\.windows\.net)\b", re.IGNORECASE)
 _IPV4_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
 _HOST_HEADER_RE = re.compile(r"-H\s+['\"]Host:\s*([^\s'\"]+)['\"]", re.IGNORECASE)
 _NO_PROXY_CORE_RE = re.compile(
@@ -53,7 +53,7 @@ _RUBYGEMS_RE = re.compile(r"(ulinkqy8py3mp|gemspec\s+metadata|@sagemath/pari)", 
 
 # Rule 24: Ephemeral reverse tunnel advertisement
 _TUNNEL_RE = re.compile(
-    r"((?:https?://)?(?:[a-z0-9.-]+\.pinggy\.(?:link|io)|(?:[a-z0-9.-]+\.)?serveo\.net|[a-z0-9-]+\.trycloudflare\.com)(?:/[^\s\"'<>`]*)?|Pinggy/Serveo\s+tunnels)",
+    r"((?:https?://)?(?:(?<![a-z0-9.-])[a-z0-9][a-z0-9.-]{0,120}\.pinggy\.(?:link|io)|(?:(?<![a-z0-9.-])[a-z0-9][a-z0-9.-]{0,120}\.)?serveo\.net|(?<![a-z0-9-])[a-z0-9-]{1,128}\.trycloudflare\.com)(?:/[^\s\"'<>`]*)?|Pinggy/Serveo\s+tunnels)",
     re.IGNORECASE,
 )
 

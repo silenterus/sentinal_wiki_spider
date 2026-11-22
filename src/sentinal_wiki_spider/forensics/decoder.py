@@ -285,7 +285,7 @@ def _is_meaningful_unquote(original: str, unquoted: str, depth: int) -> bool:
 
 
 _BARE_SMUGGLED_DOMAIN_RE = re.compile(
-    r"\b((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}(?:/[^\s\"'<>`)\]\[]*)?)\b",
+    r"(?<![a-z0-9.-])((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){1,8}[a-z]{2,24}(?:/[^\s\"'<>`)\]\[]*)?)\b",
     re.IGNORECASE,
 )
 

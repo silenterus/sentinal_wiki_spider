@@ -163,6 +163,7 @@ def _execute_cli_crawl(
     wiki_id: list[int] | None,
     all_confirmed: bool,
     only_unverified: bool,
+    retry_failed: bool = False,
     engine: str | None,
     min_wiki_score: float | None,
     browser_engine: str,
@@ -342,23 +343,46 @@ def _execute_cli_crawl(
                 style="cyan",
                 force=True,
             )
+            skip_statuses = ("running", "queued") if retry_failed else ("running", "queued", "failed")
+            skipped_verified_cnt = 0
+            skipped_failed_cnt = 0
             for wid in ingest_res["crawlable_wiki_ids"]:
                 row = repo.get_wiki_target(wid)
                 if row is None:
                     continue
                 if norm_engine and (row.wiki_engine or "").lower() != norm_engine:
                     continue
-                if only_unverified and (
-                    row.ai_verdict != "unverified" or row.pass2_status in ("running", "queued")
-                ):
-                    continue
+                if only_unverified:
+                    if row.ai_verdict != "unverified":
+                        skipped_verified_cnt += 1
+                        continue
+                    if row.pass2_status in skip_statuses:
+                        if row.pass2_status == "failed":
+                            skipped_failed_cnt += 1
+                        continue
                 target_ids.append(wid)
+            if only_unverified and (skipped_verified_cnt > 0 or skipped_failed_cnt > 0):
+                retry_hint = (
+                    "; pass --retry-failed to re-attempt failed"
+                    if skipped_failed_cnt > 0 and not retry_failed
+                    else ""
+                )
+                crawl_log.log_phase(
+                    "FILTER",
+                    (
+                        f"Filtered by --only-unverified: {len(target_ids)} queued "
+                        f"(skipped {skipped_verified_cnt} verified, {skipped_failed_cnt} previously failed{retry_hint})"
+                    ),
+                    style="cyan",
+                )
 
         if wiki_id:
             target_ids.extend(int(x) for x in wiki_id if int(x) > 0)
 
         should_query_db = all_confirmed or (not has_explicit_targets)
         if should_query_db:
+            skip_statuses = ("running", "queued") if retry_failed else ("running", "queued", "failed")
+            db_skipped_failed_cnt = 0
             db_rows = repo.list_wiki_targets(
                 only_wikis=True,
                 wiki_engine=norm_engine,
@@ -367,7 +391,9 @@ def _execute_cli_crawl(
                 limit=5000,
             )
             for w in db_rows:
-                if only_unverified and w.pass2_status in ("running", "queued"):
+                if only_unverified and w.pass2_status in skip_statuses:
+                    if w.pass2_status == "failed":
+                        db_skipped_failed_cnt += 1
                     continue
                 if w.pass1_status in (
                     "wiki_requires_login",
@@ -382,6 +408,15 @@ def _execute_cli_crawl(
                 if w.ai_verdict in ("requires_login", "bot_challenged", "rejected_non_wiki"):
                     continue
                 target_ids.append(int(w.id))
+            if only_unverified and db_skipped_failed_cnt > 0 and not retry_failed:
+                crawl_log.log_phase(
+                    "FILTER",
+                    (
+                        f"Skipped {db_skipped_failed_cnt} previously failed wiki(s) under --only-unverified "
+                        "(pass --retry-failed to re-attempt failed)"
+                    ),
+                    style="cyan",
+                )
 
         target_ids = list(dict.fromkeys(target_ids))
 
@@ -493,7 +528,11 @@ def cmd_crawl(
     ] = False,
     only_unverified: Annotated[
         bool,
-        typer.Option("--only-unverified", help="Restrict DB selection to wikis whose AI verdict is still unverified."),
+        typer.Option("--only-unverified", help="Restrict selection to wikis whose AI verdict is still unverified (skips previously failed unless --retry-failed)."),
+    ] = False,
+    retry_failed: Annotated[
+        bool,
+        typer.Option("--retry-failed/--skip-failed", help="When --only-unverified is set, also retry wikis whose previous Pass 2 attempt failed."),
     ] = False,
     engine: Annotated[
         str | None,
@@ -560,6 +599,7 @@ def cmd_crawl(
         wiki_id=wiki_id,
         all_confirmed=all_confirmed,
         only_unverified=only_unverified,
+        retry_failed=retry_failed,
         engine=engine,
         min_wiki_score=min_wiki_score,
         browser_engine=browser_engine,

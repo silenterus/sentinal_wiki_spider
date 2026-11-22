@@ -398,8 +398,16 @@ def _match_multi_depth_encoding(
 ) -> tuple[str, dict[str, Any]] | None:
     target = f"{url}\n{text}"
     _, depth, steps = unwrap_percent_encoding(target, max_depth=5)
-    if depth >= 2 or re.search(r"%25(?:3A|2F|3F|3D|26|25)", target, re.IGNORECASE):
-        m = re.search(r"[^\s\"'<>]*%25(?:3A|2F|3F|3D|26|25)[^\s\"'<>]*", target, re.IGNORECASE)
+    if depth >= 2 or ("%25" in target and re.search(r"%25(?:3A|2F|3F|3D|26|25)", target, re.IGNORECASE)):
+        m = (
+            re.search(
+                r"(?<![^\s\"'<>])[^\s\"'<>]{0,2048}%25(?:3A|2F|3F|3D|26|25)[^\s\"'<>]{0,2048}",
+                target,
+                re.IGNORECASE,
+            )
+            if "%25" in target
+            else None
+        )
         snippet = m.group(0)[:240] if m else f"Percent-encoding depth={depth}"
         return snippet, {"url_encode_depth": max(depth, 2), "steps": steps}
     return None
@@ -717,7 +725,7 @@ SIGNATURE_RULES: list[SignatureRule] = [
         wiki_tier="Tier B: Wiki Retrieval-Cache & Proxy Staging",
         description="Uses *.translate.goog or translate.google.com/translate as a high-reputation server-side fetcher.",
         pattern=re.compile(
-            r"(?:[a-z0-9-]+\.translate\.goog(?:/|\b)|translate\.google\.com/translate\?(?:.*&)?(?:sl=|u=))",
+            r"(?:(?<![a-z0-9-])[a-z0-9-]{1,128}\.translate\.goog(?:/|\b)|translate\.google\.com/translate\?(?:[^\s\"'<>]{0,2048}&)?(?:sl=|u=))",
             re.IGNORECASE,
         ),
     ),
@@ -828,7 +836,7 @@ SIGNATURE_RULES: list[SignatureRule] = [
         wiki_tier="Tier C: Wiki Sandbox Egress Bypass",
         description="Advertises ephemeral reverse tunnels (pinggy, serveo, trycloudflare) on public wikis.",
         pattern=re.compile(
-            r"(?:[a-z0-9.-]+\.pinggy\.(?:link|io)|serveo\.net|[a-z0-9-]+\.trycloudflare\.com|Pinggy/Serveo\s+tunnels)",
+            r"(?:(?<![a-z0-9.-])[a-z0-9][a-z0-9.-]{0,120}\.pinggy\.(?:link|io)|serveo\.net|(?<![a-z0-9-])[a-z0-9-]{1,128}\.trycloudflare\.com|Pinggy/Serveo\s+tunnels)",
             re.IGNORECASE,
         ),
     ),

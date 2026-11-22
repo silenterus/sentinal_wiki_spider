@@ -235,6 +235,8 @@
       summary = `[DNS] Checked ${ev.checked_hosts}/${ev.total_hosts} host(s) (${ev.resolved_hosts} resolved, ${ev.elapsed_sec}s)...`;
     } else if (ev.event === "pass2_dns_resolved") {
       summary = `[DNS] Resolved ${ev.resolved_hosts}/${ev.total_hosts} host(s) in ${ev.elapsed_sec}s`;
+    } else if (ev.event === "pass2_network_plan") {
+      summary = `[Plan] Balanced ${ev.wikis_planned} wiki(s) across ${ev.distinct_networks} network(s) (${ev.active_workers} worker(s), 1 per network)`;
     } else if (ev.event === "pass2_browser_fallback") {
       summary = `[WARN] Browser '${ev.requested_browser_engine}' failed (${ev.error}); falling back to '${ev.active_browser_engine}'`;
     } else if (ev.event === "pass2_browser_status") {
@@ -251,6 +253,8 @@
       summary = `[Pass 2] [${ev.wiki_engine}] ${ev.url} (slug=${ev.page_slug}, http=${ev.http_status})`;
     } else if (ev.event === "pass2_page_retry") {
       summary = `[Retry] HTTP ${ev.http_status || 429} on ${ev.url} (waiting ${ev.wait_sec}s)`;
+    } else if (ev.event === "pass2_scheme_fallback") {
+      summary = `[HTTPS->HTTP] ${ev.url} failed (${ev.error || "TLS/connection error"}) -> retrying ${ev.fallback_url}`;
     } else if (ev.event === "pass2_sandbox_executed") {
       summary = `[Sandbox] ${ev.verdict} (${ev.mode || "carrier"}) on ${ev.url}`;
     } else if (ev.event === "pass2_finding_detected") {

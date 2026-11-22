@@ -70,7 +70,7 @@ _CLOUD_IPV4_NETWORKS: tuple[ipaddress.IPv4Network, ...] = tuple(
 _IPV4_RE = re.compile(r"(?<![0-9.])((?:\d{1,3}\.){3}\d{1,3})(?![0-9.])")
 _DASH_IPV4_RE = re.compile(r"(?<![0-9-])(\d{1,3})-(\d{1,3})-(\d{1,3})-(\d{1,3})(?![0-9-])")
 _CLOUD_HOST_RE = re.compile(
-    r"\b([A-Za-z0-9][A-Za-z0-9.-]{2,120}\.(?:hysandbox\.tencent-cloud\.com|tencent-cloud\.com|"
+    r"(?<![A-Za-z0-9.-])([A-Za-z0-9][A-Za-z0-9.-]{2,120}\.(?:hysandbox\.tencent-cloud\.com|tencent-cloud\.com|"
     r"amazonaws\.com|compute\.amazonaws\.com|bc\.googleusercontent\.com|cloudapp\.azure\.com|"
     r"cloudapp\.net|ovh\.net|hetzner\.de|your-server\.de|linodeusercontent\.com|"
     r"digitalocean\.com|vultrusercontent\.com|datacamp\.co\.uk))\b",
@@ -118,7 +118,7 @@ _RC_PMWIKI_LINE_RE = re.compile(
 )
 _RC_HANDLE_RE = re.compile(r"\b([A-Za-zÀ-ÖØ-öø-ÿ][A-Za-z0-9À-ÖØ-öø-ÿ_-]{1,48})\b")
 _RC_UNICODE_HANDLE_RE = re.compile(r"([^\W\d_][\w.-]{1,48})", re.UNICODE)
-_RC_DOT_LEADER_SPLIT_RE = re.compile(r"\s+(?:\.\s*){2,}\s*")
+_RC_DOT_LEADER_SPLIT_RE = re.compile(r"(?<!\s)\s+(?:\.\s*){2,}\s*")
 _RC_PMWIKI_TRAILING_AUTHOR_RE = re.compile(
     r"(?:\b(?:by|par|von|di|por|door)\b|изменил[аи]?|автор)\s+([^\n:\[\]?]{1,64})",
     re.IGNORECASE | re.UNICODE,
@@ -434,7 +434,7 @@ def parse_recent_changes_events(rc_text: str) -> list[StructuralEditEvent]:
             m_rc = m_dots or m_pro
             if m_rc:
                 t_str = m_rc.group("time")
-                page = re.sub(r"\s*/\s*", "/", m_rc.group("page").strip("()[],;: "))
+                page = "/".join(p.strip() for p in m_rc.group("page").strip("()[],;: ").split("/"))
                 rest = m_rc.group("rest").strip()
                 handle, ip_str, cloud_host = _extract_editor_from_rest(rest)
 

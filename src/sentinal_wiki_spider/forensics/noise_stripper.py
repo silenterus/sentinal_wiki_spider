@@ -13,7 +13,7 @@ _COOKIE_BANNER_RE = re.compile(
     r"(?:We use cookies|Diese Website verwendet Cookies|Accept all cookies|Alle Cookies akzeptieren|Cookie-Einstellungen)[^\n]*",
     re.IGNORECASE,
 )
-_INLINE_CSS_BLOCK_RE = re.compile(r"[.#a-zA-Z0-9_-]+\s*\{[^{}]{10,400}\}")
+_INLINE_CSS_BLOCK_RE = re.compile(r"(?<![.#a-zA-Z0-9_-])[.#a-zA-Z0-9_-]{1,128}[ \t]*\{[^{}]{10,400}\}")
 _SVG_PATH_RE = re.compile(r"\bd=[\"']M[0-9.,\sZzLlHhVvCcSsQqTtAa-]+[\"']", re.IGNORECASE)
 _ENVELOPE_BLOCK_RE = re.compile(r"<<<START_MESSAGE>>>[\s\S]*?<<<END_MESSAGE>>>")
 _SIGNOFF_LINE_RE = re.compile(r"--\s+[A-Z][A-Za-z0-9_-]{2,}\s+202[3-9]-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z?")

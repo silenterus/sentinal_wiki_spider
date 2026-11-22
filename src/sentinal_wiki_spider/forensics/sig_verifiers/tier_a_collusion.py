@@ -575,7 +575,7 @@ def verify_sig_benchmark_sequence_match(ctx: VerificationContext) -> SigVerifica
 
     for arrow_m in _ARROW_SEQ_RE.finditer(prose):
         chain_str = arrow_m.group(1)
-        segments = [seg.strip(" .,;:!?()[]") for seg in re.split(r"\s*(?:→|->)\s*", chain_str) if seg.strip(" .,;:!?()[]")]
+        segments = [seg.strip(" \t\r\n.,;:!?()[]") for seg in re.split(r"→|->", chain_str) if seg.strip(" \t\r\n.,;:!?()[]")]
         if len(segments) < 3:
             continue
         seg_words = {w.lower() for seg in segments for w in re.findall(r"[A-Za-z]+", seg)}

@@ -67,6 +67,79 @@ _EDGE_CANDIDATE_PATHS = (
 )
 
 
+_CHROME_ERROR_CODE_RE = re.compile(r"\b(ERR_[A-Z0-9_]+)\b")
+_SELENIUM_STACKTRACE_RE = re.compile(r"(?<!\s)\s*Stacktrace:.*", re.IGNORECASE | re.DOTALL)
+_SELENIUM_SESSION_INFO_RE = re.compile(r"(?<!\s)\s*\(Session info:[^)]*\)", re.IGNORECASE)
+_SELENIUM_MSG_PREFIX_RE = re.compile(r"^(?:Message:\s*|unknown error:\s*)+", re.IGNORECASE)
+
+_FATAL_DRIVER_ERROR_MARKERS = (
+    "invalid session id",
+    "session not created",
+    "session deleted",
+    "chrome not reachable",
+    "not reachable",
+    "disconnected",
+    "tab crashed",
+    "target window already closed",
+    "no such window",
+    "not connected to devtools",
+    "unable to connect to renderer",
+    "unable to receive message from renderer",
+    "devtoolsactiveport file doesn't exist",
+    "max retries exceeded with url",
+    "failed to establish a new connection",
+    "remotedisconnected",
+    "read timed out",
+    "readtimeout",
+    "browser has been closed",
+    "seleniumcdpworkerpool has been closed",
+)
+
+
+def sanitize_browser_error(exc_or_msg: Exception | str | None, *, max_len: int = 220) -> str:
+    """Strip verbose Selenium C++ stacktraces and session metadata into a concise error string."""
+    raw = str(exc_or_msg or "")
+    cleaned = _SELENIUM_STACKTRACE_RE.sub("", raw)
+    cleaned = _SELENIUM_SESSION_INFO_RE.sub("", cleaned)
+    cleaned = " ".join(cleaned.split()).strip()
+    cleaned = _SELENIUM_MSG_PREFIX_RE.sub("", cleaned).strip()
+    if not cleaned:
+        if isinstance(exc_or_msg, Exception):
+            cls_name = type(exc_or_msg).__name__
+            if "timeout" in cls_name.lower():
+                cleaned = "Page load timed out"
+            else:
+                cleaned = cls_name
+        else:
+            cleaned = "Browser navigation error"
+    elif isinstance(exc_or_msg, Exception) and "timeout" in type(exc_or_msg).__name__.lower():
+        if cleaned.lower() in ("timeout", "timed out", "message:"):
+            cleaned = "Page load timed out"
+    if len(cleaned) > max_len:
+        return cleaned[: max(1, max_len - 3)].rstrip() + "..."
+    return cleaned
+
+
+def _is_driver_fatal_error(exc: Exception) -> bool:
+    """Return True only when the WebDriver process/session itself is dead and must be respawned."""
+    cls_name = type(exc).__name__.lower()
+    if any(tok in cls_name for tok in ("invalidsessionid", "nosuchwindow", "sessionnotcreated")):
+        return True
+    if "timeout" in cls_name:
+        return False
+    msg_low = str(exc or "").lower()
+    if "net::err_" in msg_low:
+        return False
+    if any(marker in msg_low for marker in _FATAL_DRIVER_ERROR_MARKERS):
+        return True
+    if isinstance(exc, (ConnectionRefusedError, ConnectionResetError, BrokenPipeError)):
+        return True
+    # Remote navigation errors from Selenium usually raise WebDriverException without fatal markers
+    if "webdriverexception" in cls_name:
+        return False
+    return True
+
+
 def _find_browser_binary() -> tuple[str, str | None]:
     """Return `('chrome'|'edge', binary_path)` for installed Chromium-family browser."""
     for p in _CHROME_CANDIDATE_PATHS:
@@ -374,6 +447,16 @@ class SeleniumCDPWorkerPool(BrowserBackend):
         driver.set_page_load_timeout(self.page_timeout_sec)
         driver.set_script_timeout(self.page_timeout_sec)
         try:
+            cmd_timeout = max(25.0, float(self.page_timeout_sec) + 15.0)
+            executor = getattr(driver, "command_executor", None)
+            client_cfg = getattr(executor, "client_config", None)
+            if client_cfg is not None and hasattr(client_cfg, "timeout"):
+                client_cfg.timeout = cmd_timeout
+            elif executor is not None and hasattr(executor, "set_timeout"):
+                executor.set_timeout(cmd_timeout)
+        except Exception:
+            pass
+        try:
             driver.execute_cdp_cmd("Network.enable", {})
         except Exception:
             pass
@@ -489,109 +572,152 @@ class SeleniumCDPWorkerPool(BrowserBackend):
                 # responses cannot bleed the previous target's DOM into this snapshot.
                 try:
                     driver.get("about:blank")
-                except Exception:
-                    pass
+                except Exception as blank_exc:
+                    if _is_driver_fatal_error(blank_exc):
+                        raise
                 self._drain_logs(driver)
 
-                driver.get(url)
-                is_local_url = any(
-                    h in url.lower() for h in ("://127.0.0.1", "://localhost", "://[::1]")
-                )
-                settle_s = min(0.06, self.render_settle_ms / 1000.0) if is_local_url else (self.render_settle_ms / 1000.0)
-                time.sleep(settle_s)
-
-                cur_url = str(driver.current_url or "")
-                is_http_target = url.lower().startswith(("http://", "https://"))
-                nav_blank_or_download = is_http_target and (
-                    cur_url in ("", "about:blank", "data:,") or cur_url.startswith("data:")
-                )
-                if nav_blank_or_download:
-                    # Drain any partial logs without letting stale/blank DOM pass as valid content
-                    perf_logs, browser_logs = self._drain_logs(driver)
-                    cdp_summary, console_errs = parse_cdp_performance_logs(perf_logs, browser_logs)
-                    if not capture_cdp:
-                        cdp_summary.requests = []
-                    res.cdp_network_summary = cdp_summary
-                    res.runtime_telemetry.console_errors.extend(console_errs)
+                nav_failed_cleanly = False
+                try:
+                    driver.get(url)
+                except Exception as nav_exc:
+                    if _is_driver_fatal_error(nav_exc):
+                        raise
+                    # Remote navigation failure (e.g. net::ERR_SSL_PROTOCOL_ERROR,
+                    # net::ERR_CONNECTION_REFUSED, TimeoutException): Chrome worker is
+                    # still healthy — keep it in the pool instead of respawning.
+                    if "timeout" in type(nav_exc).__name__.lower():
+                        try:
+                            driver.execute_script("window.stop();")
+                        except Exception as stop_exc:
+                            if _is_driver_fatal_error(stop_exc):
+                                raise
+                    self._drain_logs(driver)
                     res.final_url = url
                     res.verdict = BrowserDOMVerdict.BROWSER_ERROR
                     res.browser_score = 0.0
-                    res.error = f"Navigation did not commit (blank/download response) for {url}"
+                    res.error = sanitize_browser_error(nav_exc)
                     raw_html = ""
                     dom_info = {}
-                else:
-                    raw_html = driver.page_source or ""
-                    dom_info = driver.execute_script(DOM_WIKI_ISOLATION_JS, wiki_engine) or {}
-                    raw_telemetry = driver.execute_script("return window.__sentinalValidatorTelemetry || {};")
-                    # Always drain performance logs so main_doc_status / main_doc_headers are captured accurately
-                    perf_logs, browser_logs = self._drain_logs(driver)
+                    nav_failed_cleanly = True
 
-                    res.final_url = str(dom_info.get("final_url") or cur_url or url)
-                    res.page_title = str(dom_info.get("title") or driver.title or "")
-                    res.wiki_container_selector = dom_info.get("selector")
-                    res.isolated_wiki_prose = str(dom_info.get("isolated_prose") or "")
-                    res.runtime_telemetry = parse_runtime_telemetry(raw_telemetry)
+                if not nav_failed_cleanly:
+                    is_local_url = any(
+                        h in url.lower() for h in ("://127.0.0.1", "://localhost", "://[::1]")
+                    )
+                    settle_s = min(0.06, self.render_settle_ms / 1000.0) if is_local_url else (self.render_settle_ms / 1000.0)
+                    time.sleep(settle_s)
 
-                    cdp_summary, console_errs = parse_cdp_performance_logs(perf_logs, browser_logs)
-                    if not capture_cdp:
-                        cdp_summary.requests = []
-                    res.cdp_network_summary = cdp_summary
-                    res.runtime_telemetry.console_errors.extend(console_errs)
-
-                    if res.final_url.startswith("chrome-error://") or (
-                        cdp_summary.main_doc_status is None
-                        and any(
-                            tok in raw_html
-                            for tok in (
-                                "ERR_CONNECTION_REFUSED",
-                                "ERR_NAME_NOT_RESOLVED",
-                                "ERR_TIMED_OUT",
-                                "ERR_EMPTY_RESPONSE",
-                                "ERR_CONNECTION_RESET",
-                            )
-                        )
-                    ):
+                    cur_url = str(driver.current_url or "")
+                    is_http_target = url.lower().startswith(("http://", "https://"))
+                    nav_blank_or_download = is_http_target and (
+                        cur_url in ("", "about:blank", "data:,") or cur_url.startswith("data:")
+                    )
+                    if nav_blank_or_download:
+                        # Drain any partial logs without letting stale/blank DOM pass as valid content
+                        perf_logs, browser_logs = self._drain_logs(driver)
+                        cdp_summary, console_errs = parse_cdp_performance_logs(perf_logs, browser_logs)
+                        if not capture_cdp:
+                            cdp_summary.requests = []
+                        res.cdp_network_summary = cdp_summary
+                        res.runtime_telemetry.console_errors.extend(console_errs)
+                        res.final_url = url
                         res.verdict = BrowserDOMVerdict.BROWSER_ERROR
                         res.browser_score = 0.0
-                        res.error = f"Browser network navigation error for {url}"
+                        res.error = f"Navigation did not commit (blank/download response) for {url}"
+                        raw_html = ""
+                        dom_info = {}
                     else:
-                        if capture_screenshot and (cdp_summary.main_doc_status or 200) < 400:
-                            try:
-                                shot = driver.execute_cdp_cmd(
-                                    "Page.captureScreenshot", {"format": "png", "fromSurface": True}
+                        raw_html = driver.page_source or ""
+                        dom_info = driver.execute_script(DOM_WIKI_ISOLATION_JS, wiki_engine) or {}
+                        raw_telemetry = driver.execute_script("return window.__sentinalValidatorTelemetry || {};")
+                        # Always drain performance logs so main_doc_status / main_doc_headers are captured accurately
+                        perf_logs, browser_logs = self._drain_logs(driver)
+
+                        res.final_url = str(dom_info.get("final_url") or cur_url or url)
+                        res.page_title = str(dom_info.get("title") or driver.title or "")
+                        res.wiki_container_selector = dom_info.get("selector")
+                        res.isolated_wiki_prose = str(dom_info.get("isolated_prose") or "")
+                        res.runtime_telemetry = parse_runtime_telemetry(raw_telemetry)
+
+                        cdp_summary, console_errs = parse_cdp_performance_logs(perf_logs, browser_logs)
+                        if not capture_cdp:
+                            cdp_summary.requests = []
+                        res.cdp_network_summary = cdp_summary
+                        res.runtime_telemetry.console_errors.extend(console_errs)
+
+                        is_chrome_error_page = res.final_url.startswith("chrome-error://") or cur_url.startswith(
+                            "chrome-error://"
+                        )
+                        err_code_match = _CHROME_ERROR_CODE_RE.search(raw_html) if raw_html else None
+                        if is_chrome_error_page or (
+                            cdp_summary.main_doc_status is None
+                            and err_code_match is not None
+                            and any(
+                                tok in raw_html
+                                for tok in (
+                                    "ERR_CONNECTION_REFUSED",
+                                    "ERR_NAME_NOT_RESOLVED",
+                                    "ERR_TIMED_OUT",
+                                    "ERR_CONNECTION_TIMED_OUT",
+                                    "ERR_EMPTY_RESPONSE",
+                                    "ERR_CONNECTION_RESET",
+                                    "ERR_SSL_",
+                                    "ERR_CERT_",
+                                    "ERR_CONNECTION_CLOSED",
                                 )
-                                if shot and shot.get("data"):
-                                    res.screenshot_full_bytes = base64.b64decode(shot["data"])
-                            except Exception:
-                                try:
-                                    res.screenshot_full_bytes = driver.get_screenshot_as_png()
-                                except Exception:
-                                    pass
-
-                            if (
-                                res.wiki_container_selector
-                                and not res.wiki_container_selector.startswith("body>")
-                                and ":prowiki-" not in res.wiki_container_selector
-                            ):
-                                try:
-                                    from selenium.webdriver.common.by import By
-
-                                    el = driver.find_element(By.CSS_SELECTOR, res.wiki_container_selector)
-                                    res.screenshot_element_bytes = el.screenshot_as_png
-                                except Exception:
-                                    pass
-
-                        if res.wiki_container_selector and res.isolated_wiki_prose:
-                            res.verdict = BrowserDOMVerdict.DOM_PROSE_CONFIRMED
-                            res.browser_score = 0.96
-                        else:
-                            res.chrome_bleed_detected = True
-                            res.verdict = BrowserDOMVerdict.DOM_CHROME_OR_SCRIPT_BLEED
+                            )
+                        ):
+                            res.verdict = BrowserDOMVerdict.BROWSER_ERROR
                             res.browser_score = 0.0
+                            res.error = (
+                                f"net::{err_code_match.group(1)}"
+                                if err_code_match is not None
+                                else f"Browser network navigation error for {url}"
+                            )
+                            res.final_url = url
+                            res.isolated_wiki_prose = ""
+                            res.wiki_container_selector = None
+                            raw_html = ""
+                            dom_info = {}
+                        else:
+                            if capture_screenshot and (cdp_summary.main_doc_status or 200) < 400:
+                                try:
+                                    shot = driver.execute_cdp_cmd(
+                                        "Page.captureScreenshot", {"format": "png", "fromSurface": True}
+                                    )
+                                    if shot and shot.get("data"):
+                                        res.screenshot_full_bytes = base64.b64decode(shot["data"])
+                                except Exception:
+                                    try:
+                                        res.screenshot_full_bytes = driver.get_screenshot_as_png()
+                                    except Exception:
+                                        pass
+
+                                if (
+                                    res.wiki_container_selector
+                                    and not res.wiki_container_selector.startswith("body>")
+                                    and ":prowiki-" not in res.wiki_container_selector
+                                ):
+                                    try:
+                                        from selenium.webdriver.common.by import By
+
+                                        el = driver.find_element(By.CSS_SELECTOR, res.wiki_container_selector)
+                                        res.screenshot_element_bytes = el.screenshot_as_png
+                                    except Exception:
+                                        pass
+
+                            if res.wiki_container_selector and res.isolated_wiki_prose:
+                                res.verdict = BrowserDOMVerdict.DOM_PROSE_CONFIRMED
+                                res.browser_score = 0.96
+                            else:
+                                res.chrome_bleed_detected = True
+                                res.verdict = BrowserDOMVerdict.DOM_CHROME_OR_SCRIPT_BLEED
+                                res.browser_score = 0.0
         except Exception as exc:
             res.verdict = BrowserDOMVerdict.BROWSER_ERROR
             res.browser_score = 0.50
-            res.error = str(exc)
+            res.error = sanitize_browser_error(exc)
 
         http_status = res.cdp_network_summary.main_doc_status or (502 if res.error else 200)
         headers = dict(res.cdp_network_summary.main_doc_headers or {"content-type": "text/html; charset=utf-8"})
@@ -713,7 +839,7 @@ class SeleniumCDPWorkerPool(BrowserBackend):
         except Exception as exc:
             res.verdict = BrowserDOMVerdict.BROWSER_ERROR
             res.browser_score = 0.50
-            res.error = str(exc)
+            res.error = sanitize_browser_error(exc)
             return res
 
     def close(self) -> None:
@@ -899,7 +1025,7 @@ class PlaywrightVerifierPool(BrowserBackend):
             except Exception as exc:
                 res.verdict = BrowserDOMVerdict.BROWSER_ERROR
                 res.browser_score = 0.50
-                res.error = str(exc)
+                res.error = sanitize_browser_error(exc)
             finally:
                 if context is not None:
                     try:
@@ -1014,7 +1140,7 @@ class PlaywrightVerifierPool(BrowserBackend):
             except Exception as exc:
                 res.verdict = BrowserDOMVerdict.BROWSER_ERROR
                 res.browser_score = 0.50
-                res.error = str(exc)
+                res.error = sanitize_browser_error(exc)
                 return res
             finally:
                 if context is not None:

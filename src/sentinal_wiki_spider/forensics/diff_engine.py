@@ -238,19 +238,55 @@ def extract_post_from_revision(
 
     prev_lines = prev_norm.splitlines()
     curr_lines = curr_norm.splitlines()
-    matcher = difflib.SequenceMatcher(None, prev_lines, curr_lines)
-    opcodes = matcher.get_opcodes()
 
-    is_pure_insert = all(tag in ("equal", "insert") for tag, _, _, _, _ in opcodes)
+    # Strip matching prefix and suffix lines in O(N) before SequenceMatcher so large
+    # single-edit wiki revisions don't trigger O(L1 * L2) diffing.
+    prefix_len = 0
+    min_len = min(len(prev_lines), len(curr_lines))
+    while prefix_len < min_len and prev_lines[prefix_len] == curr_lines[prefix_len]:
+        prefix_len += 1
+
+    prev_end = len(prev_lines)
+    curr_end = len(curr_lines)
+    while (
+        prev_end > prefix_len
+        and curr_end > prefix_len
+        and prev_lines[prev_end - 1] == curr_lines[curr_end - 1]
+    ):
+        prev_end -= 1
+        curr_end -= 1
+
+    mid_prev = prev_lines[prefix_len:prev_end]
+    mid_curr = curr_lines[prefix_len:curr_end]
+
     added_chunks: list[str] = []
     added_line_count = 0
 
-    for tag, _i1, _i2, j1, j2 in opcodes:
-        if tag in ("insert", "replace"):
-            segment = curr_lines[j1:j2]
-            added_line_count += len(segment)
-            if segment:
-                added_chunks.append("\n".join(segment))
+    if not mid_prev:
+        is_pure_insert = True
+        if mid_curr:
+            added_line_count = len(mid_curr)
+            added_chunks.append("\n".join(mid_curr))
+    elif not mid_curr:
+        is_pure_insert = False
+    elif len(mid_prev) * len(mid_curr) > 2_000_000:
+        # Linear O(N) fallback for giant unrelated revisions to avoid quadratic SequenceMatcher stalls
+        prev_set = set(mid_prev)
+        net_new = [ln for ln in mid_curr if ln not in prev_set]
+        is_pure_insert = False
+        added_line_count = len(net_new)
+        if net_new:
+            added_chunks.append("\n".join(net_new))
+    else:
+        matcher = difflib.SequenceMatcher(None, mid_prev, mid_curr)
+        opcodes = matcher.get_opcodes()
+        is_pure_insert = all(tag in ("equal", "insert") for tag, _, _, _, _ in opcodes)
+        for tag, _i1, _i2, j1, j2 in opcodes:
+            if tag in ("insert", "replace"):
+                segment = mid_curr[j1:j2]
+                added_line_count += len(segment)
+                if segment:
+                    added_chunks.append("\n".join(segment))
 
     extracted_text = "\n".join(added_chunks).strip()
     return PostExtractionResult(

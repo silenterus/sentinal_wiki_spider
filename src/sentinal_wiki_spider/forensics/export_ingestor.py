@@ -521,7 +521,7 @@ def _load_html_file(path: Path) -> list[ExportedFindingRecord]:
                 if key == "finding_id" and cell.startswith("#"):
                     cell = cell[1:]
                 elif key == "severity" and "(" in cell and cell.endswith(")"):
-                    m_sev = re.match(r"([A-Za-z]+)\s*\(([0-9.]+)\)", cell)
+                    m_sev = re.match(r"^([A-Za-z]+)[ \t]*\(([0-9.]+)\)$", cell)
                     if m_sev:
                         row["severity"] = m_sev.group(1).lower()
                         row["confidence_score"] = float(m_sev.group(2))

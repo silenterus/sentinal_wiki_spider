@@ -385,13 +385,13 @@ def _parse_plain_urls_payload(text: str) -> list[DiscoveredWikiTargetRecord]:
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        cleaned = re.sub(r"\s+#.*$", "", line).strip()
+        cleaned = re.sub(r"(?<!\s)\s+#.*$", "", line).strip()
         if not cleaned:
             continue
         if (
             cleaned.lower().startswith("preset:")
             and "," not in cleaned
-            and not re.search(r"\s+(?:https?://|preset:)", cleaned, re.IGNORECASE)
+            and not re.search(r"(?<!\s)\s+(?:https?://|preset:)", cleaned, re.IGNORECASE)
         ):
             from sentinal_wiki_spider.presets import load_preset_target_records
 
@@ -752,7 +752,10 @@ def fetch_targets_from_pass1_api(
     )
     try:
         asyncio.get_running_loop()
+        has_running_loop = True
     except RuntimeError:
+        has_running_loop = False
+    if not has_running_loop:
         return asyncio.run(coro)
     with ThreadPoolExecutor(max_workers=1) as pool:
         return pool.submit(asyncio.run, coro).result()
