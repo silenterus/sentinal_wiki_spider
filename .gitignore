@@ -25,3 +25,4 @@ htmlcov/
 .env
 .env.*
 uv.lock
+data

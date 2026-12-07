@@ -1,0 +1,1 @@
+uv run sentinal-wiki-spider crawl preset:all --only-unverified  --max-pages 200 --max-depth 6 --browser-pool-size 8
